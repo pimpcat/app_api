@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import Response
+from typing import Any, Dict, List, Optional
 
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from auth.deps import require_admin_user
 from cartography_engine.models import (
     CartographyError,
     GenerateMapRequest,
@@ -70,4 +74,58 @@ def cartography_symbol_from_qgis(body: QgisSymbolRequest):
         raise HTTPException(
             status_code=500,
             detail={"ok": False, "error": "QGIS_PARSE_FAILED", "message": str(exc)},
+        ) from exc
+
+
+class BrandingBody(BaseModel):
+    brand_line: Optional[str] = Field(None, max_length=200)
+    engine_line: Optional[str] = Field(None, max_length=200)
+    logos: Optional[List[str]] = None
+    fallback_labels: Optional[List[str]] = None
+    advertencia: Optional[str] = Field(None, max_length=4000)
+    fecha_actualizacion: Optional[str] = Field(None, max_length=120)
+
+
+@router.get("/api/cartography/admin/branding")
+@router.get("/cartography/admin/branding")
+def cartography_admin_branding_get(_user=Depends(require_admin_user)):
+    from cartography_engine.branding_admin import branding_admin_snapshot
+
+    return branding_admin_snapshot()
+
+
+@router.put("/api/cartography/admin/branding")
+@router.put("/cartography/admin/branding")
+def cartography_admin_branding_put(
+    body: BrandingBody, _user=Depends(require_admin_user)
+):
+    from cartography_engine.branding_admin import save_branding_admin
+
+    try:
+        payload: Dict[str, Any] = {
+            k: v for k, v in body.model_dump().items() if v is not None
+        }
+        return save_branding_admin(payload)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"ok": False, "error": "VALIDATION", "message": str(exc)},
+        ) from exc
+
+
+@router.post("/api/cartography/admin/logos")
+@router.post("/cartography/admin/logos")
+async def cartography_admin_logo_upload(
+    file: UploadFile = File(...),
+    _user=Depends(require_admin_user),
+):
+    from cartography_engine.branding_admin import save_logo_upload
+
+    try:
+        content = await file.read()
+        return save_logo_upload(file.filename or "logo.png", content)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"ok": False, "error": "VALIDATION", "message": str(exc)},
         ) from exc

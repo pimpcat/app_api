@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -20,10 +21,14 @@ logger = logging.getLogger(__name__)
 
 BACKUP_ROOT = Path(os.getenv("BACKUP_STUDIO_DIR", "/data/backups"))
 KEEP_BACKUPS = int(os.getenv("BACKUP_STUDIO_KEEP", "5") or 5)
+# id tipico: 20260807_142142_495d271b
+_SAFE_BACKUP_ID = re.compile(r"^[0-9]{8}_[0-9]{6}_[a-f0-9]{8}$")
 CONFIG_DIRS = [
     Path("/config/visor"),
     Path("/config/theme"),
     Path("/config/geography"),
+    Path("/config/inv"),
+    Path("/config/explorer"),
     Path("/config/indicators"),
 ]
 MARTIN_YAML = Path(os.getenv("MARTIN_YAML_PATH", "/config/martin.yaml"))
@@ -42,8 +47,20 @@ def _new_id() -> str:
     return f"{stamp}_{secrets.token_hex(4)}"
 
 
+def _assert_safe_backup_id(backup_id: str) -> str:
+    bid = str(backup_id or "").strip()
+    if not _SAFE_BACKUP_ID.match(bid):
+        raise ValueError("BACKUP_ID_INVALID")
+    return bid
+
+
 def _job_dir(backup_id: str) -> Path:
-    return BACKUP_ROOT / backup_id
+    bid = _assert_safe_backup_id(backup_id)
+    root = BACKUP_ROOT.resolve()
+    path = (root / bid).resolve()
+    if path.parent != root:
+        raise ValueError("BACKUP_ID_INVALID")
+    return path
 
 
 def _status_path(backup_id: str) -> Path:
@@ -63,12 +80,16 @@ def _write_status(backup_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _read_status(backup_id: str) -> Optional[Dict[str, Any]]:
-    p = _status_path(backup_id)
+    try:
+        p = _status_path(backup_id)
+    except ValueError:
+        return None
     if not p.is_file():
         return None
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return None
 
 
@@ -173,6 +194,8 @@ def list_backups(limit: int = 20) -> List[Dict[str, Any]]:
     for p in sorted(BACKUP_ROOT.iterdir(), key=lambda x: x.name, reverse=True):
         if not p.is_dir():
             continue
+        if not _SAFE_BACKUP_ID.match(p.name):
+            continue
         st = _read_status(p.name)
         if st:
             items.append(st)
@@ -182,11 +205,34 @@ def list_backups(limit: int = 20) -> List[Dict[str, Any]]:
 
 
 def get_backup(backup_id: str) -> Optional[Dict[str, Any]]:
-    return _read_status(backup_id)
+    try:
+        return _read_status(backup_id)
+    except ValueError:
+        return None
+
+
+def delete_backup(backup_id: str) -> Dict[str, Any]:
+    """Elimina un respaldo del disco (ZIP + carpeta del job)."""
+    bid = _assert_safe_backup_id(backup_id)
+    st = _read_status(bid)
+    if not st:
+        raise FileNotFoundError("BACKUP_NOT_FOUND")
+    status = str(st.get("status") or "")
+    if status in ("queued", "running"):
+        raise ValueError("BACKUP_IN_PROGRESS")
+    path = _job_dir(bid)
+    if not path.is_dir():
+        raise FileNotFoundError("BACKUP_NOT_FOUND")
+    shutil.rmtree(path)
+    logger.info("Backup eliminado: %s", bid)
+    return {"ok": True, "id": bid, "deleted": True}
 
 
 def download_path(backup_id: str) -> Optional[Path]:
-    st = _read_status(backup_id)
+    try:
+        st = _read_status(backup_id)
+    except ValueError:
+        return None
     if not st or st.get("status") != "ready":
         return None
     zip_name = st.get("zip_name") or "backup.zip"

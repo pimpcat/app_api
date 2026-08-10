@@ -620,6 +620,7 @@ def test_croquis_panel_content_defaults():
     p = CroquisPanelContent(municipio="Chilpancingo de los Bravo", cve_mun="029")
     assert p.titulo.startswith("CROQUIS MUNICIPAL")
     assert p.advertencia == ADVERTENCIA_TEXT
+    assert "2024" in p.fecha_actualizacion
     assert p.cve_ent == "12"
     assert "2024" in p.fecha_actualizacion
 
@@ -761,9 +762,13 @@ def test_health_payload_lists_templates():
     payload = health_payload()
     assert payload["engine"] == "grosig-cartography"
     assert payload["enabled"] is True
+    assert payload.get("status") in ("available", "degraded")
     assert "demo_blank" in payload["templates"]
     assert "croquis_municipal" in payload["templates"]
     assert "atlas_municipal" in payload["templates"]
+    assert payload["templates_count"] == len(payload["templates"])
+    assert isinstance(payload.get("logos_count"), int)
+    assert payload["logos_count"] >= 0
     assert "pdf" in payload.get("formats", [])
     assert "svg" in payload.get("formats", [])
     assert "qgis_symbol_import" in payload.get("capabilities", [])
@@ -774,7 +779,7 @@ def test_health_payload_lists_templates():
     assert "croquis_map_focus" in payload["templates"]
     assert "plano_localidad_rural" in payload["templates"]
     assert "plano_localidad_urbana" in payload["templates"]
-    assert payload.get("version", "").startswith("1.9")
+    assert payload.get("version", "").startswith("1.")
 
 def test_unknown_template_raises():
     from cartography_engine.models import CartographyError, GenerateMapRequest

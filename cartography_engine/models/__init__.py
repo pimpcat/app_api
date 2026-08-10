@@ -32,7 +32,11 @@ class HealthResponse(BaseModel):
     engine: str
     version: str
     enabled: bool
+    status: str = "available"
     templates: list[str] = Field(default_factory=list)
+    templates_count: int = 0
+    logos_count: int = 0
+    branding_updated_at: Optional[str] = None
     formats: list[str] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
     cartography_db: Optional[dict[str, Any]] = None

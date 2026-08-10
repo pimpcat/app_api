@@ -132,6 +132,11 @@ def _validate_indicator_entry(ind: Dict[str, Any], groups: List[Dict[str, Any]])
     fields = ind.get("fields") or []
     if not fields:
         raise ValueError(f"{iid}: se requiere al menos un field")
+    # Misma regla que el loader al leer catalog.json (bar_metrics / chart_metrics / sort_by).
+    from indicators_catalog_loader import _known_templates, _validate_presentation
+    from pathlib import Path
+
+    _validate_presentation(ind, Path("indicators-studio"), _known_templates())
 
 
 def _catalog_audit_snapshot(catalog: Dict[str, Any]) -> Dict[str, Any]:

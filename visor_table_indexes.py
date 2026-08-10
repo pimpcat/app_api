@@ -258,8 +258,23 @@ def suggest_indexes(table: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]
             add(str(col), "Buscador (columna de texto)")
 
     labels = payload.get("labels") or {}
-    if isinstance(labels, dict) and labels.get("field"):
-        add(str(labels["field"]), "Etiquetas en mapa")
+    if isinstance(labels, dict):
+        try:
+            from visor_catalog_validate import collect_label_field_columns
+
+            for col in collect_label_field_columns(labels):
+                add(col, "Etiquetas en mapa")
+        except Exception:
+            if labels.get("field"):
+                add(str(labels["field"]), "Etiquetas en mapa")
+
+    hover = payload.get("hover") or {}
+    if isinstance(hover, dict):
+        for item in hover.get("fields") or []:
+            if isinstance(item, str):
+                add(item, "Hover (tooltip)")
+            elif isinstance(item, dict):
+                add(item.get("column") or item.get("field"), "Hover (tooltip)")
 
     if name.lower() == "c_denue":
         add("codigo_act", "Filtro DENUE por actividad económica")

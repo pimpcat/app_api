@@ -189,8 +189,11 @@ def _job_kind(report: Any) -> str:
             report = {}
     if not isinstance(report, dict):
         return "spatial"
-    if report.get("kind") == "indicator":
+    k = str(report.get("kind") or "").strip().lower()
+    if k == "indicator":
         return "indicator"
+    if k == "derived":
+        return "derived"
     return "spatial"
 
 
@@ -211,6 +214,13 @@ def _job_summary(report: Dict[str, Any], kind: str, status: str) -> str:
         if status == "applied" and apply_s.get("columns_updated"):
             parts.append(f"{len(apply_s['columns_updated'])} cols")
         return " · ".join(parts) if parts else "Indicador"
+    if kind == "derived":
+        label = report.get("label") or report.get("derived_id") or "Derivada"
+        n = report.get("rows_written")
+        parts = [str(label)]
+        if n is not None:
+            parts.append(f"{n} mun")
+        return " · ".join(parts)
     # spatial
     parts = []
     fc = report.get("final_count")
@@ -265,11 +275,16 @@ def list_history_jobs(
     if target_table:
         where.append("j.target_table = %s")
         params.append(target_table.strip())
-    if kind in ("spatial", "indicator"):
+    if kind in ("spatial", "indicator", "derived"):
         if kind == "indicator":
             where.append("COALESCE(j.report->>'kind','') = 'indicator'")
+        elif kind == "derived":
+            where.append("COALESCE(j.report->>'kind','') = 'derived'")
         else:
-            where.append("COALESCE(j.report->>'kind','') IS DISTINCT FROM 'indicator'")
+            # spatial: excluye indicator y derived
+            where.append(
+                "COALESCE(j.report->>'kind','') NOT IN ('indicator', 'derived')"
+            )
     params.append(lim)
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -297,6 +312,12 @@ def list_history_jobs(
                 report = {}
         report = report or {}
         k = _job_kind(report)
+        if k == "indicator":
+            kind_label = "Indicator Refresh"
+        elif k == "derived":
+            kind_label = "Derived Refresh"
+        else:
+            kind_label = "Spatial Refresh"
         out.append(
             {
                 "id": r["id"],
@@ -305,7 +326,7 @@ def list_history_jobs(
                 "target_table": r["target_table"],
                 "status": r["status"],
                 "kind": k,
-                "kind_label": "Indicator Refresh" if k == "indicator" else "Spatial Refresh",
+                "kind_label": kind_label,
                 "summary": _job_summary(report, k, r["status"]),
                 "elapsed_seconds": _elapsed_seconds(
                     report, r.get("created_at"), r.get("updated_at")

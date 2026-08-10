@@ -32,6 +32,39 @@ PRESET_LABELS = {
 
 CLUSTER_PRESET_IDS = frozenset({"standard", "compact", "wide", "sparse"})
 
+
+def collect_label_field_columns(labels: Any) -> List[str]:
+    """Columnas referenciadas por labels.parts / field / fields / join."""
+    if not isinstance(labels, dict) or labels.get("enabled") is False:
+        return []
+    cols: List[str] = []
+
+    def add(col: Any) -> None:
+        if col is None:
+            return
+        name = str(col).strip()
+        if name and name not in cols:
+            cols.append(name)
+
+    for p in labels.get("parts") or []:
+        if not isinstance(p, dict):
+            continue
+        if str(p.get("type") or "").lower() == "field":
+            add(p.get("column") or p.get("field"))
+    add(labels.get("field"))
+    for item in labels.get("fields") or []:
+        if isinstance(item, str):
+            add(item)
+        elif isinstance(item, dict):
+            add(item.get("column") or item.get("field"))
+    join = labels.get("join") or {}
+    if isinstance(join, dict):
+        for side in ("left", "right"):
+            for item in join.get(side) or []:
+                add(item)
+    return cols
+
+
 # Presets avanzados / compuestos — no se ofrecen en Visor Studio (Fase 3).
 ADMIN_PRESET_EXCLUDE = frozenset(
     {
@@ -146,6 +179,8 @@ def load_icons_meta() -> List[Dict[str, str]]:
                     "key": key,
                     "label": (val.get("label") or key),
                     "version": val.get("version", 1),
+                    "file": val.get("file") or "",
+                    "format": val.get("format") or "",
                 }
                 for key, val in icons.items()
                 if isinstance(val, dict)
@@ -224,13 +259,23 @@ def validate_layer_payload(payload: Dict[str, Any], icon_keys: Optional[Sequence
         if not isinstance(values, list) or not values:
             warnings.append("data.filter.values requiere al menos un valor cuando hay filter.field")
     labels = payload.get("labels")
-    if isinstance(labels, dict) and labels.get("field"):
+    if isinstance(labels, dict) and (
+        labels.get("field") or labels.get("parts") or labels.get("fields") or labels.get("join")
+    ):
         minz = labels.get("minzoom")
         if minz is not None:
             try:
                 float(minz)
             except (TypeError, ValueError):
                 warnings.append("labels.minzoom debe ser numérico")
+        parts = labels.get("parts")
+        if parts is not None and not isinstance(parts, list):
+            warnings.append("labels.parts debe ser array")
+    hover = payload.get("hover")
+    if isinstance(hover, dict):
+        hfields = hover.get("fields")
+        if hfields is not None and not isinstance(hfields, list):
+            warnings.append("hover.fields debe ser array")
     search = payload.get("search")
     if isinstance(search, dict) and search.get("enabled"):
         name_col = str(search.get("name_column") or "").strip()
@@ -547,21 +592,53 @@ def build_layer_entry(payload: Dict[str, Any]) -> Dict[str, Any]:
                 identify = {**identify, "fields": norm_fields}
             entry["identify"] = identify
     labels = payload.get("labels")
-    if isinstance(labels, dict) and labels.get("field"):
-        field = str(labels["field"]).strip()
-        if field:
+    if isinstance(labels, dict) and (
+        labels.get("field") or (isinstance(labels.get("parts"), list) and labels.get("parts"))
+    ):
+        parts_raw = labels.get("parts") if isinstance(labels.get("parts"), list) else []
+        parts_norm: List[Dict[str, Any]] = []
+        for p in parts_raw:
+            if not isinstance(p, dict):
+                continue
+            ptype = str(p.get("type") or "").lower()
+            if ptype in ("newline", "nl"):
+                parts_norm.append({"type": "newline", "value": "\n"})
+            elif ptype == "text":
+                parts_norm.append({"type": "text", "value": str(p.get("value") or "")})
+            elif ptype == "field":
+                col = str(p.get("column") or p.get("field") or "").strip()
+                if col:
+                    parts_norm.append({"type": "field", "column": col})
+        field = str(labels.get("field") or "").strip()
+        if not field:
+            for pp in parts_norm:
+                if pp.get("type") == "field" and pp.get("column"):
+                    field = str(pp["column"])
+                    break
+        if field or parts_norm:
             geom = entry.get("geometry") or geometry
             default_minz = 16.0 if geom == "line" else 14.0
             try:
-                minz = float(labels["minzoom"]) if labels.get("minzoom") is not None else default_minz
+                minz = (
+                    float(labels["minzoom"])
+                    if labels.get("minzoom") is not None
+                    else default_minz
+                )
             except (TypeError, ValueError):
                 minz = default_minz
-            label_block: Dict[str, Any] = {"field": field, "minzoom": minz}
+            label_block: Dict[str, Any] = {"enabled": True, "minzoom": minz}
+            if field:
+                label_block["field"] = field
+            if parts_norm:
+                label_block["parts"] = parts_norm
             if geom == "point" and labels.get("above_icon") is not False:
                 label_block["above_icon"] = True
             color = labels.get("color")
             if color and str(color).strip():
                 label_block["color"] = str(color).strip()
+            color_claro = labels.get("color_claro")
+            if color_claro and str(color_claro).strip():
+                label_block["color_claro"] = str(color_claro).strip()
             off = labels.get("offset")
             if isinstance(off, (list, tuple)) and len(off) >= 2:
                 try:
@@ -573,6 +650,29 @@ def build_layer_entry(payload: Dict[str, Any]) -> Dict[str, Any]:
             elif labels.get("source"):
                 label_block["source"] = str(labels.get("source")).strip()
             entry["labels"] = label_block
+    hover = payload.get("hover")
+    if isinstance(hover, dict) and hover.get("fields"):
+        hfields: List[Any] = []
+        for f in hover.get("fields") or []:
+            if isinstance(f, str) and f.strip():
+                col = f.strip()
+                hfields.append({"column": col, "label": col})
+            elif isinstance(f, dict):
+                col = f.get("column") or f.get("field") or f.get("name")
+                if col and str(col).strip():
+                    col_s = str(col).strip()
+                    label = f.get("label")
+                    hfields.append(
+                        {
+                            "column": col_s,
+                            "label": str(label).strip() if label else col_s,
+                        }
+                    )
+        if hfields:
+            hover_out: Dict[str, Any] = {"fields": hfields}
+            if hover.get("title") and str(hover.get("title")).strip():
+                hover_out["title"] = str(hover.get("title")).strip()
+            entry["hover"] = hover_out
     legend = payload.get("legend")
     if legend:
         entry["legend"] = legend

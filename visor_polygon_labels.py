@@ -59,9 +59,14 @@ def polygon_label_geojson(
     if geometry != "polygon":
         raise ValueError("NOT_POLYGON_LAYER")
 
-    field = str(labels.get("field") or "").strip()
-    if not field:
+    from visor_catalog_validate import collect_label_field_columns
+
+    label_cols = collect_label_field_columns(labels)
+    field = str(labels.get("field") or (label_cols[0] if label_cols else "")).strip()
+    if not field and not label_cols:
         raise ValueError("LABEL_FIELD_REQUIRED")
+    if field and field not in label_cols:
+        label_cols = [field, *label_cols]
 
     data = entry.get("data") or {}
     table = str(data.get("table") or "").strip().lower()
@@ -80,13 +85,19 @@ def polygon_label_geojson(
     )
 
     q_table = qualified(table)
-    q_field = _safe_column(field)
     q_id = _safe_column(id_col)
     q_geom = quote_ident("the_geom")
+    col_aliases = [(c, f"lbl_{i}") for i, c in enumerate(label_cols)]
+    select_cols = ", ".join(
+        f"TRIM({_safe_column(c)}::text) AS {alias}" for c, alias in col_aliases
+    )
+    nonempty = " OR ".join(
+        f"TRIM(COALESCE({_safe_column(c)}::text, '')) <> ''" for c, _ in col_aliases
+    )
 
     where_parts = [
         f"{q_geom} IS NOT NULL",
-        f"TRIM(COALESCE({q_field}::text, '')) <> ''",
+        f"({nonempty})",
     ]
     params: Dict[str, Any] = {}
     if scoped:
@@ -102,7 +113,7 @@ def polygon_label_geojson(
     where_sql = " AND ".join(where_parts)
     sql = f"""
         SELECT TRIM({q_id}::text) AS feat_id,
-               TRIM({q_field}::text) AS label_text,
+               {select_cols},
                ST_X(ST_Transform(ST_PointOnSurface({q_geom}), 4326)) AS lon,
                ST_Y(ST_Transform(ST_PointOnSurface({q_geom}), 4326)) AS lat
           FROM {q_table}
@@ -115,13 +126,20 @@ def polygon_label_geojson(
             cur.execute(sql, params or None)
             rows = cur.fetchall()
 
-    field_upper = field.upper()
     for row in rows:
         lon, lat = row.get("lon"), row.get("lat")
-        text = (row.get("label_text") or "").strip()
-        if lon is None or lat is None or not text:
+        if lon is None or lat is None:
             continue
-        props: Dict[str, Any] = {field: text, field_upper: text}
+        props: Dict[str, Any] = {}
+        has_text = False
+        for col, alias in col_aliases:
+            text = (row.get(alias) or "").strip()
+            if text:
+                has_text = True
+            props[col] = text
+            props[col.upper()] = text
+        if not has_text:
+            continue
         feat_id = row.get("feat_id")
         if feat_id is not None and str(feat_id).strip():
             props[id_col] = str(feat_id).strip()

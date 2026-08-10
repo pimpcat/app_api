@@ -74,12 +74,21 @@ class IdentifyBody(BaseModel):
     fields: List[Union[str, IdentifyFieldBody]] = Field(default_factory=list)
 
 
+class LabelPartBody(BaseModel):
+    type: str = Field(..., pattern="^(text|field|newline|nl)$")
+    value: Optional[str] = Field(None, max_length=500)
+    column: Optional[str] = Field(None, max_length=128)
+    field: Optional[str] = Field(None, max_length=128)
+
+
 class LabelsBody(BaseModel):
     enabled: Optional[bool] = True
     field: Optional[str] = Field(None, max_length=128)
+    parts: Optional[List[LabelPartBody]] = None
     minzoom: Optional[float] = Field(None, ge=8, le=20)
     above_icon: Optional[bool] = True
     color: Optional[str] = Field(None, max_length=32)
+    color_claro: Optional[str] = Field(None, max_length=32)
     offset: Optional[List[float]] = None
     source: Optional[str] = Field(None, max_length=32)
 
@@ -207,6 +216,7 @@ class CreateLayerBody(BaseModel):
     data: LayerDataBody
     capabilities: LayerCapabilitiesBody = Field(default_factory=LayerCapabilitiesBody)
     identify: Optional[IdentifyBody] = None
+    hover: Optional[IdentifyBody] = None
     labels: Optional[LabelsBody] = None
     denue: Optional[DenueBody] = None
     search: Optional[SearchBody] = None
@@ -339,7 +349,20 @@ def _http_from_value_error(exc: ValueError) -> HTTPException:
             status_code=409,
             detail={"ok": False, "error": "ICON_EXISTS", "message": f"El icono {raw.split(':', 1)[1]} ya existe"},
         )
-    if raw in ("UNSUPPORTED_FORMAT", "ZIP_WITHOUT_SHP", "ZIP_PATH_TRAVERSAL", "SHP_NOT_FOUND", "EMPTY_FILE", "INVALID_SVG", "INVALID_SVG_SIZE", "INVALID_ICON_KEY"):
+    if raw in (
+        "UNSUPPORTED_FORMAT",
+        "ZIP_WITHOUT_SHP",
+        "ZIP_PATH_TRAVERSAL",
+        "SHP_NOT_FOUND",
+        "EMPTY_FILE",
+        "INVALID_SVG",
+        "INVALID_SVG_SIZE",
+        "INVALID_PNG",
+        "INVALID_JPG",
+        "INVALID_ICON_SIZE",
+        "UNSUPPORTED_ICON_FORMAT",
+        "INVALID_ICON_KEY",
+    ):
         messages = {
             "UNSUPPORTED_FORMAT": "Use .shp o .zip con shapefile",
             "ZIP_WITHOUT_SHP": "El ZIP no contiene archivo .shp",
@@ -348,6 +371,10 @@ def _http_from_value_error(exc: ValueError) -> HTTPException:
             "EMPTY_FILE": "Archivo vacío",
             "INVALID_SVG": "El archivo debe ser SVG válido",
             "INVALID_SVG_SIZE": "SVG demasiado grande (máx. 512 KB)",
+            "INVALID_PNG": "El archivo PNG no es válido",
+            "INVALID_JPG": "El archivo JPG no es válido",
+            "INVALID_ICON_SIZE": "Icono demasiado grande (máx. 2 MB)",
+            "UNSUPPORTED_ICON_FORMAT": "Use SVG, PNG o JPG",
             "INVALID_ICON_KEY": "Clave inválida (minúsculas, números y _, empieza con letra)",
         }
         return HTTPException(
@@ -407,15 +434,56 @@ def _body_to_payload(body: CreateLayerBody) -> Dict[str, Any]:
             identify["fields"] = fields
         if identify:
             payload["identify"] = identify
-    if body.labels and body.labels.enabled is not False and (body.labels.field or "").strip():
+    if body.hover:
+        hover: Dict[str, Any] = {}
+        htitle = (body.hover.title or "").strip()
+        if htitle:
+            hover["title"] = htitle
+        hfields = _identify_fields_to_payload(body.hover.fields)
+        if hfields:
+            hover["fields"] = hfields
+        if hover:
+            payload["hover"] = hover
+    has_parts = bool(body.labels and body.labels.parts)
+    has_field = bool(body.labels and (body.labels.field or "").strip())
+    if body.labels and body.labels.enabled is not False and (has_parts or has_field):
         payload["labels"] = {
-            "field": body.labels.field.strip(),
+            "enabled": True,
             "minzoom": body.labels.minzoom,
             "above_icon": body.labels.above_icon,
             "color": body.labels.color,
         }
+        if body.labels.color_claro:
+            payload["labels"]["color_claro"] = body.labels.color_claro
+        if has_field:
+            payload["labels"]["field"] = body.labels.field.strip()
+        if has_parts:
+            parts_out = []
+            for p in body.labels.parts or []:
+                item: Dict[str, Any] = {"type": p.type}
+                if p.type in ("newline", "nl"):
+                    item["type"] = "newline"
+                    item["value"] = "\n"
+                elif p.type == "text":
+                    item["value"] = p.value if p.value is not None else ""
+                else:
+                    col = (p.column or p.field or "").strip()
+                    if not col:
+                        continue
+                    item["column"] = col
+                parts_out.append(item)
+            if parts_out:
+                payload["labels"]["parts"] = parts_out
+                if not payload["labels"].get("field"):
+                    for pp in parts_out:
+                        if pp.get("type") == "field" and pp.get("column"):
+                            payload["labels"]["field"] = pp["column"]
+                            break
         if body.labels.offset is not None and len(body.labels.offset) >= 2:
-            payload["labels"]["offset"] = [float(body.labels.offset[0]), float(body.labels.offset[1])]
+            payload["labels"]["offset"] = [
+                float(body.labels.offset[0]),
+                float(body.labels.offset[1]),
+            ]
         if body.labels.source:
             payload["labels"]["source"] = body.labels.source.strip()
     if body.denue and str((body.data.table or "")).lower() == "c_denue":
@@ -662,7 +730,13 @@ async def visor_admin_upload_icon(
 ) -> Dict[str, Any]:
     content = await file.read()
     try:
-        result = register_custom_icon(icon_key, label or icon_key, content, overwrite=overwrite)
+        result = register_custom_icon(
+            icon_key,
+            label or icon_key,
+            content,
+            overwrite=overwrite,
+            filename=file.filename or "",
+        )
     except ValueError as exc:
         raise _http_from_value_error(exc) from exc
     except RuntimeError as exc:

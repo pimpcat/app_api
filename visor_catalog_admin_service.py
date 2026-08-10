@@ -566,13 +566,18 @@ def _normalize_labels_for_admin(entry: Dict[str, Any]) -> Dict[str, Any]:
     labels = entry.get("labels") or {}
     geometry = entry.get("geometry") or "point"
     default_minz = 16 if geometry == "line" else 14
-    if not labels or labels.get("enabled") is False or not labels.get("field"):
+    parts = labels.get("parts") if isinstance(labels.get("parts"), list) else []
+    has_field = bool(str(labels.get("field") or "").strip())
+    has_parts = bool(parts)
+    if not labels or labels.get("enabled") is False or (not has_field and not has_parts):
         return {
             "enabled": False,
             "field": "",
+            "parts": [],
             "minzoom": default_minz,
             "above_icon": True,
             "color": "#2c3e50",
+            "color_claro": "",
             "offset": [0, 0],
             "source": "centroid" if geometry == "polygon" else "",
         }
@@ -583,12 +588,33 @@ def _normalize_labels_for_admin(entry: Dict[str, Any]) -> Dict[str, Any]:
             offset = [float(off[0]), float(off[1])]
         except (TypeError, ValueError):
             offset = [0, 0]
+    parts_norm: List[Dict[str, Any]] = []
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        ptype = str(p.get("type") or "").lower()
+        if ptype in ("newline", "nl"):
+            parts_norm.append({"type": "newline", "value": "\n"})
+        elif ptype == "text":
+            parts_norm.append({"type": "text", "value": str(p.get("value") or "")})
+        elif ptype == "field":
+            col = str(p.get("column") or p.get("field") or "").strip()
+            if col:
+                parts_norm.append({"type": "field", "column": col})
+    field = str(labels.get("field") or "").strip()
+    if not field:
+        for pp in parts_norm:
+            if pp.get("type") == "field" and pp.get("column"):
+                field = str(pp["column"])
+                break
     return {
         "enabled": True,
-        "field": str(labels.get("field") or "").strip(),
+        "field": field,
+        "parts": parts_norm,
         "minzoom": labels.get("minzoom", default_minz),
         "above_icon": labels.get("above_icon", True),
         "color": labels.get("color") or "#2c3e50",
+        "color_claro": str(labels.get("color_claro") or "").strip(),
         "offset": offset,
         "source": str(labels.get("source") or ("centroid" if geometry == "polygon" else "")),
     }
@@ -605,6 +631,7 @@ def get_layer_admin_detail(layer_id: str) -> Dict[str, Any]:
         raise ValueError("LAYER_NOT_MANAGED")
     data = entry.get("data") or {}
     identify = entry.get("identify") or {}
+    hover = entry.get("hover") or {}
     export_cfg = data.get("export") or {}
     export_columns = data.get("export_columns") or export_cfg.get("columns") or []
     return {
@@ -626,6 +653,12 @@ def get_layer_admin_detail(layer_id: str) -> Dict[str, Any]:
             "title": identify.get("title") or entry.get("label") or lid,
             "fields": _normalize_identify_fields(identify.get("fields")),
         },
+        "hover": {
+            "title": hover.get("title") or "",
+            "fields": _normalize_identify_fields(hover.get("fields")),
+        }
+        if isinstance(hover, dict) and hover.get("fields")
+        else {"title": "", "fields": []},
         "labels": _normalize_labels_for_admin(entry),
         "denue": {
             "codigo_act": list((data.get("filter") or {}).get("codigo_act") or []),

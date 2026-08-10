@@ -70,40 +70,17 @@ def _point_geometry(geom: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def _label_columns_for_layer(layer_key: str) -> List[str]:
     """Columnas de texto necesarias para etiquetas del catálogo (GeoJSON cluster)."""
     from visor_catalog_loader import load_visor_catalog_raw
+    from visor_catalog_validate import collect_label_field_columns
 
     entry = (load_visor_catalog_raw().get("layers") or {}).get(layer_key) or {}
-    labels = entry.get("labels") or {}
-    if labels.get("enabled") is False:
-        return []
-
-    cols: List[str] = []
-
-    def add(col: Any) -> None:
-        if col is None:
-            return
-        name = str(col).strip()
-        if name and name not in cols:
-            cols.append(name)
-
-    field = labels.get("field")
-    if field:
-        add(field)
-    for item in labels.get("fields") or []:
-        add(item if isinstance(item, str) else (item or {}).get("column"))
-    join = labels.get("join") or {}
-    for side in ("left", "right"):
-        for item in join.get(side) or []:
-            add(item)
-
-    return cols
+    return collect_label_field_columns(entry.get("labels") or {})
 
 
 def _identify_columns_for_layer(layer_key: str) -> List[str]:
-    """Columnas de identify.fields del catálogo (GeoJSON cluster + identify)."""
+    """Columnas de identify/hover del catálogo (GeoJSON cluster + tips)."""
     from visor_catalog_loader import load_visor_catalog_raw
 
     entry = (load_visor_catalog_raw().get("layers") or {}).get(layer_key) or {}
-    identify = entry.get("identify") or {}
     cols: List[str] = []
 
     def add(col: Any) -> None:
@@ -113,16 +90,21 @@ def _identify_columns_for_layer(layer_key: str) -> List[str]:
         if name and name not in cols:
             cols.append(name)
 
-    for item in identify.get("fields") or []:
-        if isinstance(item, str):
-            add(item)
-        elif isinstance(item, dict):
-            add(item.get("column") or item.get("field") or item.get("name"))
-    join = identify.get("join") or {}
-    for side in ("left", "right"):
-        for item in join.get(side) or []:
-            add(item)
+    def add_from_block(block: Any) -> None:
+        if not isinstance(block, dict):
+            return
+        for item in block.get("fields") or []:
+            if isinstance(item, str):
+                add(item)
+            elif isinstance(item, dict):
+                add(item.get("column") or item.get("field") or item.get("name"))
+        join = block.get("join") or {}
+        for side in ("left", "right"):
+            for item in join.get(side) or []:
+                add(item)
 
+    add_from_block(entry.get("identify") or {})
+    add_from_block(entry.get("hover") or {})
     return cols
 
 

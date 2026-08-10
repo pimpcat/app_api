@@ -19,7 +19,10 @@ from shapely.geometry.base import BaseGeometry
 
 from cartography_engine.branding import get_branding, resolve_logo_paths
 from cartography_engine.layouts import Box
-from cartography_engine.symbols.legal_texts import ADVERTENCIA_TEXT
+from cartography_engine.symbols.legal_texts import (
+    ADVERTENCIA_TEXT,
+    FECHA_ACTUALIZACION_DEFAULT,
+)
 from cartography_engine.symbols.sip_icons import SIP_CLASSES, draw_sip_glyph
 
 
@@ -32,6 +35,7 @@ class StripContent:
     escala: float
     armado: str = "1 de 1"
     advertencia: str = ADVERTENCIA_TEXT
+    fecha_actualizacion: str = FECHA_ACTUALIZACION_DEFAULT
     index_mun: Optional[BaseGeometry] = None  # PE (marco.pe)
     index_loc: Optional[BaseGeometry] = None  # mgn.localidades_a
     ageb_clave: str = "000-0"
@@ -741,21 +745,34 @@ def draw_info_strip(
     c.rect(bar_x, bar_y, seg, t.bar_h, stroke=0, fill=1)
     c.rect(bar_x + 2 * seg, bar_y, seg, t.bar_h, stroke=0, fill=1)
 
-    # ── Col 5: ADVERTENCIA (título centrado; cuerpo sin prefijo) ──
+    # ── Col 5: ADVERTENCIA + FECHA (título centrado; cuerpo sin prefijo) ──
     warn_raw = str(content.advertencia or ADVERTENCIA_TEXT).strip()
     up_raw = warn_raw.upper()
     if up_raw.startswith("ADVERTENCIA:"):
         warn_raw = warn_raw.split(":", 1)[1].strip()
     elif up_raw.startswith("ADVERTENCIA "):
         warn_raw = warn_raw[11:].lstrip(": ").strip()
+    fecha = str(content.fecha_actualizacion or "").strip()
+    # Si el texto trae fecha embebida (fallback antiguo), quitarla: la fecha va aparte
+    up_body = warn_raw.upper()
+    if "FECHA DE ACTUALIZACIÓN" in up_body:
+        idx = up_body.find("FECHA DE ACTUALIZACIÓN")
+        if idx > 0:
+            warn_raw = warn_raw[:idx].strip().rstrip(".")
     warn_txt = _up(warn_raw)
     warn_w = col_w[5] - 4
     cx5 = xs[5] + col_w[5] / 2.0
-    lines = _wrap(c, warn_txt, "Helvetica", t.warn, warn_w)
     line_step = t.warn * 1.18
-    max_lines = max(5, int((usable_h - t.section * 1.4) / line_step))
+    fecha_line = f"FECHA DE ACTUALIZACIÓN: {_up(fecha)}" if fecha else ""
+    fecha_block = (line_step * 1.35) if fecha_line else 0.0
+    max_lines = max(
+        4, int((usable_h - t.section * 1.4 - fecha_block) / line_step)
+    )
+    lines = _wrap(c, warn_txt, "Helvetica", t.warn, warn_w)
     show = lines[:max_lines]
-    warn_block_h = t.section * 1.25 + title_gap * 0.6 + len(show) * line_step
+    warn_block_h = (
+        t.section * 1.25 + title_gap * 0.6 + len(show) * line_step + fecha_block
+    )
     ay = _vcenter_top(warn_block_h)
     c.setFont("Helvetica-Bold", t.section)
     c.setFillColor(black)
@@ -765,6 +782,10 @@ def draw_info_strip(
     for line in show:
         ay -= line_step
         c.drawString(xs[5], ay, line)
+    if fecha_line:
+        ay -= line_step * 1.15
+        c.setFont("Helvetica-Bold", t.warn)
+        c.drawCentredString(cx5, ay, fecha_line)
 
 
 # Compat con imports antiguos

@@ -83,6 +83,10 @@ def get_settings():
         .strip()
         .lower()
         in ("1", "true", "yes", "on"),
+        "inv_engine_enabled": os.getenv("INV_ENGINE_ENABLED", "true")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on"),
     }
 
 

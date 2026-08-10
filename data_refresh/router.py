@@ -8,6 +8,10 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPExcepti
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from auth.deps import require_admin_user
+from data_refresh.derived_refresh import (
+    list_derived_targets,
+    run_derived_refresh,
+)
 from data_refresh.jobs_store import get_job, list_history_jobs, list_recent_jobs
 from data_refresh.names import assert_job_id
 from data_refresh.indicator_refresh import (
@@ -87,6 +91,30 @@ def data_refresh_history(
             limit=limit, kind=kind, status=status, target_table=target_table
         ),
     }
+
+
+@router.get("/derived")
+def data_refresh_derived_list(_user: Dict[str, Any] = Depends(require_admin_user)):
+    """Tablas derivadas recalculables (KPIs explorador)."""
+    return {"ok": True, "targets": list_derived_targets()}
+
+
+@router.post("/derived/{derived_id}/refresh")
+def data_refresh_derived_refresh(
+    derived_id: str, user: Dict[str, Any] = Depends(require_admin_user)
+):
+    """Ejecuta el recálculo de una tabla derivada y lo registra en el historial."""
+    try:
+        result = run_derived_refresh(
+            derived_id=derived_id, user_id=_user_id(user)
+        )
+        return result
+    except ValueError as exc:
+        raise _http_exc(exc) from exc
+    except Exception as exc:
+        raise HTTPException(
+            500, detail={"ok": False, "message": str(exc)[:500]}
+        ) from exc
 
 
 @router.get("/versions")

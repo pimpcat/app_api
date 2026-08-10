@@ -56,8 +56,20 @@ def collect_mvt_columns(payload: Dict[str, Any]) -> List[str]:
             cols.add(name)
 
     labels = payload.get("labels") or {}
-    if labels.get("field"):
-        cols.add(str(labels["field"]).strip())
+    try:
+        from visor_catalog_validate import collect_label_field_columns
+
+        for name in collect_label_field_columns(labels):
+            cols.add(name)
+    except Exception:
+        if labels.get("field"):
+            cols.add(str(labels["field"]).strip())
+
+    hover = payload.get("hover") or {}
+    for item in hover.get("fields") or []:
+        name = _field_name(item)
+        if name:
+            cols.add(name)
 
     for item in data.get("export_columns") or []:
         if isinstance(item, str) and item.strip():

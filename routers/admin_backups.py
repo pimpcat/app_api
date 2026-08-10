@@ -69,6 +69,24 @@ def backups_get(backup_id: str, _user: Dict[str, Any] = Depends(require_admin_us
     return {"ok": True, "backup": job}
 
 
+@router.delete("/{backup_id}")
+def backups_delete(backup_id: str, _user: Dict[str, Any] = Depends(require_admin_user)):
+    try:
+        return bs.delete_backup(backup_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            404, detail={"ok": False, "message": "BACKUP_NOT_FOUND"}
+        ) from exc
+    except ValueError as exc:
+        msg = str(exc)
+        code = 400 if msg in ("BACKUP_IN_PROGRESS", "BACKUP_ID_INVALID") else 400
+        raise HTTPException(code, detail={"ok": False, "message": msg}) from exc
+    except Exception as exc:
+        raise HTTPException(
+            500, detail={"ok": False, "message": str(exc)[:500]}
+        ) from exc
+
+
 @router.get("/{backup_id}/download")
 def backups_download(
     backup_id: str, _user: Dict[str, Any] = Depends(require_admin_user)

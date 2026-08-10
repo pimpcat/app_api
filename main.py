@@ -77,6 +77,20 @@ else:
         "GroSIG Geography Context deshabilitado (GEOGRAPHY_CONTEXT_ENABLED=false)."
     )
 
+if settings.get("inv_engine_enabled"):
+    try:
+        from inv_engine.router import router as inv_engine_router
+
+        app.include_router(inv_engine_router)
+        logger.info("GroSIG INV Engine habilitado (INV_ENGINE_ENABLED=true).")
+    except Exception as exc:
+        logger.warning(
+            "INV Engine no disponible (Atlas sigue operativo): %s",
+            exc,
+        )
+else:
+    logger.info("GroSIG INV Engine deshabilitado (INV_ENGINE_ENABLED=false).")
+
 try:
     from routers.admin_auth import router as admin_auth_router
     from routers.admin_users import router as admin_users_router
@@ -84,6 +98,8 @@ try:
     from routers.indicators_admin import router as indicators_admin_router
     from routers.theme_admin import router as theme_admin_router
     from routers.theme_public import router as theme_public_router
+    from routers.explorer_admin import router as explorer_admin_router
+    from routers.explorer_public import router as explorer_public_router
     from data_refresh.router import router as data_refresh_router
     from routers.admin_backups import router as admin_backups_router
 
@@ -93,6 +109,8 @@ try:
     app.include_router(indicators_admin_router)
     app.include_router(theme_admin_router)
     app.include_router(theme_public_router)
+    app.include_router(explorer_admin_router)
+    app.include_router(explorer_public_router)
     app.include_router(data_refresh_router)
     app.include_router(admin_backups_router)
 except Exception as exc:

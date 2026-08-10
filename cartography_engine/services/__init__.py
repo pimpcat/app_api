@@ -26,7 +26,10 @@ from cartography_engine.datasource import (
     list_municipalities,
 )
 from cartography_engine.pdf.strip import StripContent
-from cartography_engine.symbols.legal_texts import ADVERTENCIA_TEXT
+from cartography_engine.symbols.legal_texts import (
+    resolve_advertencia,
+    resolve_fecha_actualizacion,
+)
 from cartography_engine.geopdf import GeoViewport, tag_pdf
 from cartography_engine.layouts import LayoutSpec, parse_layout_spec, resolve_layout_spec
 from cartography_engine.layouts import build_layout as build_layout_from_spec
@@ -68,9 +71,18 @@ ATLAS_MAX_MAP_PAGES = 90
 
 
 def health_payload() -> dict[str, Any]:
+    """Contrato canónico Core: único mecanismo para saber si vive el Engine.
+
+    Consumidores: Visor, GroSIG Studio, Cartography Studio, Deployment Manager, Installer.
+    """
     from database import cartography_db_status
+    from cartography_engine.branding import branding_updated_at_iso, resolve_logo_paths
 
     carto = cartography_db_status()
+    templates = list_template_ids()
+    logos = resolve_logo_paths()
+    db_ok = bool(isinstance(carto, dict) and carto.get("ok"))
+    status = "available" if db_ok else "degraded"
     caps = [
         "layers",
         "legend",
@@ -92,7 +104,11 @@ def health_payload() -> dict[str, Any]:
         "engine": ENGINE_NAME,
         "version": __version__,
         "enabled": True,
-        "templates": list_template_ids(),
+        "status": status,
+        "templates": templates,
+        "templates_count": len(templates),
+        "logos_count": len(logos),
+        "branding_updated_at": branding_updated_at_iso(),
         "formats": ["pdf", "svg", "geopdf"],
         "capabilities": caps,
         "cartography_db": carto,
@@ -557,6 +573,11 @@ def _generate_plano_localidad(
     template: dict[str, Any],
     fmt: str,
 ) -> tuple[bytes, str, str]:
+    import logging
+    import time
+
+    log = logging.getLogger("cartography_engine")
+    t0 = time.perf_counter()
     params = request.params or {}
     cve_mun = str(params.get("cve_mun") or "").strip()
     cve_loc = str(params.get("cve_loc") or "").strip()
@@ -576,12 +597,15 @@ def _generate_plano_localidad(
         spec.paper, spec.orientation, legend_items=len(legend), spec=spec
     )
 
+    t_fetch0 = time.perf_counter()
     layers = fetch_template_layers(
         layer_defs,
         cve_mun=feature.cve_mun,
         cve_loc=feature.cve_loc,
         clip_geom=feature.geometry,
     )
+    t_layers = time.perf_counter() - t_fetch0
+    t_lab0 = time.perf_counter()
     labels = fetch_template_labels(
         layer_defs, cve_mun=feature.cve_mun, cve_loc=feature.cve_loc
     )
@@ -591,6 +615,7 @@ def _generate_plano_localidad(
     cd_features = fetch_cd_labeled_points(
         cve_mun=feature.cve_mun, cve_loc=feature.cve_loc, limit=2500
     )
+    t_labels = time.perf_counter() - t_lab0
 
     try:
         mun_feat = fetch_municipality_cartography(feature.cve_mun)
@@ -751,6 +776,15 @@ def _generate_plano_localidad(
         )
 
     if want_plu_multipage(is_urban=is_urban, params=params, template=template):
+        log.info(
+            "plano %s-%s: layers=%.1fs labels=%.1fs (multipage) feats=%s labs=%s",
+            feature.cve_mun,
+            feature.cve_loc,
+            t_layers,
+            t_labels,
+            sum(int(getattr(L, "feature_count", 0) or 0) for L in layers),
+            len(labels or []),
+        )
         return _emit_plu_multipage(
             feature=feature,
             template=template,
@@ -780,7 +814,8 @@ def _generate_plano_localidad(
         localidad=f"{feature.nomgeo} ({feature.cve_loc})",
         escala=float(scale or 0),
         armado="1 de 1",
-        advertencia=ADVERTENCIA_TEXT,
+        advertencia=resolve_advertencia(),
+        fecha_actualizacion=resolve_fecha_actualizacion(),
         index_mun=pe_geom,
         index_loc=index_loc,
         ageb_clave=ageb_clave or "000-0",
@@ -813,7 +848,22 @@ def _generate_plano_localidad(
                 crs=feature.crs,
             )
         ]
-    return _emit(fmt, kwargs, base, geoviewports=geoviewports)
+    t_ren0 = time.perf_counter()
+    out = _emit(fmt, kwargs, base, geoviewports=geoviewports)
+    t_render = time.perf_counter() - t_ren0
+    log.info(
+        "plano %s-%s: layers=%.1fs labels=%.1fs render=%.1fs total=%.1fs feats=%s labs=%s bytes=%s",
+        feature.cve_mun,
+        feature.cve_loc,
+        t_layers,
+        t_labels,
+        t_render,
+        time.perf_counter() - t0,
+        sum(int(getattr(L, "feature_count", 0) or 0) for L in layers),
+        len(labels or []),
+        len(out[0]),
+    )
+    return out
 
 
 def _emit_plu_multipage(
@@ -957,7 +1007,8 @@ def _emit_plu_multipage(
             localidad=f"{feature.nomgeo} ({feature.cve_loc})",
             escala=float(asm_scale or 0),
             armado=f"Índice · {n} cartas",
-            advertencia=ADVERTENCIA_TEXT,
+            advertencia=resolve_advertencia(),
+            fecha_actualizacion=resolve_fecha_actualizacion(),
             index_mun=pe_geom,
             index_loc=index_loc,
             ageb_clave=ageb_clave,
@@ -1039,7 +1090,8 @@ def _emit_plu_multipage(
             localidad=f"{feature.nomgeo} ({feature.cve_loc})",
             escala=float(page_scale or target_scale),
             armado=f"{k} de {n}",
-            advertencia=ADVERTENCIA_TEXT,
+            advertencia=resolve_advertencia(),
+            fecha_actualizacion=resolve_fecha_actualizacion(),
             index_mun=pe_geom,
             index_loc=index_loc,
             ageb_clave=ageb_clave,
@@ -1123,7 +1175,6 @@ def _generate_condensado_estatal(
     import time
 
     from cartography_engine.pdf.condensado_panel import CondensadoPanelContent
-    from cartography_engine.symbols.legal_texts import ADVERTENCIA_TEXT
 
     log = logging.getLogger("cartography_engine")
     t0 = time.perf_counter()
@@ -1165,7 +1216,8 @@ def _generate_condensado_estatal(
         entidad=str(feature.nomgeo or "Guerrero"),
         cve_ent=str(getattr(feature, "cve_ent", None) or feature.cve_mun or "12"),
         escala=float(scale or 0.0),
-        advertencia=ADVERTENCIA_TEXT,
+        advertencia=resolve_advertencia(),
+        fecha_actualizacion=resolve_fecha_actualizacion(),
         index_geom=feature.geometry,
     )
 
@@ -1330,8 +1382,11 @@ def _generate_grosig_croquis(
     template: dict[str, Any],
     fmt: str,
 ) -> tuple[bytes, str, str]:
+    import time
+
     from cartography_engine.pdf.croquis_panel import CroquisPanelContent
 
+    t0 = time.perf_counter()
     cve = str((request.params or {}).get("cve_mun") or "").strip()
     if not cve:
         raise CartographyError("MISSING_CVE_MUN", "params.cve_mun es obligatorio")
@@ -1351,13 +1406,13 @@ def _generate_grosig_croquis(
     layout = build_page_layout(
         spec.paper, spec.orientation, legend_items=max(1, len(legend)), spec=spec
     )
+    t_fetch0 = time.perf_counter()
     layers = fetch_template_layers(
         focus_defs, cve_mun=feature.cve_mun, clip_geom=feature.geometry
     )
     layers = _croquis_ensure_localidades_area(
         layers, cve_mun=feature.cve_mun, clip_geom=feature.geometry
     )
-    labels = fetch_template_labels(focus_defs, cve_mun=feature.cve_mun)
 
     minx, miny, maxx, maxy = feature.geometry.bounds
     # Encaje centrado en el municipio foco (pad_ratio=0.04).
@@ -1373,7 +1428,24 @@ def _generate_grosig_croquis(
             focus_geom=feature.geometry,
             exclude_cve_mun=feature.cve_mun,
         )
-        # Ctx vecinos: localidades de área + cuerpos + nombres mun.
+        layers = list(ctx_layers) + list(layers)
+
+    # Límite estatal por extent (capa diferida; cuenta en layers).
+    from cartography_engine.datasource import fetch_layer, fetch_layer_labels
+
+    for L in layer_defs:
+        if str(L.id or "") == "estados_l":
+            try:
+                data = fetch_layer(L, bbox=bounds)
+                if data is not None:
+                    layers = list(layers) + [data]
+            except Exception:
+                log.exception("croquis estados_l falló")
+    t_layers = time.perf_counter() - t_fetch0
+
+    t_lab0 = time.perf_counter()
+    labels = fetch_template_labels(focus_defs, cve_mun=feature.cve_mun)
+    if ctx_defs:
         ctx_label_defs = [
             L
             for L in ctx_defs
@@ -1393,8 +1465,6 @@ def _generate_grosig_croquis(
             focus_geom=feature.geometry,
             exclude_cve_mun=feature.cve_mun,
         )
-        # z-order: ctx debajo del municipio foco
-        layers = list(ctx_layers) + list(layers)
         labels = list(labels or []) + list(ctx_labels or [])
 
     # Diagnóstico: localidades de área deben traer geometría (sin filtro ambito).
@@ -1424,25 +1494,15 @@ def _generate_grosig_croquis(
     layers, labels = _croquis_mask_ageb_under_localidades(layers, labels)
     labels = _croquis_thin_corriente_labels(labels)
 
-    # Límite estatal + etiqueta de entidad: por extent completo (sin restar el foco).
-    from cartography_engine.datasource import fetch_layer, fetch_layer_labels
-
     for L in layer_defs:
-        lid = str(L.id or "")
-        if lid == "estados_l":
-            try:
-                data = fetch_layer(L, bbox=bounds)
-                if data is not None:
-                    layers = list(layers) + [data]
-            except Exception:
-                log.exception("croquis estados_l falló")
-        elif lid == "entidad" and L.label_field:
+        if str(L.id or "") == "entidad" and L.label_field:
             try:
                 labs = fetch_layer_labels(L, bbox=bounds)
                 if labs:
                     labels = list(labels or []) + list(labs)
             except Exception:
                 log.exception("croquis entidad labels falló")
+    t_labels = time.perf_counter() - t_lab0
 
     scale = compute_map_scale(bounds, layout.map_frame)
     title = str(
@@ -1460,7 +1520,8 @@ def _generate_grosig_croquis(
         municipio=str(feature.nomgeo or ""),
         cve_mun=str(feature.cve_mun or ""),
         escala=float(scale or 0.0),
-        advertencia=ADVERTENCIA_TEXT,
+        advertencia=resolve_advertencia(),
+        fecha_actualizacion=resolve_fecha_actualizacion(),
         index_geom=feature.geometry,
     )
 
@@ -1483,7 +1544,21 @@ def _generate_grosig_croquis(
         geoviewports = [
             _viewport_from_page(page_index=0, layout=layout, bounds=bounds, crs=feature.crs)
         ]
-    return _emit(fmt, kwargs, base, geoviewports=geoviewports)
+    t_ren0 = time.perf_counter()
+    out = _emit(fmt, kwargs, base, geoviewports=geoviewports)
+    t_render = time.perf_counter() - t_ren0
+    log.info(
+        "croquis %s: layers=%.1fs labels=%.1fs render=%.1fs total=%.1fs feats=%s labs=%s bytes=%s",
+        feature.cve_mun,
+        t_layers,
+        t_labels,
+        t_render,
+        time.perf_counter() - t0,
+        sum(int(getattr(L, "feature_count", 0) or 0) for L in layers),
+        len(labels or []),
+        len(out[0]),
+    )
+    return out
 
 
 def _croquis_ensure_localidades_area(

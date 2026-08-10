@@ -447,7 +447,7 @@ def fetch_municipality(cve_mun: str) -> MunicipalityFeature:
       SELECT
         TRIM(BOTH FROM cve_mun::text) AS cve_mun,
         TRIM(BOTH FROM COALESCE(nomgeo::text, '')) AS nomgeo,
-        ST_AsGeoJSON(
+        ST_AsBinary(
           ST_Transform(
             CASE
               WHEN ST_SRID(the_geom) = 0 THEN ST_SetSRID(the_geom, 4326)
@@ -455,7 +455,7 @@ def fetch_municipality(cve_mun: str) -> MunicipalityFeature:
             END,
             %(srid)s
           )
-        ) AS geojson
+        ) AS wkb
       FROM {qualified(T_MUN)}
       WHERE TRIM(BOTH FROM cve_mun::text) = %(cve)s
         AND the_geom IS NOT NULL
@@ -472,7 +472,7 @@ def fetch_municipality(cve_mun: str) -> MunicipalityFeature:
             f"Municipio no encontrado: {cve}",
             status_code=404,
         )
-    geom = _parse_geojson(row.get("geojson"))
+    geom = _parse_row_geom(row)
     if geom is None:
         raise CartographyError(
             "MUNICIPIO_NO_GEOM",
@@ -499,13 +499,13 @@ def fetch_localidad_area(
         return None
     _, srid = _srid_from_settings()
     sql = """
-      SELECT ST_AsGeoJSON(
+      SELECT ST_AsBinary(
                ST_Transform(
                  CASE WHEN ST_SRID(the_geom)=0 THEN ST_SetSRID(the_geom,3857)
                       ELSE the_geom END,
                  %(srid)s
                )
-             ) AS geojson
+             ) AS wkb
         FROM mgn.localidades_a
        WHERE TRIM(BOTH FROM cve_mun::text) = %(mun)s
          AND TRIM(BOTH FROM cve_loc::text) = %(loc)s
@@ -519,7 +519,7 @@ def fetch_localidad_area(
                 row = cur.fetchone()
         if not row:
             return None
-        return _parse_geojson(row.get("geojson"))
+        return _parse_row_geom(row)
     except Exception:
         log.exception("fetch_localidad_area falló")
         return None
@@ -536,12 +536,12 @@ def fetch_municipality_cartography(cve_mun: str) -> MunicipalityFeature:
       SELECT
         TRIM(BOTH FROM cve_mun::text) AS cve_mun,
         TRIM(BOTH FROM COALESCE(nomgeo::text, '')) AS nomgeo,
-        ST_AsGeoJSON(
+        ST_AsBinary(
           ST_Transform(
             CASE WHEN ST_SRID(the_geom)=0 THEN ST_SetSRID(the_geom,3857) ELSE the_geom END,
             %(srid)s
           )
-        ) AS geojson
+        ) AS wkb
       FROM mgn.municipios_a
       WHERE TRIM(BOTH FROM cve_mun::text) = %(cve)s
         AND the_geom IS NOT NULL
@@ -557,7 +557,7 @@ def fetch_municipality_cartography(cve_mun: str) -> MunicipalityFeature:
             f"Municipio no encontrado en cartography: {cve}",
             status_code=404,
         )
-    geom = _parse_geojson(row.get("geojson"))
+    geom = _parse_row_geom(row)
     if geom is None:
         raise CartographyError("MUNICIPIO_NO_GEOM", f"Municipio {cve} sin geometría", status_code=404)
     return MunicipalityFeature(
@@ -763,12 +763,12 @@ def fetch_state_extent() -> MunicipalityFeature:
       SELECT
         TRIM(BOTH FROM COALESCE(cve_ent::text, '12')) AS cve_mun,
         TRIM(BOTH FROM COALESCE(nomgeo::text, 'Guerrero')) AS nomgeo,
-        ST_AsGeoJSON(
+        ST_AsBinary(
           ST_Transform(
             CASE WHEN ST_SRID(the_geom)=0 THEN ST_SetSRID(the_geom,3857) ELSE the_geom END,
             %(srid)s
           )
-        ) AS geojson
+        ) AS wkb
       FROM mgn.estados_a
       WHERE the_geom IS NOT NULL
       LIMIT 1
@@ -779,7 +779,7 @@ def fetch_state_extent() -> MunicipalityFeature:
             row = cur.fetchone()
     if not row:
         raise CartographyError("ESTADO_NOT_FOUND", "Sin geometría de estado en mgn.estados_a", status_code=404)
-    geom = _parse_geojson(row.get("geojson"))
+    geom = _parse_row_geom(row)
     if geom is None:
         raise CartographyError("ESTADO_NO_GEOM", "Estado sin geometría", status_code=404)
     return MunicipalityFeature(
@@ -814,12 +814,12 @@ def fetch_locality(
         TRIM(BOTH FROM cve_loc::text) AS cve_loc,
         TRIM(BOTH FROM COALESCE(nomgeo::text, '')) AS nomgeo,
         TRIM(BOTH FROM COALESCE(ambito::text, '')) AS ambito,
-        ST_AsGeoJSON(
+        ST_AsBinary(
           ST_Transform(
             CASE WHEN ST_SRID(the_geom)=0 THEN ST_SetSRID(the_geom,3857) ELSE the_geom END,
             %(srid)s
           )
-        ) AS geojson
+        ) AS wkb
       FROM marco.l
       WHERE TRIM(BOTH FROM cve_mun::text) = %(mun)s
         AND TRIM(BOTH FROM cve_loc::text) = %(loc)s
@@ -860,7 +860,7 @@ def fetch_locality(
             f"Localidad amanzanada no encontrada: {mun}-{loc}",
             status_code=404,
         )
-    geom = _parse_geojson(row.get("geojson"))
+    geom = _parse_row_geom(row)
     if geom is None:
         raise CartographyError("LOCALIDAD_NO_GEOM", "Localidad sin geometría", status_code=404)
 
@@ -1718,7 +1718,7 @@ def fetch_cd_labeled_points(
             sql_near = f"""
               SELECT
                 {label_expr} AS label_text,
-                ST_AsGeoJSON(ST_Transform(dp.geom, %(srid)s)) AS geojson
+                ST_AsBinary(ST_Transform(dp.geom, %(srid)s)) AS wkb
               FROM marco.cd g
               JOIN marco.l locpoly
                 ON TRIM(BOTH FROM locpoly.cve_mun::text) = %(mun)s
@@ -1744,7 +1744,7 @@ def fetch_cd_labeled_points(
                 sql_attr = f"""
                   SELECT
                     {label_expr} AS label_text,
-                    ST_AsGeoJSON(ST_Transform(dp.geom, %(srid)s)) AS geojson
+                    ST_AsBinary(ST_Transform(dp.geom, %(srid)s)) AS wkb
                   FROM marco.cd g
                   JOIN marco.l locpoly
                     ON TRIM(BOTH FROM locpoly.cve_mun::text) = %(mun)s
@@ -1765,7 +1765,7 @@ def fetch_cd_labeled_points(
                 sql_l = f"""
                   SELECT
                     {label_expr} AS label_text,
-                    ST_AsGeoJSON(ST_Transform(dp.geom, %(srid)s)) AS geojson
+                    ST_AsBinary(ST_Transform(dp.geom, %(srid)s)) AS wkb
                   FROM marco.cd g
                   JOIN marco.l locpoly
                     ON TRIM(BOTH FROM locpoly.cve_mun::text) = %(mun)s
@@ -1786,7 +1786,7 @@ def fetch_cd_labeled_points(
 
     seen: set[tuple[float, float]] = set()
     for row in rows:
-        geom = _parse_geojson(row.get("geojson"))
+        geom = _parse_row_geom(row)
         if geom is None:
             continue
         try:
@@ -1926,7 +1926,7 @@ def fetch_colindantes_near_localidad(
                     mun_filter = f'AND TRIM(BOTH FROM g."{_safe_ident(mun_col)}"::text) = %(mun)s'
 
                 sql = f"""
-                  SELECT ST_AsGeoJSON(ST_Transform({g_raw}, %(srid)s)) AS geojson
+                  SELECT ST_AsBinary(ST_Transform({g_raw}, %(srid)s)) AS wkb
                     FROM {schema}.{table} g
                     JOIN marco.l locpoly
                       ON TRIM(BOTH FROM locpoly.cve_mun::text) = %(mun)s
@@ -1947,7 +1947,7 @@ def fetch_colindantes_near_localidad(
                     rows = cur.fetchall() or []
             geoms = []
             for row in rows:
-                g = _parse_geojson(row.get("geojson"))
+                g = _parse_row_geom(row)
                 if g is not None and not g.is_empty:
                     # poligonos → boundary para trazo
                     gt = getattr(g, "geom_type", "")
@@ -2063,7 +2063,7 @@ def fetch_layer_near_localidad(
                 )"""
 
             sql = f"""
-              SELECT ST_AsGeoJSON(ST_Transform({g_raw}, %(srid)s)) AS geojson
+              SELECT ST_AsBinary(ST_Transform({g_raw}, %(srid)s)) AS wkb
                 FROM {table_sql} g
                 JOIN marco.l locpoly
                   ON TRIM(BOTH FROM locpoly.cve_mun::text) = %(mun)s
@@ -2083,7 +2083,7 @@ def fetch_layer_near_localidad(
 
     geoms: list[BaseGeometry] = []
     for row in rows:
-        g = _parse_geojson(row.get("geojson"))
+        g = _parse_row_geom(row)
         if g is not None:
             geoms.append(g)
     merged = _merge_geoms(geoms)
@@ -2663,7 +2663,7 @@ def fetch_layer_labels(
                         f"THEN ST_Centroid({vis}) "
                         f"ELSE ST_PointOnSurface({vis}) END"
                     )
-                    geojson_expr = f"ST_AsGeoJSON({shape_expr})"
+                    wkb_expr = f"ST_AsBinary({shape_expr})"
                 elif is_area_loc and str(layer.id or "") in (
                     "ctx_municipios",
                     "ctx_localidades_a",
@@ -2685,17 +2685,17 @@ def fetch_layer_labels(
                         f"ELSE ST_PointOnSurface({vis}) END"
                     )
                     # Ya en CRS de mapa
-                    geojson_expr = f"ST_AsGeoJSON({shape_expr})"
+                    wkb_expr = f"ST_AsBinary({shape_expr})"
                 elif is_area_loc:
                     shape_expr = (
                         f"CASE WHEN ST_Within(ST_Centroid({geom_expr}), {geom_expr}) "
                         f"THEN ST_Centroid({geom_expr}) "
                         f"ELSE ST_PointOnSurface({geom_expr}) END"
                     )
-                    geojson_expr = f"ST_AsGeoJSON(ST_Transform({shape_expr}, %(srid)s))"
+                    wkb_expr = f"ST_AsBinary(ST_Transform({shape_expr}, %(srid)s))"
                 else:
                     shape_expr = f"ST_Centroid({geom_expr})"
-                    geojson_expr = f"ST_AsGeoJSON(ST_Transform({shape_expr}, %(srid)s))"
+                    wkb_expr = f"ST_AsBinary(ST_Transform({shape_expr}, %(srid)s))"
                 group_sql = ""
                 # Localidades de área: mayor área primero → 70–90% de etiquetas en las grandes.
                 if str(layer.id or "") in (
@@ -2713,9 +2713,9 @@ def fetch_layer_labels(
                     )
                 select_label = f'TRIM(BOTH FROM g."{label_col}"::text) AS label_text'
             if along:
-                geojson_expr = f"ST_AsGeoJSON(ST_Transform({shape_expr}, %(srid)s))"
+                wkb_expr = f"ST_AsBinary(ST_Transform({shape_expr}, %(srid)s))"
             elif is_ageb:
-                geojson_expr = f"ST_AsGeoJSON(ST_Transform({shape_expr}, %(srid)s))"
+                wkb_expr = f"ST_AsBinary(ST_Transform({shape_expr}, %(srid)s))"
             if extent_order_prefix and not group_sql:
                 # Priorizar etiquetas del margen del mapa cuando hay LIMIT.
                 # (No combinar con GROUP BY: Postgres exige agregados.)
@@ -2733,7 +2733,7 @@ def fetch_layer_labels(
                 {suffix_select}
                 {select_label},
                 {ambito_select_sql},
-                {geojson_expr} AS geojson
+                {wkb_expr} AS wkb
               FROM {table_sql} g
               {join_sql}
               WHERE {where_sql}
@@ -2829,7 +2829,7 @@ def fetch_layer_labels(
                 text = formatted
             elif not text:
                 continue
-        geom = _parse_geojson(row.get("geojson"))
+        geom = _parse_row_geom(row)
         if geom is None:
             continue
         raw_items.append({"text": text, "geometry": geom})
@@ -3110,7 +3110,7 @@ def fetch_vialidad_labels(
                     UPPER(TRIM(BOTH FROM g."{nom_id}"::text)) AS nom,
                     {tipo_sel} AS tipo,
                     {cve_sel} AS cve,
-                    ST_AsGeoJSON(ST_Transform({geom_expr}, %(srid)s)) AS geojson
+                    ST_AsBinary(ST_Transform({geom_expr}, %(srid)s)) AS wkb
                   FROM marco."{_safe_ident(table_name)}" g
                   {join_sql}
                   WHERE {" AND ".join(where)}
@@ -3144,7 +3144,7 @@ def fetch_vialidad_labels(
                     cve = digits.zfill(5)[-5:]
             # Clave: cvevial si existe (INEGI); si no, nombre
             key = f"CVE:{cve}" if cve else f"NOM:{nom.upper()}"
-            geom = _parse_geojson(row.get("geojson"))
+            geom = _parse_row_geom(row)
             if geom is None:
                 continue
             slot = groups.get(key)
@@ -3413,9 +3413,9 @@ def fetch_labels_near_localidad(
             sql = f"""
               SELECT
                 TRIM(BOTH FROM g."{label_col}"::text) AS label_text,
-                ST_AsGeoJSON(
+                ST_AsBinary(
                   ST_Transform(ST_Centroid({g_raw}), %(srid)s)
-                ) AS geojson
+                ) AS wkb
               FROM {table_sql} g
               JOIN marco.l locpoly
                 ON TRIM(BOTH FROM locpoly.cve_mun::text) = %(mun)s
@@ -3442,7 +3442,7 @@ def fetch_labels_near_localidad(
             continue
         if text.isdigit():
             text = str(int(text))
-        geom = _parse_geojson(row.get("geojson"))
+        geom = _parse_row_geom(row)
         if geom is None:
             continue
         labels.append(
@@ -3515,13 +3515,13 @@ def fetch_sip_points(
 
             sql = f"""
               SELECT
-                ST_AsGeoJSON(
+                ST_AsBinary(
                   ST_Transform(
                     CASE WHEN ST_SRID(g."{geom_col}")=0 THEN ST_SetSRID(g."{geom_col}",3857)
                          ELSE g."{geom_col}" END,
                     %(srid)s
                   )
-                ) AS geojson
+                ) AS wkb
                 {select_extra}
               FROM marco.sip g
               JOIN marco.l locpoly
@@ -3549,13 +3549,13 @@ def fetch_sip_points(
                 _safe_rollback(conn)
                 sql2 = f"""
                   SELECT
-                    ST_AsGeoJSON(
+                    ST_AsBinary(
                       ST_Transform(
                         CASE WHEN ST_SRID(g."{geom_col}")=0 THEN ST_SetSRID(g."{geom_col}",3857)
                              ELSE g."{geom_col}" END,
                         %(srid)s
                       )
-                    ) AS geojson
+                    ) AS wkb
                     {select_extra}
                   FROM marco.sip g
                   WHERE g."{geom_col}" IS NOT NULL
@@ -3567,7 +3567,7 @@ def fetch_sip_points(
                     rows = cur.fetchall() or []
 
             for row in rows:
-                geom = _parse_geojson(row.get("geojson"))
+                geom = _parse_row_geom(row)
                 if geom is None:
                     continue
                 texts = [str(row.get(f"a{i}") or "") for i in range(min(6, len(text_cols)))]
@@ -3669,7 +3669,7 @@ def fetch_colindantes_labels(
                 """
                 sql = f"""
                   SELECT TRIM(BOTH FROM g."{col}"::text) AS ageb,
-                         ST_AsGeoJSON(ST_Transform({pt_expr}, %(srid)s)) AS geojson
+                         ST_AsBinary(ST_Transform({pt_expr}, %(srid)s)) AS wkb
                     FROM {schema}.{table} g
                     JOIN marco.l locpoly
                       ON TRIM(locpoly.cve_mun::text)=%(mun)s
@@ -3710,7 +3710,7 @@ def fetch_colindantes_labels(
         if not text or text.upper() in seen:
             continue
         seen.add(text.upper())
-        geom = _parse_geojson(row.get("geojson"))
+        geom = _parse_row_geom(row)
         if geom is None or getattr(geom, "is_empty", True):
             continue
         out.append(
@@ -3792,7 +3792,7 @@ def fetch_urban_ageb_labels(
                 """
                 sql = f"""
                   SELECT TRIM(BOTH FROM g."{col}"::text) AS ageb,
-                         ST_AsGeoJSON(ST_Transform({pt_expr}, %(srid)s)) AS geojson
+                         ST_AsBinary(ST_Transform({pt_expr}, %(srid)s)) AS wkb
                     FROM marco.{table} g
                    WHERE TRIM(BOTH FROM g.cve_mun::text) = %(mun)s
                      AND TRIM(BOTH FROM g.cve_loc::text) = %(loc)s
@@ -3826,7 +3826,7 @@ def fetch_urban_ageb_labels(
         if key in seen:
             continue
         seen.add(key)
-        geom = _parse_geojson(row.get("geojson"))
+        geom = _parse_row_geom(row)
         if geom is None or getattr(geom, "is_empty", True):
             continue
         out.append(
