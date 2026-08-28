@@ -1,4 +1,4 @@
-"""Borrado seguro de tablas vectoriales c_* / v_c_* del esquema atlas (Visor Studio)."""
+"""Borrado seguro de tablas vectoriales c_* / v_c_* del esquema geo (Visor Studio)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import time
 from typing import Any, Dict, FrozenSet, Optional, Set
 
 from config import get_settings
-from database import get_db
+from database import get_geo_db
 from visor_martin_ready import martin_table_id_set, normalize_martin_source_id
 
 # Tablas/núcleo del Atlas que nunca se borran desde Studio.
@@ -46,7 +46,7 @@ _TABLE_RE = re.compile(r"^(c_|v_c_)[a-z0-9_]+$", re.IGNORECASE)
 def assert_droppable_table_name(table: str) -> str:
     name = normalize_martin_source_id(table) or (table or "").strip().lower()
     if not name or not _TABLE_RE.match(name):
-        raise ValueError("INVALID_TABLE:Solo se pueden borrar tablas c_* / v_c_* del esquema atlas")
+        raise ValueError("INVALID_TABLE:Solo se pueden borrar tablas c_* / v_c_* del esquema geo")
     if name in PROTECTED_TABLES:
         raise ValueError(
             f"PROTECTED_TABLE:La tabla {name} es del núcleo del Atlas y no se puede borrar desde Studio"
@@ -57,7 +57,7 @@ def assert_droppable_table_name(table: str) -> str:
 
 
 def postgis_table_exists(schema: str, table: str) -> bool:
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -71,14 +71,14 @@ def postgis_table_exists(schema: str, table: str) -> bool:
 
 def drop_postgis_table(table: str) -> Dict[str, Any]:
     """
-    DROP TABLE IF EXISTS atlas.<table> CASCADE.
+    DROP TABLE IF EXISTS geo.<table> CASCADE.
     No toca catalog.json ni Martin (Martin lo quita en reload_interval).
     """
     name = assert_droppable_table_name(table)
     settings = get_settings()
-    schema = settings.get("schema") or "atlas"
+    schema = settings.get("geo_schema") or "geo"
     existed = postgis_table_exists(schema, name)
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             # Identificadores ya validados (solo [a-z0-9_]).
             cur.execute(f'DROP TABLE IF EXISTS "{schema}"."{name}" CASCADE')

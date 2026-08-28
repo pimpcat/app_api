@@ -1,9 +1,14 @@
-"""Nombres de tablas PostGIS en esquema atlas (renombres 2026)."""
+"""Nombres de tablas PostGIS (renombres 2026).
+
+SCHEMA / qualified → BD atlas (tab_*, admin).
+GEO_SCHEMA / qualified_geo → AMIGO-NN.geo (capas Visor / Geography / INV).
+"""
 
 from config import get_settings
 
-# Esquema PostGIS dentro de la base (ATLAS_SCHEMA en .env). No confundir con DB_NAME.
+# Esquema tabular legacy (ATLAS_SCHEMA). No confundir con DB_NAME ni con GEO_SCHEMA.
 SCHEMA = get_settings()["schema"]
+GEO_SCHEMA = get_settings()["geo_schema"]
 
 # Marco municipal y contexto
 T_MUN = "c_mun"
@@ -31,7 +36,7 @@ T_HCORRIENTES = "hcorrientes"
 T_HCUERPOS = "hcuerpos"
 T_CURNIVEL = "curnivel"
 
-# Tablas de indicadores (sin cambio de nombre)
+# Tablas de indicadores (sin cambio de nombre) — viven en BD atlas
 T_TAB_MUNICIPAL = "tab_municipal"
 T_TAB_NACIONAL = "tab_nacional"
 T_C_INV = "c_inv"
@@ -40,6 +45,12 @@ T_USO_SUELO = "usosuelo"
 
 
 def qualified(table: str) -> str:
-    """Identificador atlas.tabla entre comillas."""
+    """Identificador atlas.tabla (tab_* / legacy)."""
     safe = table.replace('"', '""')
     return f'{SCHEMA}."{safe}"'
+
+
+def qualified_geo(table: str) -> str:
+    """Identificador geo.tabla en AMIGO-NN (capas espaciales)."""
+    safe = table.replace('"', '""')
+    return f'{GEO_SCHEMA}."{safe}"'

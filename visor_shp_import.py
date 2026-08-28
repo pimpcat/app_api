@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from config import get_settings
-from database import get_db
+from database import get_geo_db
 
 
 def _slug_table(value: str) -> str:
@@ -24,9 +24,9 @@ def _slug_table(value: str) -> str:
     return base[:63]
 
 
-def _pg_connection_string() -> str:
+def _pg_connection_string(*, database_url: Optional[str] = None) -> str:
     settings = get_settings()
-    url = settings.get("database_url") or ""
+    url = (database_url or settings.get("database_url") or "").strip()
     if not url:
         raise RuntimeError("DATABASE_URL missing")
     parsed = urlparse(url.replace("postgresql://", "postgres://", 1))
@@ -34,7 +34,12 @@ def _pg_connection_string() -> str:
     port = parsed.port or 5432
     user = parsed.username or ""
     password = parsed.password or ""
-    dbname = (parsed.path or "").lstrip("/") or settings.get("database_name") or "atlas"
+    default_db = (
+        settings.get("database_name")
+        if not database_url
+        else None
+    ) or "atlas"
+    dbname = (parsed.path or "").lstrip("/") or default_db
     parts = [f"host={host}", f"port={port}", f"dbname={dbname}"]
     if user:
         parts.append(f"user={user}")
@@ -90,6 +95,7 @@ def _ogr2ogr_import(
     schema: str,
     *,
     nlt: str = "PROMOTE_TO_MULTI",
+    database_url: Optional[str] = None,
 ) -> None:
     """Importa SHP a PostGIS.
 
@@ -99,7 +105,7 @@ def _ogr2ogr_import(
     ``nlt``: p. ej. ``POINT`` (capas punto) o ``PROMOTE_TO_MULTI`` (línea/polígono).
     """
     nlt_val = (nlt or "PROMOTE_TO_MULTI").strip().upper() or "PROMOTE_TO_MULTI"
-    conn = _pg_connection_string()
+    conn = _pg_connection_string(database_url=database_url)
     qualified = f"{schema}.{table}"
     cmd = [
         "ogr2ogr",
@@ -130,7 +136,7 @@ def _ogr2ogr_import(
 
 
 def _table_exists(schema: str, table: str) -> bool:
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -154,7 +160,7 @@ def _geometry_type(schema: str, table: str) -> str:
 
 def _geometry_type_detail(schema: str, table: str) -> str:
     """Tipo PostGIS normalizado: point, multipoint, line, multiline, polygon, multipolygon."""
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -181,7 +187,7 @@ def _geometry_type_detail(schema: str, table: str) -> str:
 
 
 def _list_columns(schema: str, table: str) -> List[Dict[str, str]]:
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -207,7 +213,7 @@ def _list_columns(schema: str, table: str) -> List[Dict[str, str]]:
 
 
 def _feature_count(schema: str, table: str) -> int:
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(f'SELECT COUNT(*) AS n FROM "{schema}"."{table}"')
             row = cur.fetchone()
@@ -222,7 +228,8 @@ def import_shapefile(
     if not content:
         raise ValueError("EMPTY_FILE")
     settings = get_settings()
-    schema = settings.get("schema") or "atlas"
+    schema = settings.get("geo_schema") or "geo"
+    geo_url = (settings.get("geo_database_url") or "").strip() or None
     safe_name = _slug_table(table_hint or Path(filename or "upload").stem)
     if _table_exists(schema, safe_name):
         raise ValueError(f"TABLE_EXISTS:{safe_name}")
@@ -237,7 +244,7 @@ def import_shapefile(
         archive.write_bytes(content)
         folder = _extract_shp_dir(archive)
         shp_path = _find_shp_file(folder)
-        _ogr2ogr_import(shp_path, safe_name, schema)
+        _ogr2ogr_import(shp_path, safe_name, schema, database_url=geo_url)
 
     geometry = _geometry_type(schema, safe_name)
     columns = _list_columns(schema, safe_name)

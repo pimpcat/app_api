@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
 from auth.deps import require_admin_user
@@ -21,7 +21,8 @@ from geography_context.services import (
     health_payload,
     public_catalog_payload,
 )
-from tables import SCHEMA
+from http_errors import http_500, http_error, http_write_failed
+from tables import GEO_SCHEMA
 
 router = APIRouter(tags=["geography-context"])
 
@@ -46,18 +47,11 @@ def geography_catalog_public():
     try:
         return public_catalog_payload()
     except FileNotFoundError as exc:
-        raise HTTPException(
-            503, detail={"ok": False, "error": "CATALOG_MISSING", "message": str(exc)}
-        ) from exc
+        raise http_error(503, str(exc), error="CATALOG_MISSING") from exc
     except ConfigJsonSyntaxError as exc:
-        raise HTTPException(
-            503,
-            detail={"ok": False, "error": "CONFIG_JSON_SYNTAX", "message": str(exc)},
-        ) from exc
+        raise http_error(503, str(exc), error="CONFIG_JSON_SYNTAX") from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "error": "CATALOG_LOAD_FAILED", "message": str(exc)}
-        ) from exc
+        raise http_500(error="CATALOG_LOAD_FAILED", log_exc=exc) from exc
 
 
 @router.get("/geography-context/contexto")
@@ -78,12 +72,9 @@ def geography_admin_meta(_user: Dict[str, Any] = Depends(require_admin_user)):
     try:
         return admin_meta()
     except ConfigJsonSyntaxError as exc:
-        raise HTTPException(
-            503,
-            detail={"ok": False, "error": "CONFIG_JSON_SYNTAX", "message": str(exc)},
-        ) from exc
+        raise http_error(503, str(exc), error="CONFIG_JSON_SYNTAX") from exc
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="GEO_META_FAILED", log_exc=exc) from exc
 
 
 @router.get("/api/geography-context/admin/catalog")
@@ -91,7 +82,7 @@ def geography_admin_catalog_get(_user: Dict[str, Any] = Depends(require_admin_us
     try:
         return get_admin_catalog()
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="GEO_LOAD_FAILED", log_exc=exc) from exc
 
 
 @router.put("/api/geography-context/admin/catalog")
@@ -101,16 +92,9 @@ def geography_admin_catalog_put(
     try:
         return save_admin_catalog(body.catalog, user_id=_user_id(user))
     except ValueError as exc:
-        raise HTTPException(400, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_error(400, str(exc), error="VALIDATION") from exc
     except OSError as exc:
-        raise HTTPException(
-            500,
-            detail={
-                "ok": False,
-                "error": "CATALOG_WRITE_FAILED",
-                "message": f"No se pudo escribir catalog.json (¿volumen rw?): {exc}",
-            },
-        ) from exc
+        raise http_write_failed(exc) from exc
 
 
 @router.get("/api/geography-context/admin/tables/{table_name}/columns")
@@ -119,8 +103,8 @@ def geography_admin_table_columns(
 ):
     try:
         cols = list_table_columns(table_name)
-        return {"ok": True, "table": table_name, "schema": SCHEMA, "columns": cols}
+        return {"ok": True, "table": table_name, "schema": GEO_SCHEMA, "columns": cols}
     except ValueError as exc:
-        raise HTTPException(400, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_error(400, str(exc), error="VALIDATION") from exc
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="GEO_COLUMNS_FAILED", log_exc=exc) from exc

@@ -6,13 +6,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
+from config import env_flag
 
 DEFAULT_CATALOG = Path("/config/inv/catalog.json")
 
@@ -21,7 +15,7 @@ DEFAULT_CATALOG = Path("/config/inv/catalog.json")
 def get_inv_settings() -> dict:
     catalog_raw = os.getenv("INV_CATALOG_PATH", "").strip()
     return {
-        "enabled": _env_bool("INV_ENGINE_ENABLED", True),
+        "enabled": env_flag("INV_ENGINE_ENABLED", True),
         "catalog_path": Path(catalog_raw).resolve() if catalog_raw else None,
     }
 

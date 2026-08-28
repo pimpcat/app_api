@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, Optional
 
-from config_json_errors import verify_json_roundtrip
+from config_io import save_json_atomic
 from inv_engine.catalog_loader import (
     invalidate_inv_catalog_cache,
     inv_catalog_path,
@@ -17,16 +12,6 @@ from inv_engine.catalog_loader import (
     validate_inv_catalog,
 )
 from visor_catalog_admin_service import record_audit
-
-
-def _write_backup(path: Path) -> Path:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = path.with_name(f"catalog.json.bak.{stamp}")
-    if path.is_file():
-        shutil.copy2(path, backup)
-        rolling = path.with_name("catalog.json.bak")
-        shutil.copy2(path, rolling)
-    return backup
 
 
 def _audit_snapshot(catalog: Dict[str, Any]) -> Dict[str, Any]:
@@ -46,14 +31,7 @@ def save_inv_catalog(
     before = load_inv_catalog_raw()
     validated = validate_inv_catalog(data)
     path = inv_catalog_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    backup = _write_backup(path)
-    verify_json_roundtrip(validated)
-    tmp = path.with_suffix(".json.tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(validated, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
+    io_result = save_json_atomic(path, validated)
     invalidate_inv_catalog_cache()
     if user_id is not None:
         record_audit(
@@ -65,9 +43,9 @@ def save_inv_catalog(
         )
     return {
         "ok": True,
-        "path": str(path),
+        "path": io_result["path"],
         "indicators_count": len(validated.get("indicators") or []),
         "groups_count": len(validated.get("groups") or []),
-        "backup": str(backup) if backup.exists() else None,
+        "backup": io_result.get("backup") or io_result.get("rolling_backup"),
         "catalog": validated,
     }

@@ -47,13 +47,22 @@ def _resolve_admin_user(
     user_id = payload.get("sub")
     if user_id is None:
         return None, "INVALID_TOKEN"
-    user = get_user_by_id(int(user_id))
+    try:
+        user = get_user_by_id(int(user_id))
+    except (TypeError, ValueError):
+        return None, "INVALID_TOKEN"
+    except Exception:
+        # Fallo de BD (p.ej. atlas_admin.users no está en GRO) ≠ token inválido.
+        return None, "ADMIN_DB"
     if not user:
         return None, "USER_NOT_FOUND"
     if not user.get("active"):
         return None, "USER_INACTIVE"
     if str(user.get("role") or "").strip() != "visor_admin":
         return None, "FORBIDDEN_ROLE"
+    user["cve_ent"] = str(payload.get("cve_ent") or "").strip() or None
+    user["instancia_clave"] = str(payload.get("instancia") or "").strip() or None
+    user["connection_key"] = str(payload.get("connection_key") or "").strip() or None
     return user, None
 
 
@@ -78,9 +87,18 @@ async def require_admin_user(
         "USER_NOT_FOUND": "Usuario admin no encontrado en la base de datos",
         "USER_INACTIVE": "Usuario admin desactivado",
         "FORBIDDEN_ROLE": "El usuario no tiene rol visor_admin",
+        "ADMIN_DB": "No se pudo leer atlas_admin.users en la BD operativa (AMIGO impl / GRO)",
     }
+    # Rol insuficiente → 403. Error de BD admin → 503 (no borrar JWT en el front).
+    # Token ausente/inválido → 401 para que adminFetch limpie sesión.
+    if reason == "FORBIDDEN_ROLE":
+        status = 403
+    elif reason == "ADMIN_DB":
+        status = 503
+    else:
+        status = 401
     raise HTTPException(
-        status_code=401,
+        status_code=status,
         detail={
             "ok": False,
             "error": reason or "UNAUTHORIZED",

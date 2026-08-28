@@ -6,13 +6,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
+from config import env_flag
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_CATALOG = Path("/config/geography/catalog.json")
@@ -22,7 +16,7 @@ DEFAULT_CATALOG = Path("/config/geography/catalog.json")
 def get_geography_settings() -> dict:
     catalog_raw = os.getenv("GEOGRAPHY_CATALOG_PATH", "").strip()
     return {
-        "enabled": _env_bool("GEOGRAPHY_CONTEXT_ENABLED", True),
+        "enabled": env_flag("GEOGRAPHY_CONTEXT_ENABLED", True),
         "catalog_path": Path(catalog_raw).resolve() if catalog_raw else None,
     }
 

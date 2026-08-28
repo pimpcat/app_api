@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from database import get_db
-from tables import qualified
+from database import get_geo_db
+from tables import qualified_geo
 from utils import is_mun_cve3, mun_where_sql, norm_cve_mun, quote_ident
 from visor_attribute_filter import attribute_filter_where_sql, parse_attribute_filter
 from visor_catalog_loader import load_visor_catalog_raw
@@ -84,7 +84,7 @@ def polygon_label_geojson(
         and mun_f is not False
     )
 
-    q_table = qualified(table)
+    q_table = qualified_geo(table)
     q_id = _safe_column(id_col)
     q_geom = quote_ident("the_geom")
     col_aliases = [(c, f"lbl_{i}") for i, c in enumerate(label_cols)]
@@ -106,9 +106,10 @@ def polygon_label_geojson(
 
     attr_f = parse_attribute_filter(data)
     if attr_f:
-        attr_sql = attribute_filter_where_sql(attr_f)
+        attr_sql, attr_params = attribute_filter_where_sql(attr_f)
         if attr_sql:
             where_parts.append(attr_sql)
+            params.update(attr_params)
 
     where_sql = " AND ".join(where_parts)
     sql = f"""
@@ -121,7 +122,7 @@ def polygon_label_geojson(
     """
 
     features: List[Dict[str, Any]] = []
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params or None)
             rows = cur.fetchall()

@@ -67,6 +67,7 @@ def build_indicator_payload(
     cve_mun: Optional[str] = None,
     nom_mun: Optional[str] = None,
     *,
+    cve_ent: Optional[str] = None,
     allow_disabled: bool = False,
 ) -> Dict[str, Any]:
     """Resuelve un indicador del catálogo vía perfil declarativo (Fase 9)."""
@@ -85,6 +86,13 @@ def build_indicator_payload(
         pass
 
     cve, nom = _sel(cve_mun, nom_mun)
+    ent = (cve_ent or "").strip() or None
+
+    # AMIGO: indicadores ranking municipal cableados (feature flag)
+    amigo_out = _try_amigo_municipal_ranking(key, cve, nom, cve_ent=ent)
+    if amigo_out is not None:
+        return amigo_out
+
     try:
         data = build_from_catalog_indicator(ind, cve, nom)
     except ProfileError as exc:
@@ -100,7 +108,139 @@ def build_indicator_payload(
             out[k] = v
     if "ok" not in out:
         out["ok"] = True
+    if ent and "cve_ent" not in out:
+        out["cve_ent"] = ent.zfill(2)[-2:] if ent.isdigit() or ent.isalnum() else ent
     return out
+
+
+def _try_amigo_municipal_ranking(
+    indicator_id: str,
+    cve: str,
+    nom: str,
+    *,
+    cve_ent: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Si INDICATORS_DATA_SOURCE=amigo|dual y el id está cableado a AMIGO,
+    construye payload desde repos. dual adjunta _compare vs legacy.
+    """
+    try:
+        from amigo.municipal_ranking_slice import (
+            MUNICIPAL_RANKING_SPECS,
+            build_municipal_ranking_amigo,
+            compare_ranking_payloads,
+            core_clave_for_legacy as mun_core,
+        )
+        from amigo.national_state_slice import (
+            NATIONAL_STATE_SPECS,
+            build_legacy_vista_payload,
+            build_national_state_amigo,
+            compare_national_state_payloads,
+            core_clave_for_legacy as ns_core,
+        )
+        from amigo.states_ranking_slice import (
+            STATES_RANKING_SPECS,
+            build_legacy_states_payload,
+            build_states_ranking_amigo,
+            compare_states_ranking_payloads,
+            core_clave_for_legacy as st_core,
+        )
+        from amigo.final_two_slice import (
+            build_final_amigo,
+            build_legacy_final_payload,
+            compare_final_payloads,
+            core_clave_for_legacy as fin_core,
+        )
+        from amigo.settings import get_amigo_settings
+    except Exception:
+        return None
+
+    is_mun = bool(mun_core(indicator_id))
+    is_ns = bool(ns_core(indicator_id))
+    is_st = bool(st_core(indicator_id))
+    is_fin = bool(fin_core(indicator_id))
+    if not is_mun and not is_ns and not is_st and not is_fin:
+        return None
+
+    settings = get_amigo_settings()
+    source = (settings.get("indicators_data_source") or "legacy").strip().lower()
+    if source not in ("amigo", "dual"):
+        return None
+    if not settings.get("configured"):
+        if source == "amigo":
+            raise IndicatorError(
+                "AMIGO_NOT_CONFIGURED",
+                "INDICATORS_DATA_SOURCE=amigo pero faltan DSNs AMIGO.",
+                status=503,
+            )
+        return None
+
+    try:
+        if is_mun:
+            amigo = build_municipal_ranking_amigo(
+                indicator_id, cve, nom, cve_ent=cve_ent
+            )
+        elif is_ns:
+            amigo = build_national_state_amigo(
+                indicator_id, cve, nom, cve_ent=cve_ent
+            )
+        elif is_st:
+            amigo = build_states_ranking_amigo(
+                indicator_id, cve, nom, cve_ent=cve_ent
+            )
+        else:
+            amigo = build_final_amigo(indicator_id, cve, nom, cve_ent=cve_ent)
+    except Exception as exc:
+        if source == "amigo":
+            raise IndicatorError(
+                "AMIGO_QUERY_FAILED",
+                f"Fallo lectura AMIGO ({indicator_id}): {exc}",
+                status=500,
+            ) from exc
+        return None
+
+    ind = indicator_by_id(indicator_id) or {}
+    meta = _meta_from_catalog(ind)
+    for k, v in meta.items():
+        if k not in amigo:
+            amigo[k] = v
+
+    if source == "dual":
+        try:
+            if is_mun:
+                sort_key = MUNICIPAL_RANKING_SPECS[indicator_id]["sort_key"]
+                legacy = build_from_catalog_indicator(ind, cve, nom)
+                amigo["_compare"] = compare_ranking_payloads(
+                    legacy, amigo, sort_key=sort_key
+                )
+            elif is_ns:
+                sort_key = NATIONAL_STATE_SPECS[indicator_id]["sort_key"]
+                legacy = build_legacy_vista_payload(indicator_id, cve, nom)
+                amigo["_compare"] = compare_national_state_payloads(
+                    legacy, amigo, sort_key=sort_key
+                )
+            elif is_st:
+                st_spec = STATES_RANKING_SPECS[indicator_id]
+                sort_key = st_spec["mun_sort_key"]
+                legacy = build_legacy_states_payload(indicator_id, cve, nom)
+                amigo["_compare"] = compare_states_ranking_payloads(
+                    legacy,
+                    amigo,
+                    sort_key=sort_key,
+                    state_metric=st_spec["state_metric"],
+                )
+            else:
+                legacy = build_legacy_final_payload(indicator_id, cve, nom)
+                amigo["_compare"] = compare_final_payloads(indicator_id, legacy, amigo)
+            amigo["_compare"]["mode"] = "dual"
+        except Exception as exc:
+            amigo["_compare"] = {
+                "match": False,
+                "error": f"legacy_failed: {exc}",
+                "mode": "dual",
+            }
+
+    return amigo
 
 
 def build_habitantes_policia_response(cve: str, nom: str) -> Dict[str, Any]:

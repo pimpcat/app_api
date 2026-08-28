@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from psycopg import sql
 
 from config import get_settings
-from database import get_db
+from database import get_geo_db
 
 _IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$", re.I)
 
@@ -37,7 +37,7 @@ def _validate_ident(name: str) -> str:
 
 
 def _schema() -> str:
-    return get_settings().get("schema") or "atlas"
+    return get_settings().get("geo_schema") or "geo"
 
 
 def _assert_publishable_table(table: str) -> None:
@@ -58,7 +58,7 @@ def _table_has_column(table: str, column: str) -> bool:
     col = (column or "").strip()
     if not col:
         return False
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -121,7 +121,7 @@ def _column_in_indexdef(index_def: str, column: str) -> bool:
 def _index_coverage(table: str) -> List[Dict[str, Any]]:
     """Índices reales de la tabla (pg_indexes); no depende del nombre sugerido por el wizard."""
     schema = _schema()
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -363,7 +363,7 @@ def apply_table_indexes(
             continue
 
         try:
-            with get_db() as conn:
+            with get_geo_db() as conn:
                 with conn.cursor() as cur:
                     if method == "gist":
                         stmt = sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {}.{} USING GIST ({})").format(

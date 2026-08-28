@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
-from tables import SCHEMA, T_C_INV, T_DENUE, T_ITER, T_LOC_PUNTO, qualified
+from tables import GEO_SCHEMA, T_C_INV, T_DENUE, T_ITER, T_LOC_PUNTO, qualified_geo
 from utils import mun_where_sql, norm_cve_mun, quote_ident
 from visor_analysis_loader import inv_campos_analisis, iter_campos_analisis, _flat_fields_from_sections
 from visor_attribute_filter import attribute_filter_where_sql
@@ -141,24 +141,39 @@ def _sql_codigo_act_filter(alias: str, codes: Sequence[int]) -> str:
     return f"({col} IN ({in_list}))"
 
 
-def _sql_filtros_capa_meta(meta: Mapping[str, Any], alias: str, cve: Optional[str]) -> List[str]:
+def _sql_filtros_capa_meta(
+    meta: Mapping[str, Any],
+    alias: str,
+    cve: Optional[str],
+    params: Optional[Dict[str, Any]] = None,
+) -> List[str]:
     parts = list(_sql_filtro_interseccion_poligono(alias, meta.get("geom_column", "the_geom")))
     codes = meta.get("codigo_act")
     if codes:
         parts.append(_sql_codigo_act_filter(alias, codes))
     attr_f = meta.get("attribute_filter")
     if attr_f:
-        attr_sql = attribute_filter_where_sql(attr_f, alias=alias)
+        prefix = f"af_{str(meta.get('id') or 'capa').replace('-', '_')}"
+        attr_sql, attr_params = attribute_filter_where_sql(
+            attr_f, alias=alias, param_prefix=prefix
+        )
         if attr_sql:
             parts.append(attr_sql)
+            if params is not None:
+                params.update(attr_params)
     mun_sql = _sql_mun_filter_clause(meta, alias, cve)
     if mun_sql:
         parts.append(f"({mun_sql})")
     return parts
 
 
-def _sql_filtros_capa_conteo(meta: Mapping[str, Any], alias: str, cve: Optional[str]) -> str:
-    return " AND ".join(_sql_filtros_capa_meta(meta, alias, cve))
+def _sql_filtros_capa_conteo(
+    meta: Mapping[str, Any],
+    alias: str,
+    cve: Optional[str],
+    params: Optional[Dict[str, Any]] = None,
+) -> str:
+    return " AND ".join(_sql_filtros_capa_meta(meta, alias, cve, params))
 
 
 def _from_sql_capa(meta: Mapping[str, Any]) -> Tuple[str, str, str]:
@@ -170,8 +185,8 @@ def _from_sql_capa(meta: Mapping[str, Any]) -> Tuple[str, str, str]:
     join_col = (meta.get("join_column") or "cvegeo").lower()
     tabla = meta["tabla"]
     if geom_tabla:
-        q_geom = qualified(geom_tabla)
-        q_data = qualified(tabla)
+        q_geom = qualified_geo(geom_tabla)
+        q_data = qualified_geo(tabla)
         geom_alias = "loc"
         data_alias = "dat"
         from_sql = (
@@ -182,12 +197,14 @@ def _from_sql_capa(meta: Mapping[str, Any]) -> Tuple[str, str, str]:
         )
         return from_sql, geom_alias, data_alias
     data_alias = "t"
-    return f"{qualified(tabla)} {data_alias}", data_alias, data_alias
+    return f"{qualified_geo(tabla)} {data_alias}", data_alias, data_alias
 
 
-def _sql_exists_capa(meta: Mapping[str, Any], cve: Optional[str]) -> str:
+def _sql_exists_capa(
+    meta: Mapping[str, Any], cve: Optional[str], params: Optional[Dict[str, Any]] = None
+) -> str:
     from_sql, geom_alias, data_alias = _from_sql_capa(meta)
-    filtros = _sql_filtros_capa_meta(meta, geom_alias, cve)
+    filtros = _sql_filtros_capa_meta(meta, geom_alias, cve, params)
     where_sql = " AND ".join(filtros)
     return f"""
         SELECT 1
@@ -358,7 +375,7 @@ def listar_columnas_numericas(conn, nombre_tabla: str) -> List[Dict[str, str]]:
                AND table_name = %s
              ORDER BY ordinal_position
             """,
-            (SCHEMA, tabla),
+            (GEO_SCHEMA, tabla),
         )
         rows = cur.fetchall()
 
@@ -565,8 +582,8 @@ def _listar_localidades_iter_poligono(
     """
     Localidades puntuales dentro del polígono, separadas por presencia de fila en atlas.iter.
     """
-    q_geom_tbl = qualified(T_LOC_PUNTO)
-    q_iter = qualified(T_ITER)
+    q_geom_tbl = qualified_geo(T_LOC_PUNTO)
+    q_iter = qualified_geo(T_ITER)
     q_geom = quote_ident("the_geom")
     q_join = quote_ident("cvegeo")
     intersect = " AND ".join(_sql_filtro_interseccion_poligono("loc"))
@@ -639,8 +656,8 @@ def _ejecutar_conteo_puntos(
     params = _with_mun_cve_param(params, cve)
 
     alias = "pt"
-    q_tbl = qualified(meta["tabla"])
-    where_sql = _sql_filtros_capa_conteo(meta, alias, cve)
+    q_tbl = qualified_geo(meta["tabla"])
+    where_sql = _sql_filtros_capa_conteo(meta, alias, cve, params)
     meta_sql = metadata_poligono_sql("geom4326")
 
     sql = f"""
@@ -689,8 +706,8 @@ def _ejecutar_conteo_puntos(
     if n > 0 and show_detail:
         try:
             detail_alias = "pt"
-            q_tbl = qualified(meta["tabla"])
-            where_parts = _sql_filtros_capa_meta(meta, detail_alias, cve)
+            q_tbl = qualified_geo(meta["tabla"])
+            where_parts = _sql_filtros_capa_meta(meta, detail_alias, cve, params)
             where_detail = " AND ".join(where_parts)
             poly_cte = f"poly AS (\n            {poly_sql}\n        )"
             from_pt = f"{q_tbl} {detail_alias} CROSS JOIN poly"
@@ -787,13 +804,13 @@ def detectar_capas_intersectantes(
             f"""
         hit_{capa_id} AS (
             SELECT EXISTS (
-                {_sql_exists_capa(meta, cve)}
+                {_sql_exists_capa(meta, cve, params)}
             ) AS hit
         )"""
         )
         select_cols.append(f"(SELECT hit FROM hit_{capa_id}) AS hit_{capa_id}")
 
-    q_denue = qualified(T_DENUE)
+    q_denue = qualified_geo(T_DENUE)
     denue_intersect = " AND ".join(_sql_filtro_interseccion_poligono("pt", "the_geom"))
     mun_denue = f" AND ({mun_where_sql('pt', with_cvegeo=False)})" if cve else ""
     codigo_act_norm = "regexp_replace(TRIM(pt.codigo_act::text), '[^0-9]', '', 'g')"
@@ -890,7 +907,7 @@ def ejecutar_analisis_espacial(
 
     from_sql, geom_alias, data_alias = _from_sql_capa(meta)
     select_agg = _sql_agregaciones(columnas_meta, data_alias)
-    filtros = _sql_filtros_capa_meta(meta, geom_alias, cve_norm)
+    filtros = _sql_filtros_capa_meta(meta, geom_alias, cve_norm, params)
     where_sql = " AND ".join(filtros)
     meta_sql = metadata_poligono_sql("geom4326")
 
@@ -1000,7 +1017,9 @@ def ejecutar_analisis_espacial(
     n = int(row.get("registros_intersectados") or 0)
     if meta.get("detail_table") and meta.get("detail_columns") and n > 0:
         from_sql_capa, geom_alias_d, data_alias_d = _from_sql_capa(meta)
-        where_detail = " AND ".join(_sql_filtros_capa_meta(meta, geom_alias_d, cve_norm))
+        where_detail = " AND ".join(
+            _sql_filtros_capa_meta(meta, geom_alias_d, cve_norm, params)
+        )
         poly_cte = f"poly AS (\n            {poly_sql}\n        )"
         detail = _list_generic_detail_rows(
             conn,

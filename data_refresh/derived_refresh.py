@@ -1,6 +1,6 @@
 """Recálculo de tablas derivadas (KPIs / explorador) — alcance acotado 1.0.
 
-Caso único: atlas.municipio_conteos ← c_mun + c_loc_punto + c_denue.
+Caso único: explorador.municipio_conteos ← geo.c_loc_punto + geo.c_denue.
 No es un motor genérico de dependencias.
 """
 
@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from database import get_db
 from data_refresh.jobs_store import get_job, insert_job, new_job_id, update_job
-from tables import T_DENUE, T_LOC_PUNTO, T_MUN, T_MUN_CONTEOS, qualified
+from tables import T_DENUE, T_LOC_PUNTO, T_MUN_CONTEOS
 from visor_catalog_admin_service import record_audit
 
 log = logging.getLogger("data_refresh.derived")
@@ -30,13 +30,14 @@ def list_derived_targets() -> List[Dict[str, Any]]:
             "id": DERIVED_MUNICIPIO_CONTEOS,
             "label": "Conteos del explorador (localidades + DENUE)",
             "target_table": T_MUN_CONTEOS,
-            "sources": [T_MUN, T_LOC_PUNTO, T_DENUE],
+            "sources": [f"geo.{T_LOC_PUNTO}", f"geo.{T_DENUE}"],
             "kpi_slots": ["panel.localidades", "kpi5.unidades_economicas"],
             "description": (
-                "Recalcula atlas.municipio_conteos vía atlas.refresh_municipio_conteos(). "
-                "Usar tras actualizar c_loc_punto o c_denue."
+                "Recalcula explorador.municipio_conteos vía "
+                "explorador.refresh_municipio_conteos() desde geo.c_loc_punto / geo.c_denue. "
+                "Usar tras actualizar esas capas."
             ),
-            "sql_function": "atlas.refresh_municipio_conteos()",
+            "sql_function": "explorador.refresh_municipio_conteos()",
         }
     ]
 
@@ -51,16 +52,16 @@ def _invalidate_explorador() -> None:
 
 
 def refresh_municipio_conteos(*, user_id: Optional[int]) -> Dict[str, Any]:
-    """Ejecuta SELECT atlas.refresh_municipio_conteos(); registra job en historial."""
+    """Ejecuta SELECT explorador.refresh_municipio_conteos(); registra job en historial."""
     job_id = new_job_id()
     t0 = time.perf_counter()
     report: Dict[str, Any] = {
         "kind": "derived",
         "derived_id": DERIVED_MUNICIPIO_CONTEOS,
-        "label": "Recálculo municipio_conteos",
-        "sources": [T_MUN, T_LOC_PUNTO, T_DENUE],
+        "label": "Recálculo explorador.municipio_conteos",
+        "sources": [f"geo.{T_LOC_PUNTO}", f"geo.{T_DENUE}"],
         "kpi_slots": ["panel.localidades", "kpi5.unidades_economicas"],
-        "target_table": T_MUN_CONTEOS,
+        "target_table": f"explorador.{T_MUN_CONTEOS}",
     }
     insert_job(
         job_id=job_id,
@@ -74,15 +75,15 @@ def refresh_municipio_conteos(*, user_id: Optional[int]) -> Dict[str, Any]:
         update_job(job_id, status="applying", report=report)
         with get_db() as conn:
             with conn.cursor() as cur:
-                # Función instalada por sql/001_municipio_conteos.sql
-                cur.execute("SELECT atlas.refresh_municipio_conteos() AS n")
+                # Función instalada por sql/amigo/02_p3b_admin_staging_gro.sql
+                cur.execute("SELECT explorador.refresh_municipio_conteos() AS n")
                 row = cur.fetchone() or {}
                 n_rows = int(row.get("n") or 0)
                 cur.execute(
-                    f"""
+                    """
                     SELECT COUNT(*)::int AS n,
                            MAX(updated_at) AS max_upd
-                      FROM {qualified(T_MUN_CONTEOS)}
+                      FROM explorador.municipio_conteos
                     """
                 )
                 meta_row = cur.fetchone() or {}
@@ -100,7 +101,10 @@ def refresh_municipio_conteos(*, user_id: Optional[int]) -> Dict[str, Any]:
                     "checks": [
                         {
                             "ok": True,
-                            "label": f"{n_rows} municipios procesados en {qualified(T_MUN_CONTEOS)}",
+                            "label": (
+                                f"{n_rows} municipios procesados en "
+                                "explorador.municipio_conteos"
+                            ),
                         },
                         {
                             "ok": True,

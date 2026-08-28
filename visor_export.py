@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape
 import shapefile
 
 from column_resolver import resolve_column
-from tables import SCHEMA, qualified
+from tables import GEO_SCHEMA, qualified_geo
 from utils import mun_where_sql, norm_cve_mun, quote_ident
 from visor_attribute_filter import attribute_filter_where_sql
 from visor_layers import layer_config
@@ -54,7 +54,7 @@ def layer_uses_cvegeo_filter(conn, cfg: Dict[str, Any]) -> bool:
     table = cfg.get("table") or ""
     if not table:
         return False
-    return resolve_column(conn, SCHEMA, table, ("cvegeo", "CVEGEO")) is not None
+    return resolve_column(conn, GEO_SCHEMA, table, ("cvegeo", "CVEGEO")) is not None
 
 
 def layer_geom_column(conn, cfg: Dict[str, Any]) -> str:
@@ -66,7 +66,7 @@ def layer_geom_column(conn, cfg: Dict[str, Any]) -> str:
     if not table:
         return "the_geom"
     return (
-        resolve_column(conn, SCHEMA, table, ("the_geom", "geom", "wkb_geometry"))
+        resolve_column(conn, GEO_SCHEMA, table, ("the_geom", "geom", "wkb_geometry"))
         or "the_geom"
     )
 
@@ -83,7 +83,7 @@ def table_attribute_columns(
             SELECT column_name, udt_name FROM information_schema.columns
              WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position
             """,
-            (SCHEMA, table),
+            (GEO_SCHEMA, table),
         )
         skip_udt = {"geometry", "geography", "bytea"}
         geom_key = (geom_col or "the_geom").lower()
@@ -154,7 +154,7 @@ def _pick_explicit_columns(
             SELECT column_name FROM information_schema.columns
              WHERE table_schema = %s AND table_name = %s
             """,
-            (SCHEMA, source),
+            (GEO_SCHEMA, source),
         )
         all_cols = {r["column_name"].lower() for r in cur.fetchall()}
     return [
@@ -209,12 +209,15 @@ def _geom_expr(geom_col: str) -> str:
     return f"ST_AsGeoJSON(ST_Force2D(ST_Transform({q}, 4326)), 6)::text AS geom_json"
 
 
-def _append_where_parts(cfg: Dict[str, Any], parts: List[str]) -> None:
+def _append_where_parts(
+    cfg: Dict[str, Any], parts: List[str], params: Dict[str, Any]
+) -> None:
     attr_f = cfg.get("attribute_filter")
     if isinstance(attr_f, dict):
-        sql = attribute_filter_where_sql(attr_f)
+        sql, attr_params = attribute_filter_where_sql(attr_f)
         if sql:
             parts.append(sql)
+            params.update(attr_params)
 
 
 def build_select_sql(
@@ -223,21 +226,23 @@ def build_select_sql(
     with_cvegeo: bool,
     geom_col: str,
     apply_mun_filter: bool = True,
+    params: Optional[Dict[str, Any]] = None,
 ) -> str:
+    bind = params if params is not None else {}
     attr = ", ".join(quote_ident(c) for c in cols)
     geom = _geom_expr(geom_col)
     q_geom = quote_ident(geom_col)
     where_parts = [f"{q_geom} IS NOT NULL"]
     if apply_mun_filter:
         where_parts.append(mun_where_sql("", with_cvegeo))
-    _append_where_parts(cfg, where_parts)
+    _append_where_parts(cfg, where_parts, bind)
     where = " AND ".join(where_parts)
     if cfg.get("from_sql"):
         return (
             f"SELECT {attr}, {geom} FROM {cfg['from_sql']}"
             f" WHERE {where} LIMIT {MAX_FEATURES}"
         )
-    table = qualified(cfg["table"])
+    table = qualified_geo(cfg["table"])
     return (
         f"SELECT {attr}, {geom} FROM {table}"
         f" WHERE {where} LIMIT {MAX_FEATURES}"
@@ -249,13 +254,15 @@ def build_count_sql(
     with_cvegeo: bool,
     geom_col: str,
     apply_mun_filter: bool = True,
+    params: Optional[Dict[str, Any]] = None,
 ) -> str:
+    bind = params if params is not None else {}
     where_parts = [f"{quote_ident(geom_col)} IS NOT NULL"]
     if apply_mun_filter:
         where_parts.append(mun_where_sql("", with_cvegeo))
-    _append_where_parts(cfg, where_parts)
+    _append_where_parts(cfg, where_parts, bind)
     where = " AND ".join(where_parts)
-    from_part = cfg["from_sql"] if cfg.get("from_sql") else qualified(cfg["table"])
+    from_part = cfg["from_sql"] if cfg.get("from_sql") else qualified_geo(cfg["table"])
     return f"SELECT COUNT(*)::int AS n FROM {from_part} WHERE {where}"
 
 
@@ -720,9 +727,13 @@ def export_layer(conn, layer_id: str, fmt: str, cve: str, nom_mun: str):
         raise ValueError("NO_COLUMNS")
 
     with_cvegeo = layer_uses_cvegeo_filter(conn, cfg) if apply_mun_filter else False
-    count_sql = build_count_sql(cfg, with_cvegeo, geom_col, apply_mun_filter)
-    sql = build_select_sql(cfg, cols, with_cvegeo, geom_col, apply_mun_filter)
-    sql_params = {"cve": cve} if apply_mun_filter else {}
+    sql_params: Dict[str, Any] = {"cve": cve} if apply_mun_filter else {}
+    count_sql = build_count_sql(
+        cfg, with_cvegeo, geom_col, apply_mun_filter, params=sql_params
+    )
+    sql = build_select_sql(
+        cfg, cols, with_cvegeo, geom_col, apply_mun_filter, params=sql_params
+    )
 
     with conn.cursor() as cur:
         cur.execute(count_sql, sql_params)

@@ -2,11 +2,12 @@
 
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from auth.deps import require_admin_user
 from config_json_errors import ConfigJsonSyntaxError
+from http_errors import http_500, http_error, http_write_failed
 from theme_catalog_loader import (
     load_theme_catalog_raw,
     load_theme_defaults_raw,
@@ -38,13 +39,12 @@ def theme_admin_meta(_user=Depends(require_admin_user)):
             "defaults": defaults,
         }
     except FileNotFoundError as exc:
-        raise HTTPException(
-            404, detail={"ok": False, "error": "THEME_MISSING", "message": str(exc)}
+        raise http_error(
+            404, str(exc), error="THEME_MISSING"
         ) from exc
     except ConfigJsonSyntaxError as exc:
-        raise HTTPException(
-            503,
-            detail={"ok": False, "error": "CONFIG_JSON_SYNTAX", "message": str(exc)},
+        raise http_error(
+            503, str(exc), error="CONFIG_JSON_SYNTAX"
         ) from exc
 
 
@@ -53,7 +53,7 @@ def theme_admin_catalog_get(_user=Depends(require_admin_user)):
     try:
         return {"ok": True, "catalog": load_theme_catalog_raw()}
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="THEME_LOAD_FAILED", log_exc=exc) from exc
 
 
 @router.put("/catalog")
@@ -68,17 +68,8 @@ def theme_admin_catalog_put(
             "catalog": load_theme_catalog_raw(),
         }
     except ValueError as exc:
-        raise HTTPException(
-            400, detail={"ok": False, "error": "VALIDATION", "message": str(exc)}
-        ) from exc
+        raise http_error(400, str(exc), error="VALIDATION") from exc
     except OSError as exc:
-        raise HTTPException(
-            500,
-            detail={
-                "ok": False,
-                "error": "WRITE_FAILED",
-                "message": f"No se pudo escribir el catálogo: {exc}",
-            },
-        ) from exc
+        raise http_write_failed(exc) from exc
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="THEME_SAVE_FAILED", log_exc=exc) from exc

@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from config_json_errors import verify_json_roundtrip
-
+from config_io import save_json_atomic
 from visor_catalog_loader import catalog_path, load_visor_catalog_raw, invalidate_visor_catalog_cache as clear_catalog_cache
 
 
@@ -34,26 +30,9 @@ def invalidate_visor_catalog_cache() -> None:
         pass
 
 
-def _write_backup(path: Path) -> None:
-    if not path.is_file():
-        return
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = path.with_name(f"catalog.json.bak.{stamp}")
-    shutil.copy2(path, backup)
-    rolling = path.with_name("catalog.json.bak")
-    shutil.copy2(path, rolling)
-
-
 def save_catalog(data: Dict[str, Any]) -> Path:
     path = _catalog_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    _write_backup(path)
-    verify_json_roundtrip(data)
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
+    save_json_atomic(path, data)
     invalidate_visor_catalog_cache()
     try:
         from visor_search_loader import clear_search_catalog_cache
@@ -247,6 +226,8 @@ def replace_layer_entry(
     entry = dict(entry)
     entry.setdefault("overlay_key", before.get("overlay_key") or _overlay_key_from_layer_id(lid))
     entry.setdefault("checkbox_id", before.get("checkbox_id") or _checkbox_id_from_layer_id(lid))
+    if before.get("origin") and not entry.get("origin"):
+        entry["origin"] = before.get("origin")
     layers[lid] = entry
 
     current_group = find_layer_group_id(catalog, lid)

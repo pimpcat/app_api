@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
-import shutil
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
 
-from config_json_errors import verify_json_roundtrip
+from config_io import save_json_atomic
 from explorer_catalog_loader import (
     explorer_catalog_path,
     invalidate_explorer_catalog_cache,
@@ -18,27 +15,10 @@ from explorer_catalog_loader import (
 from explorer_catalog_validate import validate_explorer_catalog
 
 
-def _write_backup(path: Path) -> None:
-    if not path.is_file():
-        return
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = path.with_name(f"catalog.json.bak.{stamp}")
-    shutil.copy2(path, backup)
-    rolling = path.with_name("catalog.json.bak")
-    shutil.copy2(path, rolling)
-
-
 def save_explorer_catalog(data: Dict[str, Any]) -> Path:
     validated = validate_explorer_catalog(data)
     path = explorer_catalog_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    _write_backup(path)
-    verify_json_roundtrip(validated)
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(validated, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
+    save_json_atomic(path, validated)
     invalidate_explorer_catalog_cache()
     return path
 

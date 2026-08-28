@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-from config_json_errors import dump_json_object, verify_json_roundtrip
 
 from auth.users import ADMIN_SCHEMA
 from column_resolver import clear_column_cache
@@ -14,13 +11,13 @@ from database import get_db
 from indicator_profiles import list_handlers, list_profiles
 from indicators_catalog_loader import (
     indicators_catalog_path,
-    invalidate_indicators_catalog_cache,
     load_indicators_catalog_raw,
 )
-from presentation_presets_loader import (
-    invalidate_presentation_presets_cache,
-    load_presentation_presets_raw,
+from indicators_catalog_writer import (
+    save_indicators_catalog,
+    validate_indicator_entry,
 )
+from presentation_presets_loader import load_presentation_presets_raw
 from tables import SCHEMA, T_MUN, T_TAB_MUNICIPAL, T_TAB_NACIONAL
 from visor_catalog_admin_service import record_audit
 
@@ -105,40 +102,6 @@ def list_table_columns(table_key: str) -> Dict[str, Any]:
     return {"ok": True, "table": table_key, "schema": SCHEMA, "columns": columns}
 
 
-def _validate_indicator_entry(ind: Dict[str, Any], groups: List[Dict[str, Any]]) -> None:
-    if not ind.get("id"):
-        raise ValueError("Indicador sin id")
-    iid = str(ind["id"]).strip()
-    if not iid.replace("_", "").isalnum() or not iid[0].isalpha():
-        raise ValueError(f"id inválido: {iid}")
-    if not ind.get("label"):
-        raise ValueError(f"{iid}: falta label")
-    gid = ind.get("group_id")
-    group_ids = {g.get("id") for g in groups}
-    if gid and gid not in group_ids:
-        raise ValueError(f"{iid}: group_id desconocido '{gid}'")
-    api = ind.get("api") or {}
-    profile = api.get("response_profile")
-    if not profile:
-        raise ValueError(f"{iid}: falta api.response_profile")
-    if profile not in list_profiles():
-        raise ValueError(f"{iid}: response_profile desconocido '{profile}'")
-    handler = (api.get("handler") or "").strip()
-    if handler and handler not in list_handlers():
-        raise ValueError(f"{iid}: handler desconocido '{handler}'")
-    pres = ind.get("presentation") or {}
-    if not pres.get("template"):
-        raise ValueError(f"{iid}: falta presentation.template")
-    fields = ind.get("fields") or []
-    if not fields:
-        raise ValueError(f"{iid}: se requiere al menos un field")
-    # Misma regla que el loader al leer catalog.json (bar_metrics / chart_metrics / sort_by).
-    from indicators_catalog_loader import _known_templates, _validate_presentation
-    from pathlib import Path
-
-    _validate_presentation(ind, Path("indicators-studio"), _known_templates())
-
-
 def _catalog_audit_snapshot(catalog: Dict[str, Any]) -> Dict[str, Any]:
     indicators = catalog.get("indicators") or []
     return {
@@ -173,52 +136,12 @@ def _indicator_audit_summary(
     return str(label)
 
 
-def _write_catalog_file(catalog: Dict[str, Any]) -> Dict[str, Any]:
-    """Valida y escribe catalog.json (sin auditoría)."""
-    if not isinstance(catalog, dict):
-        raise ValueError("Catálogo inválido")
-    groups = catalog.get("groups") or []
-    indicators = catalog.get("indicators") or []
-    if not groups:
-        raise ValueError("groups vacío")
-    if not indicators:
-        raise ValueError("indicators vacío")
-
-    seen = set()
-    for ind in indicators:
-        if not isinstance(ind, dict):
-            raise ValueError("indicador debe ser objeto")
-        _validate_indicator_entry(ind, groups)
-        iid = ind["id"]
-        if iid in seen:
-            raise ValueError(f"id duplicado: {iid}")
-        seen.add(iid)
-
-    verify_json_roundtrip(catalog)
-
-    path = Path(indicators_catalog_path())
-    backup = path.with_suffix(".json.bak")
-    if path.is_file():
-        backup.write_bytes(path.read_bytes())
-
-    text = dump_json_object(catalog)
-    path.write_text(text, encoding="utf-8")
-    invalidate_indicators_catalog_cache()
-    invalidate_presentation_presets_cache()
-    return {
-        "ok": True,
-        "path": str(path),
-        "indicators_count": len(indicators),
-        "backup": str(backup),
-    }
-
-
 def save_admin_catalog(
     catalog: Dict[str, Any], *, user_id: Optional[int] = None
 ) -> Dict[str, Any]:
     before_catalog = load_indicators_catalog_raw()
     before_snap = _catalog_audit_snapshot(before_catalog)
-    result = _write_catalog_file(catalog)
+    result = save_indicators_catalog(catalog)
     after_snap = _catalog_audit_snapshot(catalog)
     if user_id is not None:
         record_audit(int(user_id), "replace_catalog", None, before_snap, after_snap)
@@ -231,7 +154,7 @@ def upsert_indicator(
     catalog = load_indicators_catalog_raw()
     catalog = json.loads(json.dumps(catalog))
     groups = catalog.get("groups") or []
-    _validate_indicator_entry(entry, groups)
+    validate_indicator_entry(entry, groups)
     indicators = catalog.get("indicators") or []
     iid = entry["id"]
     before_entry: Optional[Dict[str, Any]] = None
@@ -245,7 +168,7 @@ def upsert_indicator(
     if not found:
         indicators.append(entry)
     catalog["indicators"] = indicators
-    result = _write_catalog_file(catalog)
+    result = save_indicators_catalog(catalog)
     result["indicator_id"] = iid
     result["created"] = not found
     if user_id is not None:
@@ -257,6 +180,27 @@ def upsert_indicator(
             _indicator_audit_snapshot(before_entry),
             _indicator_audit_snapshot(entry),
         )
+    # P5/H5: si el entry trae core_contract, upsert también en CORE.
+    core_pub = entry.get("core_contract")
+    if not core_pub and isinstance(entry.get("amigo"), dict):
+        core_pub = entry["amigo"].get("core_contract")
+    if isinstance(core_pub, dict) and core_pub.get("clave"):
+        try:
+            from amigo.core_indicator_writer import upsert_core_indicator
+
+            result["core"] = upsert_core_indicator(core_pub)
+            if not entry.get("core_indicator_key"):
+                entry["core_indicator_key"] = str(core_pub["clave"]).strip()
+                # re-save vínculo presentación → CORE
+                for i, ind in enumerate(catalog.get("indicators") or []):
+                    if ind.get("id") == iid:
+                        catalog["indicators"][i] = entry
+                        break
+                save_indicators_catalog(catalog)
+                result["core_indicator_key"] = entry["core_indicator_key"]
+        except Exception as exc:
+            result["core_error"] = str(exc)[:400]
+            result["ok_core"] = False
     return result
 
 
@@ -276,7 +220,7 @@ def delete_indicator(
     if before_entry is None:
         raise ValueError(f"Indicador no encontrado: {iid}")
     catalog["indicators"] = kept
-    result = _write_catalog_file(catalog)
+    result = save_indicators_catalog(catalog)
     result["deleted"] = iid
     if user_id is not None:
         record_audit(

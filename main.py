@@ -1,6 +1,11 @@
 """
 API Atlas Municipal de Guerrero — FastAPI.
 
+GroSIG — API backend
+Copyright (c) 2025–2026 Víctor Alfonso Jorge Navarro
+Autoría: Víctor Alfonso Jorge Navarro — para INEGI Coordinación Estatal Guerrero.
+Ver /NOTICE y /LICENSE en la raíz del stack.
+
 Monta todos los endpoints REST del Atlas (app_api/routers/api.py).
 """
 
@@ -15,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 settings = get_settings()
 _docs_enabled = bool(settings.get("enable_api_docs"))
+_cors_mode = (settings.get("cors_mode") or "allowlist").strip().lower()
 
 app = FastAPI(
     title="Atlas Gro API",
@@ -25,16 +31,49 @@ app = FastAPI(
     openapi_url="/openapi.json" if _docs_enabled else None,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings["cors_origins"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if _cors_mode == "open":
+    # Laboratorio / capacitación / túneles Cloudflare con hostname aleatorio.
+    # No usar en Internet público: refleja orígenes http(s) arbitrarios.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[],
+        allow_origin_regex=r"^https?://[^/]+$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    logger.warning(
+        "CORS_MODE=open (lab): orígenes http(s) permisivos. "
+        "En producción use CORS_MODE=allowlist y CORS_ORIGINS explícitos."
+    )
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings["cors_origins"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    logger.info(
+        "CORS_MODE=allowlist (%s origen/es): %s",
+        len(settings["cors_origins"]),
+        ", ".join(settings["cors_origins"][:8])
+        + ("…" if len(settings["cors_origins"]) > 8 else ""),
+    )
 
 if not _docs_enabled:
     logger.info("OpenAPI/Swagger deshabilitado (ENABLE_API_DOCS=false).")
+
+from amigo.instance_session_middleware import InstanceSessionMiddleware
+
+app.add_middleware(InstanceSessionMiddleware)
+
+try:
+    from amigo.telemetry_http_middleware import TelemetryHttpMiddleware
+
+    app.add_middleware(TelemetryHttpMiddleware)
+except Exception as exc:
+    logger.warning("TelemetryHttpMiddleware no disponible: %s", exc)
 
 app.include_router(api_router)
 
@@ -94,6 +133,7 @@ else:
 try:
     from routers.admin_auth import router as admin_auth_router
     from routers.admin_users import router as admin_users_router
+    from routers.admin_analytics import router as admin_analytics_router
     from routers.visor_admin import router as visor_admin_router
     from routers.indicators_admin import router as indicators_admin_router
     from routers.theme_admin import router as theme_admin_router
@@ -105,6 +145,7 @@ try:
 
     app.include_router(admin_auth_router)
     app.include_router(admin_users_router)
+    app.include_router(admin_analytics_router)
     app.include_router(visor_admin_router)
     app.include_router(indicators_admin_router)
     app.include_router(theme_admin_router)
@@ -115,6 +156,27 @@ try:
     app.include_router(admin_backups_router)
 except Exception as exc:
     logger.warning("Módulo admin visor/indicadores/tema/data-refresh no disponible: %s", exc)
+
+try:
+    from amigo.router import router as amigo_router
+    from amigo.nodo_router import router as amigo_nodo_router
+    from amigo.telemetry_router import router as telemetry_router
+
+    app.include_router(amigo_router)
+    app.include_router(amigo_nodo_router)
+    app.include_router(telemetry_router)
+    logger.info(
+        "AMIGO Etapa 1 habilitado (/api/amigo/*, /api/amigo/nodo/*, "
+        "/api/entidades, /api/telemetry/*)."
+    )
+    try:
+        from amigo.telemetry_aggregate import start_aggregate_scheduler
+
+        start_aggregate_scheduler()
+    except Exception as agg_exc:
+        logger.warning("Scheduler resumen_diario no iniciado: %s", agg_exc)
+except Exception as exc:
+    logger.warning("Módulo AMIGO no disponible (Atlas legacy sigue operativo): %s", exc)
 
 
 @app.get("/")

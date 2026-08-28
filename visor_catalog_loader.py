@@ -10,7 +10,7 @@ from config_json_errors import ConfigJsonSyntaxError, load_json_object
 
 from visor_attribute_filter import parse_attribute_filter
 
-from tables import T_CLUES, T_DENUE, T_RNC, qualified
+from tables import T_CLUES, T_DENUE, T_RNC, qualified_geo
 
 from visor_analysis_loader import analysis_catalog_for_api
 
@@ -85,7 +85,7 @@ def _denue_from_sql(codigos: Sequence[int]) -> str:
     where_codes = _codigo_act_predicate(codigos)
     return f"""(
         SELECT *
-          FROM {qualified(T_DENUE)}
+          FROM {qualified_geo(T_DENUE)}
          WHERE {where_codes}
     ) AS src"""
 
@@ -94,7 +94,7 @@ def _rnc_from_sql() -> str:
     return f"""(
         SELECT gid, cve_mun, tipo_vial, NULL::text AS cvegeo,
                ST_Simplify(the_geom, 8.0) AS the_geom
-          FROM {qualified(T_RNC)}
+          FROM {qualified_geo(T_RNC)}
     ) AS src"""
 
 

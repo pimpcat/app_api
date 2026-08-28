@@ -1,0 +1,184 @@
+"""Unit tests P2/H4: mold_maps → indicadores.valor + flag DATA_REFRESH_AMIGO_WRITE."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+APP_API = Path(__file__).resolve().parents[1]
+if str(APP_API) not in sys.path:
+    sys.path.insert(0, str(APP_API))
+
+EXPECTED_BASES = [
+    "socio_poblacion",
+    "socio_crecimiento",
+    "socio_edad_mediana",
+    "socio_nacimientos",
+    "socio_defunciones",
+    "socio_unidades_medicas",
+    "socio_escolaridad",
+    "socio_analfabetismo",
+    "viv_participacion_vivh",
+    "viv_servicios_vivh",
+    "eco_poblacion_ocupada",
+    "eco_caracteristicas_economicas",
+    "eco_unidades_economicas",
+    "eco_superficie_agricultura",
+    "gov_inversion_publica",
+    "gov_instituciones_admin_publica",
+    "gov_habitantes_por_policia",
+]
+
+
+def test_mold_to_valor_has_17_bases():
+    from amigo.mold_maps import MOLD_TO_VALOR
+
+    assert sorted(MOLD_TO_VALOR.keys()) == sorted(EXPECTED_BASES)
+    assert len(MOLD_TO_VALOR) == 17
+
+
+def test_supported_refresh_templates_includes_nacional_variants():
+    from amigo.mold_maps import supported_refresh_templates
+
+    tids = supported_refresh_templates()
+    # ≥34: 17 municipales + 17 nacionales; P5 puede sumar ids con core_indicator_key
+    assert len(tids) >= 34
+    for base in EXPECTED_BASES:
+        assert base in tids
+        assert f"{base}__nacional" in tids
+
+
+@pytest.mark.parametrize("base", EXPECTED_BASES)
+def test_mold_spec_municipal_and_nacional_inheritance(base: str):
+    from amigo.mold_maps import mold_spec_for_template
+
+    mun = mold_spec_for_template(base)
+    assert mun is not None
+    assert mun["scope"] == "municipal"
+    assert mun.get("core_clave")
+    assert mun.get("metrics")
+
+    nat = mold_spec_for_template(f"{base}__nacional")
+    assert nat is not None
+    assert nat["scope"] == "nacional"
+    assert nat["core_clave"] == mun["core_clave"]
+    assert set(nat["metrics"].keys()) == set(mun["metrics"].keys())
+
+
+def test_mold_spec_unknown_returns_none():
+    from amigo.mold_maps import mold_spec_for_template
+
+    assert mold_spec_for_template("") is None
+    assert mold_spec_for_template("no_existe") is None
+    assert mold_spec_for_template("fantasma__nacional") is None
+
+
+def test_resolve_metric_aliases_nacimientos():
+    from amigo.mold_maps import mold_spec_for_template, resolve_metric_clave
+
+    spec = mold_spec_for_template("socio_nacimientos")
+    assert resolve_metric_clave("por_naci_2024_redo", spec) == (
+        "por_naci_2024_redo",
+        "2024",
+    )
+    assert resolve_metric_clave("porc_naci_2024_redo", spec) == (
+        "por_naci_2024_redo",
+        "2024",
+    )
+    assert resolve_metric_clave("por_naci_2024", spec) == (
+        "por_naci_2024_redo",
+        "2024",
+    )
+    assert resolve_metric_clave("por_naci_24", spec) == ("por_naci24", "2024")
+
+
+def test_resolve_metric_aliases_defunciones_and_escolaridad():
+    from amigo.mold_maps import mold_spec_for_template, resolve_metric_clave
+
+    defu = mold_spec_for_template("socio_defunciones")
+    assert resolve_metric_clave("defu_por", defu) == ("por_def_ent", "2024")
+    assert resolve_metric_clave("por_def24", defu) == ("por_def_ent", "2024")
+
+    esc = mold_spec_for_template("socio_escolaridad__nacional")
+    assert esc["scope"] == "nacional"
+    assert resolve_metric_clave("graproes", esc) == ("graproes", "2020")
+    assert resolve_metric_clave("GRAPROES", esc) == ("graproes", "2020")
+
+
+def test_escolaridad_core_clave():
+    from amigo.mold_maps import mold_spec_for_template
+
+    spec = mold_spec_for_template("socio_escolaridad")
+    assert spec["core_clave"] == "grado_promedio_escolaridad"
+
+
+def test_mold_spec_from_catalog_refresh_mold(monkeypatch: pytest.MonkeyPatch):
+    """P5: sin mapa estático, usa refresh_mold del catálogo."""
+    from amigo import mold_maps
+
+    fake = {
+        "indicators": [
+            {
+                "id": "piloto_p5_demo",
+                "enabled": True,
+                "core_indicator_key": "piloto_p5",
+                "refresh_mold": {
+                    "core_clave": "piloto_p5",
+                    "metrics": {
+                        "valor_demo": {"periodo": "2024", "metrica_clave": "valor_demo"},
+                    },
+                },
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        "indicators_catalog_loader.load_indicators_catalog_raw",
+        lambda: fake,
+    )
+    # También parchea el import local dentro de _spec_from_catalog
+    import indicators_catalog_loader as icl
+
+    monkeypatch.setattr(icl, "load_indicators_catalog_raw", lambda: fake)
+
+    assert "piloto_p5_demo" not in mold_maps.MOLD_TO_VALOR
+    spec = mold_maps.mold_spec_for_template("piloto_p5_demo")
+    assert spec is not None
+    assert spec["scope"] == "municipal"
+    assert spec["core_clave"] == "piloto_p5"
+    assert spec["source"] == "catalog_mold"
+    assert mold_maps.resolve_metric_clave("valor_demo", spec) == ("valor_demo", "2024")
+
+    nat = mold_maps.mold_spec_for_template("piloto_p5_demo__nacional")
+    assert nat is not None
+    assert nat["scope"] == "nacional"
+
+
+@pytest.mark.parametrize(
+    "flag,write_atlas,write_amigo",
+    [
+        ("off", True, False),
+        ("dual", True, True),
+        ("amigo_only", False, True),
+        ("INVALID", True, False),  # settings normaliza a off
+    ],
+)
+def test_data_refresh_amigo_write_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+    write_atlas: bool,
+    write_amigo: bool,
+):
+    from amigo import settings as amigo_settings
+
+    monkeypatch.setenv("DATA_REFRESH_AMIGO_WRITE", flag)
+    amigo_settings.clear_amigo_settings_cache()
+    try:
+        mode = amigo_settings.get_amigo_settings().get("data_refresh_amigo_write")
+        expected_mode = flag if flag in ("off", "dual", "amigo_only") else "off"
+        assert mode == expected_mode
+        assert (mode != "amigo_only") is write_atlas
+        assert (mode in ("dual", "amigo_only")) is write_amigo
+    finally:
+        amigo_settings.clear_amigo_settings_cache()

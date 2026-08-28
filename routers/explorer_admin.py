@@ -2,7 +2,7 @@
 
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from auth.deps import require_admin_user
@@ -13,6 +13,7 @@ from explorer_catalog_loader import (
 )
 from explorer_catalog_validate import DEFAULT_EXPLORER_CATALOG
 from explorer_catalog_writer import save_explorer_catalog
+from http_errors import http_500, http_error, http_write_failed
 
 router = APIRouter(prefix="/api/explorer/admin", tags=["explorer-admin"])
 
@@ -31,22 +32,12 @@ def explorer_admin_meta(_user=Depends(require_admin_user)):
             "defaults": DEFAULT_EXPLORER_CATALOG,
         }
     except FileNotFoundError as exc:
-        raise HTTPException(
-            404,
-            detail={
-                "ok": False,
-                "error": "EXPLORER_MISSING",
-                "message": str(exc),
-            },
+        raise http_error(
+            404, str(exc), error="EXPLORER_MISSING"
         ) from exc
     except ConfigJsonSyntaxError as exc:
-        raise HTTPException(
-            503,
-            detail={
-                "ok": False,
-                "error": "CONFIG_JSON_SYNTAX",
-                "message": str(exc),
-            },
+        raise http_error(
+            503, str(exc), error="CONFIG_JSON_SYNTAX"
         ) from exc
 
 
@@ -60,9 +51,7 @@ def explorer_admin_catalog_get(_user=Depends(require_admin_user)):
             "path": str(explorer_catalog_path()),
         }
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)}
-        ) from exc
+        raise http_500(error="EXPLORER_LOAD_FAILED", log_exc=exc) from exc
 
 
 @router.put("/catalog")
@@ -77,20 +66,8 @@ def explorer_admin_catalog_put(
             "catalog": load_explorer_catalog_raw(),
         }
     except ValueError as exc:
-        raise HTTPException(
-            400,
-            detail={"ok": False, "error": "VALIDATION", "message": str(exc)},
-        ) from exc
+        raise http_error(400, str(exc), error="VALIDATION") from exc
     except OSError as exc:
-        raise HTTPException(
-            500,
-            detail={
-                "ok": False,
-                "error": "WRITE_FAILED",
-                "message": f"No se pudo escribir el catálogo: {exc}",
-            },
-        ) from exc
+        raise http_write_failed(exc) from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)}
-        ) from exc
+        raise http_500(error="EXPLORER_SAVE_FAILED", log_exc=exc) from exc

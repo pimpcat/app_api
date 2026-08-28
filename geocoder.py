@@ -11,8 +11,8 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from database import get_db
-from tables import qualified
+from database import get_geo_db
+from tables import qualified_geo
 from utils import is_mun_cve3, norm_cve_mun, quote_ident
 from visor_search_loader import (
     _entry_in_scope,
@@ -74,11 +74,11 @@ def fetch_lugar_geometria(tabla: str, cvegeo: str) -> Dict[str, Any]:
     if not clave:
         raise ValueError("CVEGEO_INVALIDO")
 
-    q_tabla = qualified(lookup["table"])
+    q_tabla = qualified_geo(lookup["table"])
     id_col = quote_ident(lookup["id_column"])
     q_geom = quote_ident("the_geom")
 
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
@@ -116,11 +116,14 @@ def _fetch_rows_for_entry(
     scoped: bool,
     limit_per_source: int,
 ) -> List[Dict[str, Any]]:
-    sql = build_search_sql_for_entry(entry, scoped=scoped, limit_per_source=limit_per_source)
+    sql, extra = build_search_sql_for_entry(
+        entry, scoped=scoped, limit_per_source=limit_per_source
+    )
+    bind = {**params, **extra}
     rows: List[Dict[str, Any]] = []
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
-            cur.execute(sql, params)
+            cur.execute(sql, bind)
             for raw in cur.fetchall():
                 item = _row_to_payload(raw)
                 if item:

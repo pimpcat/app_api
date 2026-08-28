@@ -13,7 +13,7 @@ import logging
 from typing import Any, Dict, List, Optional, Sequence
 
 from column_resolver import resolve_column
-from tables import SCHEMA, qualified
+from tables import GEO_SCHEMA, qualified_geo
 from utils import mun_where_sql, norm_cve_mun, quote_ident
 from visor_export import (
     MAX_FEATURES,
@@ -144,7 +144,7 @@ def _resolve_cluster_prop_columns(
     pairs: List[tuple[str, str]] = []
     seen: set[str] = set()
 
-    gid_col = resolve_column(conn, SCHEMA, table, ("gid", "GID", "ogc_fid", "OGC_FID"))
+    gid_col = resolve_column(conn, GEO_SCHEMA, table, ("gid", "GID", "ogc_fid", "OGC_FID"))
     if gid_col:
         pairs.append(("gid", gid_col))
         seen.add("gid")
@@ -153,7 +153,7 @@ def _resolve_cluster_prop_columns(
         lc = name.lower()
         if lc in seen:
             continue
-        resolved = resolve_column(conn, SCHEMA, table, (name, name.upper(), name.lower()))
+        resolved = resolve_column(conn, GEO_SCHEMA, table, (name, name.upper(), name.lower()))
         if resolved:
             pairs.append((name, resolved))
             seen.add(lc)
@@ -171,10 +171,12 @@ def _build_cluster_select_sql(
     with_cvegeo: bool,
     geom_col: str,
     apply_mun_filter: bool,
+    params: Optional[Dict[str, Any]] = None,
 ) -> str:
     if not prop_pairs:
         raise ValueError("NO_FEATURES")
 
+    bind = params if params is not None else {}
     select_parts = [
         f"TRIM({quote_ident(col)}::text) AS {quote_ident(alias)}"
         for alias, col in prop_pairs
@@ -185,10 +187,10 @@ def _build_cluster_select_sql(
     where_parts = [f"{q_geom} IS NOT NULL"]
     if apply_mun_filter:
         where_parts.append(mun_where_sql("", with_cvegeo))
-    _append_where_parts(cfg, where_parts)
+    _append_where_parts(cfg, where_parts, bind)
     where = " AND ".join(where_parts)
 
-    from_part = cfg["from_sql"] if cfg.get("from_sql") else qualified(cfg["table"])
+    from_part = cfg["from_sql"] if cfg.get("from_sql") else qualified_geo(cfg["table"])
     return (
         f"SELECT {', '.join(select_parts)} FROM {from_part}"
         f" WHERE {where} LIMIT {MAX_FEATURES}"
@@ -208,7 +210,8 @@ def fetch_layer_points_geojson(
     cfg = layer_config(layer_key)
     if not cfg:
         raise ValueError("UNKNOWN_LAYER")
-    if str(cfg.get("geom_type") or "").lower() != "point":
+    geom_kind = str(cfg.get("geom_type") or cfg.get("geometry") or "").lower()
+    if geom_kind != "point":
         raise ValueError("NOT_POINT_LAYER")
     if not _cluster_enabled(layer_key, cfg):
         raise ValueError("CLUSTER_DISABLED")
@@ -227,8 +230,10 @@ def fetch_layer_points_geojson(
 
     prop_aliases = [alias for alias, _ in prop_pairs]
     with_cvegeo = layer_uses_cvegeo_filter(conn, cfg) if apply_mun_filter else False
-    sql = _build_cluster_select_sql(cfg, prop_pairs, with_cvegeo, geom_col, apply_mun_filter)
-    sql_params = {"cve": cve} if apply_mun_filter else {}
+    sql_params: Dict[str, Any] = {"cve": cve} if apply_mun_filter else {}
+    sql = _build_cluster_select_sql(
+        cfg, prop_pairs, with_cvegeo, geom_col, apply_mun_filter, params=sql_params
+    )
 
     with conn.cursor() as cur:
         cur.execute("SET statement_timeout TO 120000")

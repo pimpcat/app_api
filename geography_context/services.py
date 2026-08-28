@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from database import get_db
+from database import get_geo_db
 from geography_context import ENGINE_NAME, __version__
 from geography_context.catalog_loader import (
     assert_sql_ident,
@@ -12,7 +12,7 @@ from geography_context.catalog_loader import (
     enabled_tabs,
     load_geography_catalog_raw,
 )
-from tables import SCHEMA
+from tables import GEO_SCHEMA
 
 _bulk_cache: Dict[str, Any] = {"key": None, "rows": None}
 
@@ -35,7 +35,7 @@ def health_payload() -> Dict[str, Any]:
             sample_table = (tabs[0].get("text") or {}).get("table")
         if sample_table:
             assert_sql_ident(sample_table, label="table")
-            with get_db() as conn:
+            with get_geo_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         f"""
@@ -44,12 +44,12 @@ def health_payload() -> Dict[str, Any]:
                          WHERE table_schema = %s AND table_name = %s
                          LIMIT 1
                         """,
-                        (SCHEMA, sample_table),
+                        (GEO_SCHEMA, sample_table),
                     )
                     db_ok = cur.fetchone() is not None
             db_detail = {
                 "ok": db_ok,
-                "schema": SCHEMA,
+                "schema": GEO_SCHEMA,
                 "sample_table": sample_table,
                 "ent_value": defaults.get("ent_value"),
             }
@@ -132,10 +132,10 @@ def _load_bulk_rows() -> Dict[str, Dict[str, Any]]:
         )
         sql = f"""
           SELECT {select_cols}
-            FROM {SCHEMA}.{table}
+            FROM {GEO_SCHEMA}.{table}
            WHERE TRIM({ent_col}::text) = %s
         """
-        with get_db() as conn:
+        with get_geo_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, (ent_val,))
                 for db_row in cur.fetchall():

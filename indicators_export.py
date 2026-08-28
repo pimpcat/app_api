@@ -176,13 +176,17 @@ def build_export_table(
     indicator_id: str,
     cve_mun: Optional[str] = None,
     nom_mun: Optional[str] = None,
+    *,
+    cve_ent: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Arma tabla tabular + metadatos listos para CSV/XLSX."""
     ind = indicator_by_id(indicator_id)
     if not ind:
         raise IndicatorError("UNKNOWN_INDICATOR", f"Indicador desconocido: {indicator_id}", status=404)
 
-    payload = build_indicator_payload(indicator_id, cve_mun, nom_mun, allow_disabled=True)
+    payload = build_indicator_payload(
+        indicator_id, cve_mun, nom_mun, cve_ent=cve_ent, allow_disabled=True
+    )
     metrics = _metric_keys(ind)
     if not metrics:
         raise IndicatorError("EXPORT_FAILED", "Indicador sin métricas exportables.")
@@ -323,6 +327,8 @@ def export_indicator(
     fmt: str,
     cve_mun: Optional[str] = None,
     nom_mun: Optional[str] = None,
+    *,
+    cve_ent: Optional[str] = None,
 ) -> Tuple[bytes, str, str]:
     """Devuelve ``(bytes, filename, media_type)``."""
     fmt_norm = (fmt or "xlsx").strip().lower()
@@ -335,7 +341,7 @@ def export_indicator(
             status=400,
         )
 
-    table = build_export_table(indicator_id, cve_mun, nom_mun)
+    table = build_export_table(indicator_id, cve_mun, nom_mun, cve_ent=cve_ent)
     base = table["filename_base"]
 
     if fmt_norm == "csv":

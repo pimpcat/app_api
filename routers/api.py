@@ -8,16 +8,34 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 
+from auth.deps import require_admin_user
+from auth.rate_limit import enforce_public_api_rate_limit
 from column_resolver import resolve_column
 from config import get_settings
-from database import get_db
+from database import get_db, get_geo_db, get_core_db
 from explorador import build_explorador_all_response, build_explorador_response
+from amigo.settings import get_amigo_settings
+from amigo.explorador_slice import (
+    build_explorador_amigo_all_response,
+    build_explorador_amigo_response,
+)
 from ranking import build_top_bottom_response
 from tab_municipal import fetch_nacional_estatal_municipio, load_tab_municipal_rows
-from tables import SCHEMA, T_COL_ASE, T_CONTEXTO, T_L, T_MUN, T_TAB_MUNICIPAL, T_TAB_NACIONAL, T_CLUES, qualified
+from tables import (
+    GEO_SCHEMA,
+    SCHEMA,
+    T_COL_ASE,
+    T_CONTEXTO,
+    T_L,
+    T_MUN,
+    T_TAB_MUNICIPAL,
+    T_TAB_NACIONAL,
+    T_CLUES,
+    qualified_geo,
+)
 from utils import is_mun_cve3, mun_where_sql, norm_cve_mun, quote_ident, row_numeric
 from vistas_educacion import build_analfabetismo_response, build_escolaridad_response
 from vistas_tab_municipal import (
@@ -122,10 +140,22 @@ def _sel_params(cve_mun: Optional[str], nom_mun: Optional[str]):
 @router.get("/api/health")
 @router.get("/api/health.php")
 def health():
+    """Health público mínimo (sin BD, conteos ni catálogo Martin)."""
+    return {
+        "ok": True,
+        "service": "atlasgro-api",
+        "version": "2.0.0",
+        "time": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _health_detail_payload() -> Dict[str, Any]:
+    """Diagnóstico rico para operadores (solo vía ruta admin)."""
     settings = get_settings()
     payload: Dict[str, Any] = {
         "ok": True,
         "service": "atlasgro-api",
+        "version": "2.0.0",
         "time": datetime.now(timezone.utc).isoformat(),
         "database": settings.get("database_name") or None,
         "schema": settings.get("schema") or None,
@@ -137,12 +167,14 @@ def health():
                 row = cur.fetchone() or {}
                 payload["database_connected"] = row.get("db")
                 payload["search_path_schema"] = row.get("sch")
+        with get_geo_db() as conn:
+            with conn.cursor() as cur:
                 cur.execute(
                     f"""
                     SELECT COUNT(*)::int AS total,
                            COUNT(the_geom)::int AS con_geom,
                            COUNT(DISTINCT cve_mun)::int AS muns
-                      FROM {qualified(T_CLUES)}
+                      FROM {qualified_geo(T_CLUES)}
                     """
                 )
                 clues = cur.fetchone() or {}
@@ -152,11 +184,11 @@ def health():
                       FROM geometry_columns
                      WHERE f_table_schema = %s AND f_table_name = %s
                     """,
-                    (SCHEMA, T_CLUES),
+                    (GEO_SCHEMA, T_CLUES),
                 )
                 geom = cur.fetchone() or {}
                 payload["c_clues"] = {
-                    "table": f"{SCHEMA}.{T_CLUES}",
+                    "table": f"{GEO_SCHEMA}.{T_CLUES}",
                     "rows": clues.get("total"),
                     "with_geom": clues.get("con_geom"),
                     "municipios": clues.get("muns"),
@@ -166,7 +198,7 @@ def health():
                 cur.execute(
                     f"""
                     SELECT TRIM(cve_mun::text) AS cve_mun, COUNT(*)::int AS n
-                      FROM {qualified(T_CLUES)}
+                      FROM {qualified_geo(T_CLUES)}
                      WHERE cve_mun IS NOT NULL AND TRIM(cve_mun::text) <> ''
                      GROUP BY 1
                      ORDER BY n DESC
@@ -212,6 +244,13 @@ def health():
     return payload
 
 
+@router.get("/api/admin/health")
+@router.get("/admin/health")
+def health_admin(_user: Dict[str, Any] = Depends(require_admin_user)):
+    """Health detallado (BD, samples, Martin). Requiere JWT admin."""
+    return _health_detail_payload()
+
+
 @router.get("/inegi/wmts/tile")
 @router.get("/api/inegi/wmts/tile")
 @router.get("/api/inegi_wmts_tile.php")
@@ -233,16 +272,19 @@ def inegi_wmts_tile(
 @router.get("/api/municipios")
 @router.get("/api/municipios.php")
 def municipios():
-    sql = f"""
-      SELECT TRIM(BOTH FROM cve_mun::text) AS cve_mun,
-             TRIM(BOTH FROM nomgeo::text) AS nomgeo
-        FROM {qualified(T_MUN)}
+    """Marco municipal desde CORE.geo.c_mun (filtrado por AMIGO_DEFAULT_ENT)."""
+    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+    sql = """
+      SELECT TRIM(cve_mun::text) AS cve_mun,
+             TRIM(nomgeo::text) AS nomgeo
+        FROM c_mun
+       WHERE TRIM(cve_ent::text) = %(ent)s
        ORDER BY CASE WHEN TRIM(cve_mun::text) ~ '^[0-9]+$'
                 THEN CAST(TRIM(cve_mun::text) AS INTEGER) ELSE 99999 END, nomgeo
     """
-    with get_db() as conn:
+    with get_core_db() as conn:
         with conn.cursor() as cur:
-            cur.execute(sql)
+            cur.execute(sql, {"ent": ent})
             seen = set()
             rows = []
             for r in cur.fetchall():
@@ -264,6 +306,7 @@ def buscar(
         "",
         description="Clave municipal (3 dígitos). Limita resultados al municipio seleccionado.",
     ),
+    _rl: None = Depends(enforce_public_api_rate_limit),
 ):
     """
     Geocoder local data-driven: fuentes declaradas en catalog.json (bloque search).
@@ -288,6 +331,7 @@ def buscar(
 def buscar_geometria(
     tabla: str = Query(..., min_length=2, max_length=64),
     cvegeo: str = Query(..., min_length=1, max_length=32),
+    _rl: None = Depends(enforce_public_api_rate_limit),
 ):
     """Geometría WGS84 del resultado del buscador (colonias, localidades con amanzanamiento, municipios)."""
     try:
@@ -306,24 +350,26 @@ def buscar_geometria(
 @router.get("/api/municipio/extent")
 @router.get("/api/municipio_extent.php")
 def municipio_extent(cve_mun: str = Query(...)):
-    """BBox WGS84 del polígono municipal (atlas.c_mun) para encuadre del mapa."""
+    """BBox WGS84 del polígono municipal (CORE.geo.c_mun) para encuadre del mapa."""
     cve = norm_cve_mun(cve_mun)
     if not is_mun_cve3(cve):
         raise HTTPException(status_code=400, detail="INVALID_CVE")
-    sql = f"""
+    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+    sql = """
       SELECT ST_XMin(env) AS west, ST_YMin(env) AS south,
              ST_XMax(env) AS east, ST_YMax(env) AS north
         FROM (
           SELECT ST_Envelope(ST_Transform(the_geom, 4326)) AS env
-            FROM {qualified(T_MUN)}
+            FROM c_mun
            WHERE TRIM(BOTH FROM cve_mun::text) = %(cve)s
+             AND TRIM(cve_ent::text) = %(ent)s
              AND the_geom IS NOT NULL
            LIMIT 1
         ) AS q
     """
-    with get_db() as conn:
+    with get_core_db() as conn:
         with conn.cursor() as cur:
-            cur.execute(sql, {"cve": cve})
+            cur.execute(sql, {"cve": cve, "ent": ent})
             row = cur.fetchone()
     if not row or row["west"] is None:
         raise HTTPException(status_code=404, detail="MUNICIPIO_NOT_FOUND")
@@ -340,9 +386,9 @@ def colonias_labels(cve_mun: str = Query(...)):
     cve = norm_cve_mun(cve_mun)
     if not is_mun_cve3(cve):
         raise HTTPException(status_code=400, detail="INVALID_CVE")
-    with get_db() as conn:
-        nom_col = resolve_column(conn, SCHEMA, T_COL_ASE, ("nom_asen", "NOM_ASEN"))
-        gid_col = resolve_column(conn, SCHEMA, T_COL_ASE, ("gid", "GID", "ogc_fid", "OGC_FID"))
+    with get_geo_db() as conn:
+        nom_col = resolve_column(conn, GEO_SCHEMA, T_COL_ASE, ("nom_asen", "NOM_ASEN"))
+        gid_col = resolve_column(conn, GEO_SCHEMA, T_COL_ASE, ("gid", "GID", "ogc_fid", "OGC_FID"))
         if not nom_col:
             raise HTTPException(status_code=500, detail="NOM_COLUMN_NOT_FOUND")
         gid_sel = f"TRIM({quote_ident(gid_col)}::text)" if gid_col else "NULL::text"
@@ -352,7 +398,7 @@ def colonias_labels(cve_mun: str = Query(...)):
                  TRIM({quote_ident(nom_col)}::text) AS nom_asen,
                  ST_X(ST_Transform(ST_PointOnSurface(the_geom), 4326)) AS lon,
                  ST_Y(ST_Transform(ST_PointOnSurface(the_geom), 4326)) AS lat
-            FROM {qualified(T_COL_ASE)}
+            FROM {qualified_geo(T_COL_ASE)}
            WHERE the_geom IS NOT NULL
              AND TRIM(COALESCE({quote_ident(nom_col)}::text, '')) <> ''
              AND {where}
@@ -392,10 +438,10 @@ def locs_atlas_labels(cve_mun: str = Query(...)):
     cve = norm_cve_mun(cve_mun)
     if not is_mun_cve3(cve):
         raise HTTPException(status_code=400, detail="INVALID_CVE")
-    with get_db() as conn:
-        nom_col = resolve_column(conn, SCHEMA, T_L, ("nomgeo", "NOMGEO"))
-        cvegeo_col = resolve_column(conn, SCHEMA, T_L, ("cvegeo", "CVEGEO"))
-        gid_col = resolve_column(conn, SCHEMA, T_L, ("gid", "GID", "ogc_fid", "OGC_FID"))
+    with get_geo_db() as conn:
+        nom_col = resolve_column(conn, GEO_SCHEMA, T_L, ("nomgeo", "NOMGEO"))
+        cvegeo_col = resolve_column(conn, GEO_SCHEMA, T_L, ("cvegeo", "CVEGEO"))
+        gid_col = resolve_column(conn, GEO_SCHEMA, T_L, ("gid", "GID", "ogc_fid", "OGC_FID"))
         if not nom_col and not cvegeo_col:
             raise HTTPException(status_code=500, detail="LABEL_COLUMNS_NOT_FOUND")
         gid_sel = f"TRIM({quote_ident(gid_col)}::text)" if gid_col else "NULL::text"
@@ -418,7 +464,7 @@ def locs_atlas_labels(cve_mun: str = Query(...)):
                  {cvegeo_sel} AS cvegeo,
                  ST_X(ST_Transform(ST_PointOnSurface(the_geom), 4326)) AS lon,
                  ST_Y(ST_Transform(ST_PointOnSurface(the_geom), 4326)) AS lat
-            FROM {qualified(T_L)}
+            FROM {qualified_geo(T_L)}
            WHERE the_geom IS NOT NULL
              AND ({nom_pred} OR {cvegeo_pred})
              AND {where}
@@ -492,11 +538,11 @@ def _load_geo_contexto_bulk() -> Dict[str, Dict[str, Any]]:
     sql = f"""
       SELECT TRIM(ent::text) AS ent, TRIM(cve_mun::text) AS cve_mun,
              ubicacion, superficie, relieve, clima, hidrografia, uso_suelo
-        FROM {qualified(T_CONTEXTO)}
+        FROM {qualified_geo(T_CONTEXTO)}
        WHERE TRIM(ent::text) = '12'
     """
     rows: Dict[str, Dict[str, Any]] = {}
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(sql)
             for row in cur.fetchall():
@@ -529,13 +575,16 @@ def geo_contexto_all():
 @router.get("/api/municipio/at-click")
 @router.get("/api/municipio_at_click.php")
 def municipio_at_click(lon: float = Query(...), lat: float = Query(...)):
-    sql = f"""
+    """Hit-test municipal sobre CORE.geo.c_mun (search_path=geo)."""
+    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+    sql = """
       WITH pt AS (SELECT ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326) AS g),
       cand AS (
         SELECT TRIM(m.cve_mun::text) AS cve_mun, TRIM(m.nomgeo::text) AS nomgeo,
                ST_MakeValid(ST_Transform(m.the_geom, 4326)) AS geom4326
-          FROM {qualified(T_MUN)} m CROSS JOIN pt
+          FROM c_mun m CROSS JOIN pt
          WHERE m.the_geom IS NOT NULL
+           AND TRIM(m.cve_ent::text) = %(ent)s
            AND ST_Transform(m.the_geom, 4326) && ST_Expand(pt.g, 0.0008)
       ),
       ranked AS (
@@ -548,10 +597,10 @@ def municipio_at_click(lon: float = Query(...), lat: float = Query(...)):
       )
       SELECT cve_mun, nomgeo FROM ranked ORDER BY prio, dist_m LIMIT 1
     """
-    with get_db() as conn:
+    with get_core_db() as conn:
         conn.execute("SET statement_timeout TO 8000")
         with conn.cursor() as cur:
-            cur.execute(sql, {"lon": lon, "lat": lat})
+            cur.execute(sql, {"lon": lon, "lat": lat, "ent": ent})
             row = cur.fetchone()
     if not row:
         return {"ok": True, "hit": None}
@@ -561,8 +610,19 @@ def municipio_at_click(lon: float = Query(...), lat: float = Query(...)):
 @router.get("/explorador/municipal")
 @router.get("/api/explorador/municipal")
 @router.get("/api/explorador_municipal.php")
-def explorador_municipal(cve_mun: Optional[str] = None):
+def explorador_municipal(
+    cve_mun: Optional[str] = None,
+    cve_ent: Optional[str] = None,
+):
+    """Panel Inicio KPI 1–5. AMIGO si INDICATORS_DATA_SOURCE=amigo|dual."""
     cve, _ = _sel_params(cve_mun, None)
+    settings = get_amigo_settings()
+    source = (settings.get("indicators_data_source") or "legacy").strip().lower()
+    if source in ("amigo", "dual"):
+        try:
+            return build_explorador_amigo_response(cve, cve_ent)
+        except Exception as e:
+            raise HTTPException(500, detail={"ok": False, "message": str(e)}) from e
     try:
         with get_db() as conn:
             return build_explorador_response(conn, cve)
@@ -573,7 +633,14 @@ def explorador_municipal(cve_mun: Optional[str] = None):
 @router.get("/explorador/municipal/all")
 @router.get("/api/explorador/municipal/all")
 @router.get("/api/explorador_municipal_all.php")
-def explorador_municipal_all():
+def explorador_municipal_all(cve_ent: Optional[str] = None):
+    settings = get_amigo_settings()
+    source = (settings.get("indicators_data_source") or "legacy").strip().lower()
+    if source in ("amigo", "dual"):
+        try:
+            return build_explorador_amigo_all_response(cve_ent)
+        except Exception as e:
+            raise HTTPException(500, detail={"ok": False, "message": str(e)}) from e
     try:
         with get_db() as conn:
             return build_explorador_all_response(conn)
@@ -595,90 +662,105 @@ def _comparativa_tab(sort_key: str, extra, fmt_row, cve, nom):
 @router.get("/api/comparativas/poblacion")
 @router.get("/api/poblacion_comparativa.php")
 def poblacion_comparativa(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
-
-    def fmt(r, h):
-        return {
-            "cve_mun": r["cve_mun"], "nom_mun": r["nom_mun"],
-            "pob_tot": r["pob_tot"], "pob_tot_2010": r["pob_tot_2010"], "highlight": h,
-        }
-
-    return _comparativa_tab(
-        "pob_tot",
-        [("pob_tot", ("pop_tot", "POP_TOT", "pob_tot"), ""), ("pob_tot_2010", ("pob_tot_2010", "POB_TOT_2010"), "")],
-        fmt, cve, nom,
-    )
+    """Población: legacy tab_* o AMIGO según INDICATORS_DATA_SOURCE."""
+    try:
+        return build_indicator_payload("socio_poblacion", cve_mun, nom_mun)
+    except IndicatorError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
+        ) from exc
 
 
 @router.get("/comparativas/crecimiento")
 @router.get("/api/comparativas/crecimiento")
 @router.get("/api/crecimiento_comparativa.php")
 def crecimiento_comparativa(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
-
-    def fmt(r, h):
-        return {
-            "cve_mun": r["cve_mun"], "nom_mun": r["nom_mun"],
-            "dist_porc": r["dist_porc"], "creci_00_10": r["creci_00_10"],
-            "creci_10_20": r["creci_10_20"], "highlight": h,
-        }
-
-    return _comparativa_tab(
-        "dist_porc",
-        [
-            ("dist_porc", ("dist_porc", "DIST_PORC"), ""),
-            ("creci_00_10", ("creci_00_10", "CRECI_00_10", "pcreci_00_10", "PCRECI_00_10"), ""),
-            ("creci_10_20", ("creci_10_20", "CRECI_10_20", "pcreci_10_20", "PCRECI_10_20"), ""),
-        ],
-        fmt, cve, nom,
-    )
+    try:
+        return build_indicator_payload("socio_crecimiento", cve_mun, nom_mun)
+    except IndicatorError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
+        ) from exc
 
 
 @router.get("/comparativas/edad-mediana")
 @router.get("/api/comparativas/edad-mediana")
 @router.get("/api/edad_mediana_comparativa.php")
 def edad_mediana(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
-
-    def fmt(r, h):
-        return {"cve_mun": r["cve_mun"], "nom_mun": r["nom_mun"], "edad_mediana": r["edad_mediana"], "highlight": h}
-
-    return _comparativa_tab("edad_mediana", [("edad_mediana", ("edad_mediana", "EDAD_MEDIANA"), "")], fmt, cve, nom)
+    try:
+        return build_indicator_payload("socio_edad_mediana", cve_mun, nom_mun)
+    except IndicatorError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
+        ) from exc
 
 
 @router.get("/comparativas/superficie")
 @router.get("/api/comparativas/superficie")
 @router.get("/api/superficie_comparativa.php")
 def superficie_comparativa(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
+    """Top/bottom por % superficie: explorador.municipio_resumen (GRO) + nombres CORE."""
     cve, nom = _sel_params(cve_mun, nom_mun)
-    col_cve = col_nom = col_porc = None
-    with get_db() as conn:
-        col_cve = resolve_column(conn, SCHEMA, T_MUN, ("cve_mun",))
-        col_nom = resolve_column(conn, SCHEMA, T_MUN, ("nomgeo", "nom_mun"))
-        col_porc = resolve_column(conn, SCHEMA, T_MUN, ("porcsup",))
-        if not all([col_cve, col_nom, col_porc]):
-            raise HTTPException(500, detail={"ok": False, "error": "COLUMNS_NOT_FOUND"})
-        sql = f"""
-          SELECT TRIM({quote_ident(col_cve)}::text) AS cve_mun,
-                 TRIM({quote_ident(col_nom)}::text) AS nom_mun,
-                 {quote_ident(col_porc)} AS porcsup
-            FROM {qualified(T_MUN)}
-        """
+    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+
+    names: Dict[str, str] = {}
+    with get_core_db() as conn:
         with conn.cursor() as cur:
-            cur.execute(sql)
-            db = cur.fetchall()
+            cur.execute(
+                """
+                SELECT TRIM(cve_mun::text) AS cve_mun,
+                       TRIM(nomgeo::text) AS nomgeo
+                  FROM c_mun
+                 WHERE TRIM(cve_ent::text) = %(ent)s
+                """,
+                {"ent": ent},
+            )
+            for r in cur.fetchall() or []:
+                mc = norm_cve_mun(r.get("cve_mun"))
+                if mc and is_mun_cve3(mc):
+                    names[mc] = (r.get("nomgeo") or "").strip()
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT column_name
+                  FROM information_schema.columns
+                 WHERE table_schema = 'explorador'
+                   AND table_name = 'municipio_resumen'
+                   AND column_name IN ('porcsup', 'sup_km2', 'nom_mun', 'nomgeo')
+                """
+            )
+            cols = {(r.get("column_name") or "").lower() for r in (cur.fetchall() or [])}
+            has_porc = "porcsup" in cols
+            sel = ["TRIM(cve_mun::text) AS cve_mun", "sup_km2"]
+            if has_porc:
+                sel.append("porcsup")
+            if "nom_mun" in cols:
+                sel.append("TRIM(nom_mun::text) AS nom_mun")
+            elif "nomgeo" in cols:
+                sel.append("TRIM(nomgeo::text) AS nom_mun")
+            cur.execute(f"SELECT {', '.join(sel)} FROM explorador.municipio_resumen")
+            db_rows = [dict(r) for r in (cur.fetchall() or [])]
+
+    total_sup = sum(float(row_numeric(r, ("sup_km2",), 0) or 0) for r in db_rows)
     rows = []
-    for r in db:
-        if not is_mun_cve3(r.get("cve_mun")):
+    for r in db_rows:
+        mc = norm_cve_mun(r.get("cve_mun"))
+        if not is_mun_cve3(mc):
             continue
-        nom = (r.get("nom_mun") or "").strip()
-        if not nom:
+        nom_r = (r.get("nom_mun") or names.get(mc) or "").strip()
+        if not nom_r:
             continue
-        rows.append({
-            "cve_mun": norm_cve_mun(r["cve_mun"]),
-            "nom_mun": nom,
-            "porcsup": row_numeric(r, ("porcsup",), 0),
-        })
+        if has_porc and r.get("porcsup") is not None:
+            porc = float(row_numeric(r, ("porcsup",), 0) or 0)
+        else:
+            sup = float(row_numeric(r, ("sup_km2",), 0) or 0)
+            porc = (100.0 * sup / total_sup) if total_sup > 0 else 0.0
+        rows.append({"cve_mun": mc, "nom_mun": nom_r, "porcsup": porc})
     if not rows:
         raise HTTPException(500, detail={"ok": False, "error": "NO_DATA"})
 
@@ -694,25 +776,25 @@ def superficie_comparativa(cve_mun: Optional[str] = None, nom_mun: Optional[str]
 @router.get("/api/vistas/vivienda-servicios")
 @router.get("/api/vivienda_servicios_vista.php")
 def vivienda_servicios(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
-    keys = ("por_redo_ener", "por_redo_agua", "por_redo_drenaje")
-    with get_db() as conn:
-        data = fetch_nacional_estatal_municipio(conn, cve, nom, keys)
-    return {"ok": True, **data, "cve_mun_selected": cve or None}
+    try:
+        return build_indicator_payload("viv_servicios_vivh", cve_mun, nom_mun)
+    except IndicatorError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
+        ) from exc
 
 
 @router.get("/vistas/vivienda-participacion")
 @router.get("/api/vistas/vivienda-participacion")
 @router.get("/api/vivienda_participacion_vista.php")
 def vivienda_participacion(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
     try:
-        with get_db() as conn:
-            return build_vivienda_participacion_response(conn, cve, nom)
-    except ValueError as exc:
+        return build_indicator_payload("viv_participacion_vivh", cve_mun, nom_mun)
+    except IndicatorError as exc:
         raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
 
 
@@ -720,26 +802,25 @@ def vivienda_participacion(cve_mun: Optional[str] = None, nom_mun: Optional[str]
 @router.get("/api/vistas/unidades-economicas")
 @router.get("/api/unidades_economicas_vista.php")
 def unidades_economicas(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
-
-    def fmt(r, h):
-        return {"cve_mun": r["cve_mun"], "nom_mun": r["nom_mun"], "ue_den": r["ue_den"], "highlight": h}
-
-    return _comparativa_tab("ue_den", [("ue_den", ("ue_den", "UE_DEN"), "")], fmt, cve, nom)
+    try:
+        return build_indicator_payload("eco_unidades_economicas", cve_mun, nom_mun)
+    except IndicatorError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
+        ) from exc
 
 
 @router.get("/vistas/unidades-medicas")
 @router.get("/api/vistas/unidades-medicas")
 @router.get("/api/unidades_medicas_vista.php")
 def unidades_medicas(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
     try:
-        with get_db() as conn:
-            return build_unidades_medicas_response(conn, cve, nom)
-    except ValueError as exc:
+        return build_indicator_payload("socio_unidades_medicas", cve_mun, nom_mun)
+    except IndicatorError as exc:
         raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
 
 
@@ -747,166 +828,26 @@ def unidades_medicas(cve_mun: Optional[str] = None, nom_mun: Optional[str] = Non
 @router.get("/api/vistas/nacimientos")
 @router.get("/api/nacimientos_vista.php")
 def nacimientos_vista(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    return _nac_def_vista(cve_mun, nom_mun, kind="nac")
+    try:
+        return build_indicator_payload("socio_nacimientos", cve_mun, nom_mun)
+    except IndicatorError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
+        ) from exc
 
 
 @router.get("/vistas/defunciones")
 @router.get("/api/vistas/defunciones")
 @router.get("/api/defunciones_vista.php")
 def defunciones_vista(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    return _nac_def_vista(cve_mun, nom_mun, kind="def")
-
-
-def _row_opt(row, keys):
-    """Como row_numeric pero devuelve None si no hay dato (PHP nac_row_numeric)."""
-    for k in keys:
-        if k not in row or row[k] is None or row[k] == "":
-            continue
-        try:
-            return float(row[k])
-        except (TypeError, ValueError):
-            continue
-    return None
-
-
-def _nac_def_vista(cve_mun, nom_mun, kind: str):
-    cve, nom = _sel_params(cve_mun, nom_mun)
-    if kind == "nac":
-        nat_key = "naci_24"
-        mun_col = "por_naci_2024_redo"
-        por_ent_alias = "por_naci24"
-        nat_col_cands = ("naci_24", "NACI_24", "naci24", "NACI24")
-        por_ent_col_cands = ("por_naci24", "POR_NACI24", "por_naci_24", "POR_NACI_24")
-        mun_col_cands = (
-            "porc_naci_2024_redo", "PORC_NACI_2024_REDO",
-            "por_naci_2024_redo", "POR_NACI_2024_REDO",
-            "por_naci_2024", "POR_NACI_2024",
-        )
-    else:
-        nat_key = "defu"
-        mun_col = "por_def_2024_redo"
-        por_ent_alias = "por_def_ent"
-        nat_col_cands = ("defu", "DEFU", "def_u", "DEF_U")
-        por_ent_col_cands = (
-            "defu_por", "DEFU_POR", "por_def_24", "POR_DEF_24",
-            "por_def24", "POR_DEF24", "por_defu_24", "POR_DEFU_24",
-            "por_def_2024", "POR_DEF_2024",
-        )
-        mun_col_cands = (
-            "por_def_2024_redo", "POR_DEF_2024_REDO",
-            "porc_def_2024_redo", "PORC_DEF_2024_REDO",
-            "por_def_2024", "POR_DEF_2024",
-        )
-
     try:
-        with get_db() as conn:
-            col_ent = resolve_column(conn, SCHEMA, T_TAB_NACIONAL, ("ent", "ENT", "cve_ent", "CVE_ENT"))
-            col_nom = resolve_column(conn, SCHEMA, T_TAB_NACIONAL, ("nom_ent", "NOM_ENT", "nomgeo", "NOMGEO"))
-            col_nat = resolve_column(conn, SCHEMA, T_TAB_NACIONAL, nat_col_cands)
-            col_por_ent = resolve_column(conn, SCHEMA, T_TAB_NACIONAL, por_ent_col_cands)
-            col_est = resolve_column(conn, SCHEMA, T_TAB_NACIONAL, ("estatal", "ESTATAL"))
-            col_mun_por = resolve_column(conn, SCHEMA, T_TAB_MUNICIPAL, mun_col_cands)
-
-            missing = []
-            if not col_ent:
-                missing.append("ent")
-            if not col_nom:
-                missing.append("nom_ent")
-            if not col_nat:
-                missing.append(nat_key)
-            if not col_por_ent:
-                missing.append(por_ent_alias)
-            if not col_mun_por:
-                missing.append(mun_col)
-            if missing:
-                raise HTTPException(
-                    500,
-                    detail={
-                        "ok": False,
-                        "error": "COLUMNS_NOT_FOUND",
-                        "message": "No se encontraron columnas: " + ", ".join(missing),
-                    },
-                )
-
-            est_sql = (
-                f", TRIM(t.{quote_ident(col_est)}::text) AS estatal"
-                if col_est
-                else ", ''::text AS estatal"
-            )
-            sql_nat = f"""
-              SELECT TRIM(t.{quote_ident(col_ent)}::text) AS ent,
-                     TRIM(t.{quote_ident(col_nom)}::text) AS nom_ent,
-                     t.{quote_ident(col_nat)} AS {nat_key},
-                     t.{quote_ident(col_por_ent)} AS {por_ent_alias}
-                     {est_sql}
-                FROM {qualified(T_TAB_NACIONAL)} t
-            """
-            with conn.cursor() as cur:
-                cur.execute(sql_nat)
-                nat_rows = cur.fetchall()
-            rows = load_tab_municipal_rows(conn, [(mun_col, mun_col_cands, "")])
-    except ValueError as exc:
+        return build_indicator_payload("socio_defunciones", cve_mun, nom_mun)
+    except IndicatorError as exc:
         raise HTTPException(
-            500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
-
-    states = []
-    por_guerrero = None
-    for r in nat_rows:
-        ek = ent_key_to_int(r.get("ent"))
-        if ek < 1:
-            continue
-        nm = (r.get("nom_ent") or "").strip()
-        if not nm:
-            continue
-        metric = _row_opt(r, (nat_key,))
-        if metric is None:
-            continue
-        est_raw = (r.get("estatal") or "").strip().lower()
-        estatal_si = est_raw == "si" if col_est else ek == 12
-        states.append({
-            "ent": str(ek).zfill(2),
-            "nom_ent": nm,
-            nat_key: metric,
-            "estatal_si": estatal_si,
-        })
-        if estatal_si and por_guerrero is None:
-            por_guerrero = _row_opt(r, (por_ent_alias,))
-
-    states.sort(key=lambda s: (-s.get(nat_key, 0), s.get("nom_ent", "")))
-
-    if not states:
-        raise HTTPException(
-            500,
-            detail={
-                "ok": False,
-                "error": "NO_DATA",
-                "message": "No hay filas válidas (ent 01–32) en atlas.tab_nacional.",
-            },
-        )
-    if not rows:
-        raise HTTPException(
-            500,
-            detail={
-                "ok": False,
-                "error": "NO_DATA",
-                "message": "No hay filas en atlas.tab_municipal con cve_mun de 3 dígitos.",
-            },
-        )
-
-    def fmt(r, h):
-        return {
-            "cve_mun": r["cve_mun"],
-            "nom_mun": r["nom_mun"],
-            mun_col: r.get(mun_col),
-            "highlight": h,
-        }
-
-    out = build_top_bottom_response(rows, mun_col, cve, nom, fmt)
-    out["states"] = states
-    out["por_entidad_guerrero"] = por_guerrero
-    return out
 
 
 # --- Más vistas (ranking genérico) ---
@@ -921,14 +862,12 @@ def _vista_simple(path_key: str, sort_col, col_candidates, fields_out):
 @router.get("/api/vistas/escolaridad")
 @router.get("/api/escolaridad_vista.php")
 def escolaridad_vista(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
     try:
-        with get_db() as conn:
-            return build_escolaridad_response(conn, cve, nom)
-    except ValueError as exc:
+        return build_indicator_payload("socio_escolaridad", cve_mun, nom_mun)
+    except IndicatorError as exc:
         raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
 
 
@@ -936,14 +875,12 @@ def escolaridad_vista(cve_mun: Optional[str] = None, nom_mun: Optional[str] = No
 @router.get("/api/vistas/analfabetismo")
 @router.get("/api/analfabetismo_vista.php")
 def analfabetismo_vista(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
     try:
-        with get_db() as conn:
-            return build_analfabetismo_response(conn, cve, nom)
-    except ValueError as exc:
+        return build_indicator_payload("socio_analfabetismo", cve_mun, nom_mun)
+    except IndicatorError as exc:
         raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
 
 
@@ -951,14 +888,12 @@ def analfabetismo_vista(cve_mun: Optional[str] = None, nom_mun: Optional[str] = 
 @router.get("/api/vistas/poblacion-ocupada")
 @router.get("/api/poblacion_ocupada_vista.php")
 def poblacion_ocupada(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
     try:
-        with get_db() as conn:
-            return build_poblacion_ocupada_response(conn, cve, nom)
-    except ValueError as exc:
+        return build_indicator_payload("eco_poblacion_ocupada", cve_mun, nom_mun)
+    except IndicatorError as exc:
         raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
 
 
@@ -966,14 +901,12 @@ def poblacion_ocupada(cve_mun: Optional[str] = None, nom_mun: Optional[str] = No
 @router.get("/api/vistas/caracteristicas-economicas")
 @router.get("/api/caracteristicas_economicas_vista.php")
 def caracteristicas_economicas(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
     try:
-        with get_db() as conn:
-            return build_caracteristicas_economicas_response(conn, cve, nom)
-    except ValueError as exc:
+        return build_indicator_payload("eco_caracteristicas_economicas", cve_mun, nom_mun)
+    except IndicatorError as exc:
         raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
 
 
@@ -981,14 +914,12 @@ def caracteristicas_economicas(cve_mun: Optional[str] = None, nom_mun: Optional[
 @router.get("/api/vistas/superficie-agricultura")
 @router.get("/api/superficie_agricultura_vista.php")
 def superficie_agricultura(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
     try:
-        with get_db() as conn:
-            return build_superficie_agricultura_response(conn, cve, nom)
-    except ValueError as exc:
+        return build_indicator_payload("eco_superficie_agricultura", cve_mun, nom_mun)
+    except IndicatorError as exc:
         raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
 
 
@@ -996,14 +927,12 @@ def superficie_agricultura(cve_mun: Optional[str] = None, nom_mun: Optional[str]
 @router.get("/api/vistas/inversion-publica")
 @router.get("/api/inversion_publica_vista.php")
 def inversion_publica(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
     try:
-        with get_db() as conn:
-            return build_inversion_publica_response(conn, cve, nom)
-    except ValueError as exc:
+        return build_indicator_payload("gov_inversion_publica", cve_mun, nom_mun)
+    except IndicatorError as exc:
         raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
 
 
@@ -1011,14 +940,14 @@ def inversion_publica(cve_mun: Optional[str] = None, nom_mun: Optional[str] = No
 @router.get("/api/vistas/instituciones-admin-publica")
 @router.get("/api/instituciones_admin_publica_municipal_vista.php")
 def instituciones_admin(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    cve, nom = _sel_params(cve_mun, nom_mun)
     try:
-        with get_db() as conn:
-            return build_instituciones_admin_response(conn, cve, nom)
-    except ValueError as exc:
+        return build_indicator_payload(
+            "gov_instituciones_admin_publica", cve_mun, nom_mun
+        )
+    except IndicatorError as exc:
         raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
+            status_code=exc.status,
+            detail={"ok": False, "error": exc.code, "message": exc.message},
         ) from exc
 
 
@@ -1116,10 +1045,13 @@ def analisis_listar_capas():
 
 @router.post("/analisis/capas-intersectantes")
 @router.post("/api/analisis/capas-intersectantes")
-def analisis_capas_intersectantes(body: AnalisisIntersectBody):
+def analisis_capas_intersectantes(
+    body: AnalisisIntersectBody,
+    _rl: None = Depends(enforce_public_api_rate_limit),
+):
     """Capas INV/ITER con al menos un registro dentro del polígono dibujado."""
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             capas = detectar_capas_intersectantes(
                 conn,
                 geojson=body.geojson,
@@ -1153,7 +1085,7 @@ def capas_columnas(nombre_tabla: str):
     No requiere modelos Pydantic por columna: la lista se genera en caliente desde Postgres.
     """
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             columnas = listar_columnas_numericas(conn, nombre_tabla)
     except ValueError as exc:
         code = str(exc)
@@ -1166,14 +1098,17 @@ def capas_columnas(nombre_tabla: str):
 
 @router.post("/analisis/dinamico")
 @router.post("/api/analisis/dinamico")
-def analisis_dinamico(body: AnalisisDinamicoBody):
+def analisis_dinamico(
+    body: AnalisisDinamicoBody,
+    _rl: None = Depends(enforce_public_api_rate_limit),
+):
     """
     Ejecuta SUM/AVG espacial sobre campos elegidos intersectando el polígono (paso 4).
 
     PostGIS resuelve ST_Intersects + agregaciones en una sola consulta.
     """
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             resultado = ejecutar_analisis_espacial(
                 conn,
                 nombre_tabla=body.tabla,
@@ -1202,7 +1137,10 @@ def analisis_dinamico(body: AnalisisDinamicoBody):
 
 @router.post("/analisis/export")
 @router.post("/api/analisis/export")
-def analisis_export(body: AnalisisExportBody):
+def analisis_export(
+    body: AnalisisExportBody,
+    _rl: None = Depends(enforce_public_api_rate_limit),
+):
     """Exporta a Excel (openpyxl) el resultado ya mostrado en el modal del visor."""
     try:
         xlsx = build_spatial_analysis_xlsx(body.resultado or {})
@@ -1306,9 +1244,12 @@ def _visor_buffer_http_error(exc: Exception) -> HTTPException:
 
 @router.post("/visor/buffer")
 @router.post("/api/visor/buffer")
-def visor_buffer(body: VisorBufferBody):
+def visor_buffer(
+    body: VisorBufferBody,
+    _rl: None = Depends(enforce_public_api_rate_limit),
+):
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             feature = buffer_geometry_geojson(
                 conn,
                 body.geojson,
@@ -1332,7 +1273,7 @@ def visor_feature_geometry(
 ):
     """Geometría completa de un elemento (resaltado en mapa sin depender de tiles)."""
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             feature = fetch_feature_geometry_geojson(conn, layer_id.strip().lower(), gid.strip())
     except HTTPException:
         raise
@@ -1349,7 +1290,7 @@ def visor_feature_outline(
 ):
     """Contorno simplificado de un polígono (resaltado sin artefactos de tiles)."""
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             feature = fetch_feature_outline_geojson(conn, layer_id.strip().lower(), gid.strip())
     except HTTPException:
         raise
@@ -1435,12 +1376,22 @@ def indicators_validate():
         ) from exc
 
 
+@router.get("/indicators/compare/enabled")
+@router.get("/api/indicators/compare/enabled")
+def indicators_compare_enabled():
+    """Ids de indicadores con comparador municipal habilitado (catálogo + legacy)."""
+    from amigo.indicator_compare import compare_enabled_payload
+
+    return compare_enabled_payload()
+
+
 @router.get("/indicators/{indicator_id}")
 @router.get("/api/indicators/{indicator_id}")
 def indicators_by_id(
     indicator_id: str,
     cve_mun: Optional[str] = None,
     nom_mun: Optional[str] = None,
+    cve_ent: Optional[str] = None,
 ):
     """API unificada de indicadores del dashboard (Fase 2).
 
@@ -1455,7 +1406,9 @@ def indicators_by_id(
             detail={"ok": False, "error": "UNKNOWN_INDICATOR", "message": f"Indicador desconocido: {indicator_id}"},
         )
     try:
-        return build_indicator_payload(indicator_id, cve_mun, nom_mun)
+        payload = build_indicator_payload(
+            indicator_id, cve_mun, nom_mun, cve_ent=cve_ent
+        )
     except IndicatorError as exc:
         raise HTTPException(
             status_code=exc.status,
@@ -1466,6 +1419,23 @@ def indicators_by_id(
             status_code=500,
             detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
         ) from exc
+    try:
+        from amigo.settings import get_amigo_settings
+        from amigo.telemetry_service import track_event
+
+        settings = get_amigo_settings()
+        ent = (cve_ent or "").strip() or str(settings.get("default_ent") or "12")
+        track_event(
+            "INDICADOR_ABIERTO",
+            cve_ent=ent,
+            cve_mun=cve_mun,
+            recurso_tipo="INDICADOR",
+            recurso_clave=indicator_id,
+            origen="api",
+        )
+    except Exception:
+        pass
+    return payload
 
 
 @router.get("/indicators/{indicator_id}/export")
@@ -1475,6 +1445,8 @@ def indicators_export(
     format: str = Query("xlsx"),
     cve_mun: Optional[str] = None,
     nom_mun: Optional[str] = None,
+    cve_ent: Optional[str] = None,
+    _rl: None = Depends(enforce_public_api_rate_limit),
 ):
     """Exporta un indicador a CSV o XLSX (openpyxl) — Fase 4.
 
@@ -1488,7 +1460,7 @@ def indicators_export(
         )
     try:
         data, filename, media_type = export_indicator(
-            indicator_id, format, cve_mun, nom_mun
+            indicator_id, format, cve_mun, nom_mun, cve_ent=cve_ent
         )
     except IndicatorError as exc:
         raise HTTPException(
@@ -1501,11 +1473,207 @@ def indicators_export(
             detail={"ok": False, "error": "EXPORT_FAILED", "message": str(exc)},
         ) from exc
 
+    try:
+        from amigo.settings import get_amigo_settings
+        from amigo.telemetry_service import track_event
+
+        settings = get_amigo_settings()
+        ent = (cve_ent or "").strip() or str(settings.get("default_ent") or "12")
+        fmt = (format or "xlsx").strip().lower() or "xlsx"
+        track_event(
+            "EXPORTACION",
+            cve_ent=ent,
+            cve_mun=cve_mun,
+            recurso_tipo="INDICADOR",
+            recurso_clave=indicator_id,
+            metadata={"formato": fmt},
+            origen="api",
+        )
+    except Exception:
+        pass
+
     return Response(
         content=data,
         media_type=media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/indicators/{indicator_id}/compare")
+@router.get("/api/indicators/{indicator_id}/compare")
+def indicators_compare(
+    indicator_id: str,
+    t: Optional[List[str]] = Query(
+        None,
+        description="Territorios 'cve_ent:cve_mun' (repetible). Mín 2, máx 5.",
+    ),
+    cve_ent: Optional[str] = None,
+    cve_mun: Optional[List[str]] = Query(
+        None,
+        description="Alternativa: varios cve_mun con la misma cve_ent.",
+    ),
+):
+    """Comparador municipal N-arios (piloto rankings AMIGO / población)."""
+    from amigo.indicator_compare import (
+        MAX_TERRITORIES,
+        build_indicator_compare,
+        parse_territory_token,
+    )
+    from amigo.settings import get_amigo_settings
+
+    if indicator_id in ("catalog", "validate", "presentation-presets"):
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "ok": False,
+                "error": "UNKNOWN_INDICATOR",
+                "message": f"Indicador desconocido: {indicator_id}",
+            },
+        )
+
+    territories: list[dict] = []
+    try:
+        for raw in t or []:
+            tok = parse_territory_token(raw)
+            if not tok["cve_ent"]:
+                tok["cve_ent"] = (cve_ent or "").strip()
+            territories.append(tok)
+        if not territories and cve_mun:
+            ent = (cve_ent or "").strip()
+            for m in cve_mun:
+                territories.append({"cve_ent": ent, "cve_mun": m})
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"ok": False, "error": "BAD_TERRITORY", "message": str(exc)},
+        ) from exc
+
+    if len(territories) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "ok": False,
+                "error": "NEED_TWO",
+                "message": (
+                    f"Indique al menos 2 territorios (t=12:029&t=12:001 "
+                    f"o cve_ent + cve_mun repetido). Máximo {MAX_TERRITORIES}."
+                ),
+            },
+        )
+
+    try:
+        settings = get_amigo_settings()
+        data = build_indicator_compare(
+            indicator_id,
+            territories,
+            default_ent=cve_ent or settings.get("default_ent"),
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"ok": False, "error": "COMPARE_UNSUPPORTED", "message": str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"ok": False, "error": "COMPARE_BAD_REQUEST", "message": str(exc)},
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"ok": False, "error": "COMPARE_FAILED", "message": str(exc)[:400]},
+        ) from exc
+    return data
+
+
+@router.get("/indicators/{indicator_id}/compare/export")
+@router.get("/api/indicators/{indicator_id}/compare/export")
+def indicators_compare_export(
+    indicator_id: str,
+    format: str = Query("xlsx"),
+    t: Optional[List[str]] = Query(None),
+    cve_ent: Optional[str] = None,
+    cve_mun: Optional[List[str]] = Query(None),
+    _rl: None = Depends(enforce_public_api_rate_limit),
+):
+    """Exporta la comparación (CSV/XLSX)."""
+    import io
+    import re
+    from datetime import datetime
+
+    from amigo.indicator_compare import (
+        build_indicator_compare,
+        compare_export_rows,
+        parse_territory_token,
+    )
+    from amigo.settings import get_amigo_settings
+
+    territories: list[dict] = []
+    try:
+        for raw in t or []:
+            tok = parse_territory_token(raw)
+            if not tok["cve_ent"]:
+                tok["cve_ent"] = (cve_ent or "").strip()
+            territories.append(tok)
+        if not territories and cve_mun:
+            ent = (cve_ent or "").strip()
+            for m in cve_mun:
+                territories.append({"cve_ent": ent, "cve_mun": m})
+        settings = get_amigo_settings()
+        payload = build_indicator_compare(
+            indicator_id,
+            territories,
+            default_ent=cve_ent or settings.get("default_ent"),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"ok": False, "error": "COMPARE_EXPORT", "message": str(exc)[:400]},
+        ) from exc
+
+    rows = compare_export_rows(payload)
+    names = "_".join(
+        re.sub(r"[^a-zA-Z0-9]+", "", (x.get("nom_mun") or x.get("cve_mun") or "")[:20])
+        for x in (payload.get("territories") or [])[:3]
+    ) or "comp"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = f"Comparacion_{indicator_id}_{names}_{stamp}"
+
+    fmt = (format or "xlsx").strip().lower()
+    if fmt == "csv":
+        import csv
+
+        buf = io.StringIO()
+        w = csv.writer(buf, delimiter=";")
+        for r in rows:
+            w.writerow(r)
+        data = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        return Response(
+            content=data,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{base}.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Comparacion"
+    for r in rows:
+        ws.append(list(r))
+    bio = io.BytesIO()
+    wb.save(bio)
+    return Response(
+        content=bio.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{base}.xlsx"',
             "Cache-Control": "no-store",
         },
     )
@@ -1557,7 +1725,7 @@ def visor_tabular_query(
 ):
     """Datos tabulares de una capa del visor filtrados por municipio."""
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             data = fetch_tabular_data(conn, layer.strip().lower(), cve_mun.strip())
     except HTTPException:
         raise
@@ -1574,6 +1742,7 @@ def visor_tabular_export(
     layer: str = Query(..., min_length=1),
     cve_mun: str = Query(..., min_length=1),
     format: str = Query("xlsx", alias="format"),
+    _rl: None = Depends(enforce_public_api_rate_limit),
 ):
     """Exporta la consulta tabular a Excel (.xlsx)."""
     fmt = (format or "xlsx").strip().lower()
@@ -1587,7 +1756,7 @@ def visor_tabular_export(
             },
         )
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             data = fetch_tabular_data(conn, layer.strip().lower(), cve_mun.strip())
             xlsx = build_tabular_xlsx(data)
     except HTTPException:
@@ -1642,7 +1811,7 @@ def visor_layer_points_geojson(
             },
         )
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             fc = fetch_layer_points_geojson(
                 conn,
                 layer_id.strip().lower(),
@@ -1666,6 +1835,7 @@ def visor_export(
     format: str = Query(..., alias="format"),
     cve_mun: str = Query(...),
     nom_mun: Optional[str] = None,
+    _rl: None = Depends(enforce_public_api_rate_limit),
 ):
     fmt = format.lower()
     if fmt not in ("kml", "shp"):
@@ -1678,7 +1848,7 @@ def visor_export(
             },
         )
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             data, filename, mime = export_layer(conn, layer, fmt, cve_mun, nom_mun or "")
         return Response(
             content=data,

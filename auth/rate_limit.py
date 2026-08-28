@@ -55,6 +55,52 @@ def client_ip(request: Request) -> str:
     return "unknown"
 
 
+cartography_generate_limiter = SlidingWindowRateLimiter(
+    max_attempts=_env_int("CARTOGRAPHY_GENERATE_RATE_LIMIT", 30),
+    window_seconds=float(_env_int("CARTOGRAPHY_GENERATE_RATE_WINDOW_SEC", 60)),
+)
+
+
+# Holgado a propósito: oficinas detrás de NAT/proxy comparten una IP.
+public_api_limiter = SlidingWindowRateLimiter(
+    max_attempts=_env_int("PUBLIC_API_RATE_LIMIT", 120),
+    window_seconds=float(_env_int("PUBLIC_API_RATE_WINDOW_SEC", 60)),
+)
+
+
+def enforce_cartography_generate_rate_limit(request: Request) -> None:
+    """Rate-limit por IP para POST /api/cartography/generate."""
+    ip = client_ip(request)
+    if cartography_generate_limiter.allow(ip):
+        return
+    raise HTTPException(
+        status_code=429,
+        detail={
+            "ok": False,
+            "error": "RATE_LIMITED",
+            "message": "Demasiadas solicitudes de cartografía. Espere un momento e intente de nuevo.",
+        },
+    )
+
+
+def enforce_public_api_rate_limit(request: Request) -> None:
+    """Rate-limit por IP para endpoints pesados del Atlas (buscar / buffer / export / análisis)."""
+    ip = client_ip(request)
+    if public_api_limiter.allow(ip):
+        return
+    raise HTTPException(
+        status_code=429,
+        detail={
+            "ok": False,
+            "error": "RATE_LIMITED",
+            "message": (
+                "Demasiadas solicitudes desde esta red. "
+                "Si varias oficinas comparten proxy (NAT), pida a TI subir PUBLIC_API_RATE_LIMIT."
+            ),
+        },
+    )
+
+
 def enforce_admin_login_rate_limit(request: Request) -> None:
     ip = client_ip(request)
     if admin_login_limiter.allow(ip):

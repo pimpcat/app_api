@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional, Set
 
-from database import get_db
+from database import get_geo_db
 from inv_engine import ENGINE_NAME, __version__
 from inv_engine.catalog_loader import (
     assert_sql_ident,
@@ -15,7 +15,7 @@ from inv_engine.catalog_loader import (
     load_inv_catalog_raw,
     whitelist_fields,
 )
-from tables import SCHEMA
+from tables import GEO_SCHEMA
 from utils import mun_where_sql as mws
 from utils import norm_cve_mun, quote_ident
 
@@ -25,7 +25,7 @@ def health_payload() -> Dict[str, Any]:
     columns_count: Optional[int] = None
     db_ok = False
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -33,7 +33,7 @@ def health_payload() -> Dict[str, Any]:
                       FROM information_schema.columns
                      WHERE table_schema = %s AND table_name = 'c_inv'
                     """,
-                    (SCHEMA,),
+                    (GEO_SCHEMA,),
                 )
                 row = cur.fetchone()
                 columns_count = int((row or {}).get("n") or 0)
@@ -69,7 +69,7 @@ def public_catalog_payload() -> Dict[str, Any]:
 
 
 def _existing_c_inv_columns() -> Set[str]:
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -77,7 +77,7 @@ def _existing_c_inv_columns() -> Set[str]:
                   FROM information_schema.columns
                  WHERE table_schema = %s AND table_name = 'c_inv'
                 """,
-                (SCHEMA,),
+                (GEO_SCHEMA,),
             )
             rows = cur.fetchall()
     return {
@@ -133,14 +133,14 @@ def query_inv_bbox(
         extra_sql = ", " + ", ".join(quote_ident(c) for c in extra)
 
     features: List[Dict[str, Any]] = []
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             if mode_l == "polygon":
                 sql = f"""
                   SELECT ST_AsGeoJSON(ST_Transform(the_geom, 4326), 6) AS geom_json,
                          cvegeo, cve_mza, ambito, pobtot, pobfem, pobmas,
                          {qf} AS val{extra_sql}
-                    FROM {SCHEMA}.c_inv
+                    FROM {GEO_SCHEMA}.c_inv
                    WHERE the_geom IS NOT NULL
                      AND the_geom && ST_MakeEnvelope(%(xmin)s, %(ymin)s, %(xmax)s, %(ymax)s, 900913)
                      AND {where}
@@ -152,7 +152,7 @@ def query_inv_bbox(
                          ST_Y(ST_Transform(ST_PointOnSurface(the_geom), 4326)) AS lat,
                          cvegeo, cve_mza, ambito, pobtot, pobfem, pobmas,
                          {qf} AS val{extra_sql}
-                    FROM {SCHEMA}.c_inv
+                    FROM {GEO_SCHEMA}.c_inv
                    WHERE the_geom IS NOT NULL
                      AND the_geom && ST_MakeEnvelope(%(xmin)s, %(ymin)s, %(xmax)s, %(ymax)s, 900913)
                      AND {where}

@@ -4,18 +4,18 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Set
 
-from database import get_db
+from database import get_geo_db
 from inv_engine.catalog_loader import (
     assert_sql_ident,
     inv_catalog_path,
     load_inv_catalog_raw,
 )
 from inv_engine.catalog_writer import save_inv_catalog
-from tables import SCHEMA
+from tables import GEO_SCHEMA
 
 
 def list_c_inv_columns() -> List[Dict[str, str]]:
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -24,7 +24,7 @@ def list_c_inv_columns() -> List[Dict[str, str]]:
                  WHERE table_schema = %s AND table_name = 'c_inv'
                  ORDER BY ordinal_position
                 """,
-                (SCHEMA,),
+                (GEO_SCHEMA,),
             )
             rows = cur.fetchall()
     return [
@@ -41,7 +41,7 @@ def admin_meta() -> Dict[str, Any]:
         "ok": True,
         "catalog_path": str(inv_catalog_path()),
         "table": "c_inv",
-        "schema": SCHEMA,
+        "schema": GEO_SCHEMA,
         "columns": cols,
         "columns_count": len(cols),
         "groups_count": len(cat.get("groups") or []),
@@ -64,7 +64,7 @@ def save_admin_catalog(
     names: Set[str] = {str(c["name"]).lower() for c in cols}
     if not names:
         raise ValueError(
-            "No se pudieron leer columnas de atlas.c_inv; no se publica."
+            f"No se pudieron leer columnas de {GEO_SCHEMA}.c_inv; no se publica."
         )
     skip_geom = {"the_geom", "geom", "geometry", "gid", "ogc_fid"}
     for ind in catalog.get("indicators") or []:
@@ -78,7 +78,7 @@ def save_admin_catalog(
             raise ValueError(f"Campo no usable como indicador: {field}")
         if field not in names:
             raise ValueError(
-                f"Campo '{field}' no existe en {SCHEMA}.c_inv"
+                f"Campo '{field}' no existe en {GEO_SCHEMA}.c_inv"
             )
         render = str(ind.get("render") or "point").lower()
         kind = str(ind.get("kind") or "count").lower()

@@ -6,7 +6,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from config import get_settings
-from database import get_db
+from database import get_db, get_geo_db
 from visor_catalog_loader import load_visor_catalog_raw
 from visor_catalog_validate import (
     build_layer_entry,
@@ -31,19 +31,25 @@ from visor_catalog_writer import (
     update_group_label_entry,
 )
 from visor_martin_ready import fetch_martin_table_ids, wait_for_martin_table
+from visor_seed import (
+    can_drop_table,
+    can_edit_in_studio,
+    infer_origin,
+    origin_payload,
+)
 
 from auth.users import ADMIN_SCHEMA
 
 
 def fetch_postgis_vector_table_ids() -> List[str]:
     """
-    Tablas/vistas c_* / v_c_* del esquema atlas **con geometría** (publicables en el visor).
+    Tablas/vistas c_* / v_c_* del esquema geo **con geometría** (publicables en el visor).
     Fuente principal: geometry_columns; refuerzo: columnas the_geom/geom/wkb_geometry.
     """
     settings = get_settings()
-    schema = settings.get("schema") or "atlas"
+    schema = settings.get("geo_schema") or "geo"
     found: set[str] = set()
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             # 1) PostGIS: solo relaciones registradas con geometría
             try:
@@ -101,13 +107,13 @@ def fetch_postgis_vector_table_ids() -> List[str]:
 
 
 def postgis_relation_exists(table: str) -> bool:
-    """True si atlas.<table> existe (tabla/vista/matview)."""
+    """True si geo.<table> existe (tabla/vista/matview)."""
     name = (table or "").strip().lower()
     if not name or not name.replace("_", "").isalnum():
         return False
     settings = get_settings()
-    schema = settings.get("schema") or "atlas"
-    with get_db() as conn:
+    schema = settings.get("geo_schema") or "geo"
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass(%s) AS reg", (f"{schema}.{name}",))
             row = cur.fetchone()
@@ -219,8 +225,8 @@ def list_table_columns(table: str) -> List[Dict[str, str]]:
     if not name or not name.replace("_", "").isalnum():
         raise ValueError("INVALID_TABLE")
     settings = get_settings()
-    schema = settings.get("schema") or "atlas"
-    with get_db() as conn:
+    schema = settings.get("geo_schema") or "geo"
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -264,9 +270,9 @@ def list_column_distinct_values(table: str, column: str, limit: int = 32) -> Dic
 
     actual_col = match["name"]
     settings = get_settings()
-    schema = settings.get("schema") or "atlas"
+    schema = settings.get("geo_schema") or "geo"
 
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f'SELECT COUNT(DISTINCT "{actual_col}") AS n FROM "{schema}"."{name}" '
@@ -323,7 +329,7 @@ def admin_meta() -> Dict[str, Any]:
             {"id": "sparse", "label": "Discreto", "hint": "Solo agrupa con 3+ puntos; mapa más limpio"},
         ],
         "phase": 3,
-        "db_schema": settings.get("schema") or "atlas",
+        "db_schema": settings.get("geo_schema") or "geo",
     }
 
 
@@ -437,6 +443,22 @@ def _managed_layer_ids() -> set[str]:
     return {str(r["layer_id"]).strip().lower() for r in rows if r.get("layer_id")}
 
 
+def _studio_created_layer_ids() -> set[str]:
+    """Capas que alguna vez se dieron de alta con Visor Studio (action create_layer)."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT DISTINCT LOWER(layer_id) AS layer_id
+                  FROM {ADMIN_SCHEMA}.catalog_audit
+                 WHERE layer_id IS NOT NULL
+                   AND action = 'create_layer'
+                """
+            )
+            rows = cur.fetchall()
+    return {str(r["layer_id"]).strip().lower() for r in rows if r.get("layer_id")}
+
+
 def _studio_layer_ids_from_audit() -> set[str]:
     """Capas cuya última acción de auditoría es alta o edición (no despublicación)."""
     with get_db() as conn:
@@ -509,24 +531,48 @@ def _repair_orphan_publications() -> None:
                 _upsert_layer_publication(cur, catalog_key, table_name, 0, entry)
 
 
+def _studio_created_cached() -> set[str]:
+    try:
+        return _studio_created_layer_ids()
+    except Exception:
+        return set()
+
+
+def _layer_origin(layer_id: str, entry: Optional[Dict[str, Any]] = None) -> str:
+    return infer_origin(layer_id, entry, studio_created_ids=_studio_created_cached())
+
+
 def _editable_studio_layer_ids() -> set[str]:
+    """Semilla de instancia + capas Studio. El marco CORE no se edita aquí."""
     _repair_orphan_publications()
-    return _managed_layer_ids() | _studio_layer_ids_from_audit()
+    raw = load_visor_catalog_raw()
+    layers = raw.get("layers") or {}
+    created = _studio_created_cached()
+    out: set[str] = set()
+    if isinstance(layers, dict):
+        for layer_id, entry in layers.items():
+            if not isinstance(entry, dict):
+                continue
+            if can_edit_in_studio(str(layer_id), entry, studio_created_ids=created):
+                out.add(str(layer_id).strip().lower())
+    return out | _managed_layer_ids() | _studio_layer_ids_from_audit()
 
 
 def list_managed_layers() -> List[Dict[str, Any]]:
     raw = load_visor_catalog_raw()
     layers = raw.get("layers") or {}
-    managed = _editable_studio_layer_ids()
+    created = _studio_created_cached()
     out: List[Dict[str, Any]] = []
     if not isinstance(layers, dict):
         return out
     for layer_id, entry in layers.items():
         if not isinstance(entry, dict):
             continue
-        if layer_id.lower() not in managed:
+        origin = infer_origin(str(layer_id), entry, studio_created_ids=created)
+        if origin == "marco":
             continue
         data = entry.get("data") or {}
+        meta = origin_payload(origin)
         out.append(
             {
                 "layer_id": layer_id,
@@ -536,9 +582,16 @@ def list_managed_layers() -> List[Dict[str, Any]]:
                 "geometry": entry.get("geometry") or "",
                 "style_preset": entry.get("style_preset") or "",
                 "mun_filter": data.get("mun_filter"),
+                **meta,
+                "can_drop": can_drop_table(
+                    str(layer_id),
+                    entry,
+                    table=str(data.get("table") or ""),
+                    studio_created_ids=created,
+                ),
             }
         )
-    out.sort(key=lambda x: (x.get("label") or "").lower())
+    out.sort(key=lambda x: ((not x.get("seed")), (x.get("label") or "").lower()))
     return out
 
 
@@ -627,7 +680,10 @@ def get_layer_admin_detail(layer_id: str) -> Dict[str, Any]:
     entry = layers.get(lid)
     if not entry:
         raise ValueError("LAYER_NOT_FOUND")
-    if lid not in _editable_studio_layer_ids():
+    origin = _layer_origin(lid, entry)
+    if origin == "marco":
+        raise ValueError("MARCO_LOCKED")
+    if not can_edit_in_studio(lid, entry, studio_created_ids=_studio_created_cached()):
         raise ValueError("LAYER_NOT_MANAGED")
     data = entry.get("data") or {}
     identify = entry.get("identify") or {}
@@ -671,6 +727,7 @@ def get_layer_admin_detail(layer_id: str) -> Dict[str, Any]:
         "search": _normalize_search_for_admin(entry),
         "spatial_analysis": _normalize_spatial_for_admin(entry),
         "tabular": _normalize_tabular_for_admin(entry),
+        **origin_payload(origin),
     }
 
 
@@ -810,7 +867,7 @@ def create_layer_from_payload(payload: Dict[str, Any], user_id: int) -> Dict[str
 
     layer_id = payload.get("layer_id") or ""
     group_id = payload.get("group_id") or ""
-    entry = build_layer_entry(payload)
+    entry = build_layer_entry({**payload, "origin": "studio"})
 
     catalog = load_catalog_mutable()
     catalog, lid, before = merge_layer_entry(catalog, layer_id, entry, group_id)
@@ -828,9 +885,13 @@ def create_layer_from_payload(payload: Dict[str, Any], user_id: int) -> Dict[str
 def update_layer_from_payload(layer_id: str, payload: Dict[str, Any], user_id: int) -> Dict[str, Any]:
     lid = slug_layer_id(layer_id)
     raw = load_visor_catalog_raw()
-    if lid not in (raw.get("layers") or {}):
+    existing = (raw.get("layers") or {}).get(lid)
+    if not isinstance(existing, dict):
         raise ValueError("LAYER_NOT_FOUND")
-    if lid not in _editable_studio_layer_ids():
+    origin = _layer_origin(lid, existing)
+    if origin == "marco":
+        raise ValueError("MARCO_LOCKED")
+    if not can_edit_in_studio(lid, existing, studio_created_ids=_studio_created_cached()):
         raise ValueError("LAYER_NOT_MANAGED")
     icons = [i["key"] for i in load_icons_meta()]
     warnings = validate_layer_update_payload(payload, lid, icons)
@@ -838,7 +899,7 @@ def update_layer_from_payload(layer_id: str, payload: Dict[str, Any], user_id: i
         raise ValueError("VALIDATION:" + "|".join(warnings))
 
     group_id = payload.get("group_id") or ""
-    entry = build_layer_entry({**payload, "layer_id": lid})
+    entry = build_layer_entry({**payload, "layer_id": lid, "origin": origin})
 
     catalog = load_catalog_mutable()
     catalog, saved_id, before = replace_layer_entry(catalog, lid, entry, group_id)
@@ -867,16 +928,25 @@ def delete_managed_layer(
     así la UI del portal responde al instante. wait_martin=True hace un sondeo corto.
     """
     lid = slug_layer_id(layer_id)
-    if lid not in _editable_studio_layer_ids():
-        raise ValueError("LAYER_NOT_MANAGED")
 
     catalog = load_catalog_mutable()
     layers_map = catalog.get("layers") or {}
     table_name = ""
+    entry_pre: Optional[Dict[str, Any]] = None
     if isinstance(layers_map, dict):
-        entry_pre = layers_map.get(lid) or layers_map.get(layer_id)
-        if isinstance(entry_pre, dict):
-            table_name = str((entry_pre.get("data") or {}).get("table") or "").strip()
+        got = layers_map.get(lid) or layers_map.get(layer_id)
+        if isinstance(got, dict):
+            entry_pre = got
+            table_name = str((got.get("data") or {}).get("table") or "").strip()
+    origin = _layer_origin(lid, entry_pre)
+    if origin == "marco":
+        raise ValueError("MARCO_LOCKED")
+    if not can_edit_in_studio(lid, entry_pre, studio_created_ids=_studio_created_cached()):
+        raise ValueError("LAYER_NOT_MANAGED")
+    if drop_table and not can_drop_table(
+        lid, entry_pre, table=table_name, studio_created_ids=_studio_created_cached()
+    ):
+        raise ValueError("SEED_DROP_FORBIDDEN")
 
     catalog, saved_id, before = delete_layer_entry(catalog, lid)
     save_catalog(catalog)

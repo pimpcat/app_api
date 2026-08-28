@@ -102,16 +102,15 @@ def save_branding_admin(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    backup = path.with_suffix(".json.bak")
-    if path.is_file():
-        backup.write_bytes(path.read_bytes())
-    path.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    from config_io import save_json_atomic
+
+    io_result = save_json_atomic(path, out)
     clear_branding_cache()
     return {
         "ok": True,
         "branding": out,
-        "branding_path": str(path),
-        "backup": str(backup),
+        "branding_path": io_result["path"],
+        "backup": io_result.get("backup") or io_result.get("rolling_backup"),
         "branding_updated_at": branding_updated_at_iso(),
     }
 

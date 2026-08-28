@@ -12,7 +12,8 @@ import logging
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from column_resolver import resolve_column
-from tables import SCHEMA, T_CLUES, T_DENUE, T_LOC_PUNTO, qualified
+from database import get_core_db
+from tables import GEO_SCHEMA, T_CLUES, T_DENUE, T_LOC_PUNTO, qualified_geo
 from utils import mun_where_sql, norm_cve_mun, quote_ident
 from visor_catalog_loader import load_visor_catalog_raw, ordered_layer_ids_from_raw
 from visor_layers import denue_codigos_for_layer, layer_config
@@ -165,7 +166,7 @@ def _resolve_field_specs(
 ) -> List[Dict[str, str]]:
     resolved: List[Dict[str, str]] = []
     for key, candidates, label in specs:
-        col = resolve_column(conn, SCHEMA, table, candidates)
+        col = resolve_column(conn, GEO_SCHEMA, table, candidates)
         if not col:
             logger.warning("Columna no encontrada en %s: %s", table, candidates)
             continue
@@ -182,7 +183,7 @@ def _resolve_clues_columns(conn) -> List[Dict[str, str]]:
 def _sql_domicilio_denue(conn, alias: str = "pt") -> str:
     parts: List[str] = []
     for candidates in _DENUE_DOMICILIO_PARTS:
-        col = resolve_column(conn, SCHEMA, T_DENUE, candidates)
+        col = resolve_column(conn, GEO_SCHEMA, T_DENUE, candidates)
         if not col:
             continue
         q = f"{alias}.{quote_ident(col)}"
@@ -288,7 +289,7 @@ def list_clues_detail_rows(
     alias = "pt"
     select_parts = _build_select_parts(columns, alias)
     order_nom = next((c["sql"] for c in columns if c["field"] == "nom_comer"), None)
-    order_gid = resolve_column(conn, SCHEMA, T_CLUES, ("gid",)) or columns[0]["sql"]
+    order_gid = resolve_column(conn, GEO_SCHEMA, T_CLUES, ("gid",)) or columns[0]["sql"]
     order_by = (
         f"LOWER(TRIM(COALESCE({alias}.{quote_ident(order_nom)}::text, ''))) ASC NULLS LAST, "
         f"{alias}.{quote_ident(order_gid)} ASC"
@@ -299,7 +300,7 @@ def list_clues_detail_rows(
         conn,
         columns=columns,
         select_parts=select_parts,
-        from_sql=from_sql or f"{qualified(T_CLUES)} {alias}",
+        from_sql=from_sql or f"{qualified_geo(T_CLUES)} {alias}",
         where_sql=where_sql,
         params=params,
         order_by=order_by,
@@ -327,7 +328,7 @@ def list_denue_detail_rows(
     alias = "pt"
     select_parts = _build_select_parts(columns, alias)
     order_nom = next((c["sql"] for c in columns if c["field"] == "nom_estab"), None)
-    order_gid = resolve_column(conn, SCHEMA, T_DENUE, ("gid",)) or columns[0]["sql"]
+    order_gid = resolve_column(conn, GEO_SCHEMA, T_DENUE, ("gid",)) or columns[0]["sql"]
     order_by = (
         f"LOWER(TRIM(COALESCE({alias}.{quote_ident(order_nom)}::text, ''))) ASC NULLS LAST, "
         f"{alias}.{quote_ident(order_gid)} ASC"
@@ -343,7 +344,7 @@ def list_denue_detail_rows(
         conn,
         columns=columns,
         select_parts=select_parts,
-        from_sql=from_sql or f"{qualified(T_DENUE)} {alias}",
+        from_sql=from_sql or f"{qualified_geo(T_DENUE)} {alias}",
         where_sql=full_where,
         params=params,
         order_by=order_by,
@@ -416,7 +417,7 @@ def fetch_generic_tabular_table(
         conn,
         columns=columns,
         select_parts=select_parts,
-        from_sql=f"{qualified(table)} {alias}",
+        from_sql=f"{qualified_geo(table)} {alias}",
         where_sql=where_sql,
         params={"cve": cve},
         order_by=order_by,
@@ -425,7 +426,7 @@ def fetch_generic_tabular_table(
         raise ValueError("NO_ROWS")
 
     entry = _raw_layer_entry(layer_id) or {}
-    nom_mun = _fetch_nom_mun(conn, cve)
+    nom_mun = _fetch_nom_mun(cve)
     return {
         "layer": layer_id,
         "layer_label": entry.get("label") or layer_id,
@@ -443,7 +444,7 @@ def fetch_generic_tabular_table(
 def _resolve_locspunto_columns(conn) -> List[Dict[str, str]]:
     resolved: List[Dict[str, str]] = []
     for key, candidates, label in _LOCSPUNTO_FIELD_SPECS:
-        col = resolve_column(conn, SCHEMA, T_LOC_PUNTO, candidates)
+        col = resolve_column(conn, GEO_SCHEMA, T_LOC_PUNTO, candidates)
         if not col:
             logger.warning("Columna no encontrada en %s: %s", T_LOC_PUNTO, candidates)
             continue
@@ -453,18 +454,24 @@ def _resolve_locspunto_columns(conn) -> List[Dict[str, str]]:
     return resolved
 
 
-def _fetch_nom_mun(conn, cve: str) -> Optional[str]:
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT nomgeo
-              FROM {qualified("c_mun")}
-             WHERE lpad(right(regexp_replace(TRIM(COALESCE(cve_mun::text, '')), '[^0-9]', '', 'g'), 3), 3, '0') = %(cve)s
-             LIMIT 1
-            """,
-            {"cve": cve},
-        )
-        row = cur.fetchone()
+def _fetch_nom_mun(cve: str) -> Optional[str]:
+    """Nombre municipal desde CORE.geo.c_mun (filtrado por AMIGO_DEFAULT_ENT)."""
+    from amigo.settings import get_amigo_settings
+
+    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+    with get_core_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT TRIM(nomgeo::text) AS nomgeo
+                  FROM c_mun
+                 WHERE lpad(right(regexp_replace(TRIM(COALESCE(cve_mun::text, '')), '[^0-9]', '', 'g'), 3), 3, '0') = %(cve)s
+                   AND TRIM(cve_ent::text) = %(ent)s
+                 LIMIT 1
+                """,
+                {"cve": cve, "ent": ent},
+            )
+            row = cur.fetchone()
     if not row:
         return None
     val = row.get("nomgeo") if isinstance(row, dict) else row[0]
@@ -506,7 +513,7 @@ def fetch_locspunto_table(conn, cve_mun: str) -> Dict[str, Any]:
 
     sql = f"""
         SELECT {", ".join(select_parts)}
-          FROM {qualified(T_LOC_PUNTO)}
+          FROM {qualified_geo(T_LOC_PUNTO)}
          WHERE {mun_where_sql("", with_cvegeo=True)}
          ORDER BY {order_by}
          LIMIT {MAX_TABULAR_ROWS + 1}
@@ -527,7 +534,7 @@ def fetch_locspunto_table(conn, cve_mun: str) -> Dict[str, Any]:
             item[key] = _serialize_cell(row.get(key) if isinstance(row, dict) else None)
         rows.append(item)
 
-    nom_mun = _fetch_nom_mun(conn, cve)
+    nom_mun = _fetch_nom_mun(cve)
     if not rows:
         raise ValueError("NO_ROWS")
 
@@ -558,7 +565,7 @@ def fetch_clues_table(conn, cve_mun: str) -> Dict[str, Any]:
     if not rows:
         raise ValueError("NO_ROWS")
 
-    nom_mun = _fetch_nom_mun(conn, cve)
+    nom_mun = _fetch_nom_mun(cve)
     return {
         "layer": "clues",
         "layer_label": (layer_config("clues") or {}).get("label", "Establecimientos de salud"),
@@ -593,7 +600,7 @@ def fetch_denue_table(conn, layer_id: str, cve_mun: str) -> Dict[str, Any]:
     if not rows:
         raise ValueError("NO_ROWS")
 
-    nom_mun = _fetch_nom_mun(conn, cve)
+    nom_mun = _fetch_nom_mun(cve)
     cfg = layer_config(key) or {}
     return {
         "layer": key,

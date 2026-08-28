@@ -5,7 +5,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from column_resolver import resolve_column
-from tables import SCHEMA, T_RNC, qualified
+from tables import GEO_SCHEMA, T_RNC, qualified_geo
 from utils import quote_ident
 from visor_export import layer_geom_column
 from visor_layers import layer_config
@@ -67,7 +67,7 @@ def _layer_from_part(cfg: Dict[str, Any]) -> str:
     table = cfg.get("table") or ""
     if not table:
         raise ValueError("CAPA_INVALIDA")
-    return qualified(table)
+    return qualified_geo(table)
 
 
 def _resolve_gid_column(conn, cfg: Dict[str, Any]) -> Optional[str]:
@@ -77,7 +77,7 @@ def _resolve_gid_column(conn, cfg: Dict[str, Any]) -> Optional[str]:
         table = cfg.get("table") or ""
     if not table:
         return None
-    return resolve_column(conn, SCHEMA, table, ("gid", "GID", "ogc_fid", "OGC_FID"))
+    return resolve_column(conn, GEO_SCHEMA, table, ("gid", "GID", "ogc_fid", "OGC_FID"))
 
 
 def _table_for_column_resolve(cfg: Dict[str, Any]) -> Optional[str]:
@@ -107,7 +107,7 @@ def _fetch_identify_properties(
     aliases: List[str] = []
     seen_cols: set[str] = set()
     for name in field_names:
-        resolved = resolve_column(conn, SCHEMA, table, (name, name.upper(), name.lower()))
+        resolved = resolve_column(conn, GEO_SCHEMA, table, (name, name.upper(), name.lower()))
         if not resolved:
             continue
         col_key = resolved.lower()

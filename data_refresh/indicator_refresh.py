@@ -17,7 +17,7 @@ from data_refresh.jobs_store import (
     update_job,
 )
 from data_refresh.names import STAGING_SCHEMA, assert_job_id
-from database import get_db
+from database import get_db, get_legacy_atlas_db
 from indicators_catalog_loader import load_indicators_catalog_raw
 from tables import SCHEMA, T_TAB_MUNICIPAL, T_TAB_NACIONAL
 
@@ -140,65 +140,45 @@ def ensure_staging_schema() -> None:
 def list_indicator_templates() -> List[Dict[str, Any]]:
     """Plantillas: una entrada por (indicador × tabla destino municipal|nacional)."""
     from data_refresh.indicator_nacional import build_nacional_template_entry
+    from data_refresh.template_columns import build_metric_entries
 
     cat = load_indicators_catalog_raw()
     out: List[Dict[str, Any]] = []
-    with get_db() as conn:
-        for ind in cat.get("indicators") or []:
-            if not ind.get("enabled", True):
-                continue
-            src = ind.get("source") or {}
-            primary = str(src.get("primary_table") or "").lower()
-            fields = ind.get("fields") or []
+    for ind in cat.get("indicators") or []:
+        if not ind.get("enabled", True):
+            continue
+        src = ind.get("source") or {}
+        primary = str(src.get("primary_table") or "").lower()
+        fields = ind.get("fields") or []
 
-            mun_metrics: List[Dict[str, Any]] = []
-            for f in fields:
-                st = str(f.get("source_table") or "tab_municipal").lower()
-                if st not in ("tab_municipal", ""):
-                    continue
-                col = str(f.get("column") or f.get("key") or "").strip()
-                if not col:
-                    continue
-                aliases = [col] + list(f.get("column_aliases") or [])
-                resolved = resolve_column(conn, SCHEMA, T_TAB_MUNICIPAL, aliases)
-                mun_metrics.append(
+        mun_metrics = build_metric_entries(fields, source_table="tab_municipal")
+        if mun_metrics or "tab_municipal" in primary:
+            if mun_metrics:
+                headers = ["cve_mun", "nom_mun"] + [
+                    m["column"] for m in mun_metrics if m.get("in_database")
+                ]
+                out.append(
                     {
-                        "key": f.get("key") or col,
-                        "column": col,
-                        "resolved_column": resolved,
-                        "aliases": aliases,
-                        "label": f.get("label") or col,
-                        "type": f.get("type") or "float",
-                        "in_database": bool(resolved),
+                        "id": ind.get("id"),
+                        "indicator_id": ind.get("id"),
+                        "label": ind.get("label") or ind.get("id"),
+                        "group_id": ind.get("group_id"),
+                        "subtitle": ind.get("subtitle") or "",
+                        "table": T_TAB_MUNICIPAL,
+                        "target_table": T_TAB_MUNICIPAL,
+                        "scope": "municipal",
+                        "key_columns": ["cve_mun", "nom_mun"],
+                        "metrics": mun_metrics,
+                        "csv_headers_hint": ";".join(headers),
+                        "metrics_in_db": sum(
+                            1 for m in mun_metrics if m.get("in_database")
+                        ),
                     }
                 )
-            if mun_metrics or "tab_municipal" in primary:
-                if mun_metrics:
-                    headers = ["cve_mun", "nom_mun"] + [
-                        m["column"] for m in mun_metrics if m.get("in_database")
-                    ]
-                    out.append(
-                        {
-                            "id": ind.get("id"),
-                            "indicator_id": ind.get("id"),
-                            "label": ind.get("label") or ind.get("id"),
-                            "group_id": ind.get("group_id"),
-                            "subtitle": ind.get("subtitle") or "",
-                            "table": T_TAB_MUNICIPAL,
-                            "target_table": T_TAB_MUNICIPAL,
-                            "scope": "municipal",
-                            "key_columns": ["cve_mun", "nom_mun"],
-                            "metrics": mun_metrics,
-                            "csv_headers_hint": ";".join(headers),
-                            "metrics_in_db": sum(
-                                1 for m in mun_metrics if m.get("in_database")
-                            ),
-                        }
-                    )
 
-            nat_entry = build_nacional_template_entry(conn, ind, fields)
-            if nat_entry:
-                out.append(nat_entry)
+        nat_entry = build_nacional_template_entry(None, ind, fields)
+        if nat_entry:
+            out.append(nat_entry)
 
     out.sort(
         key=lambda t: (
@@ -269,32 +249,57 @@ def _decode_xlsx(content: bytes) -> Tuple[List[str], List[Dict[str, str]]]:
     if not content:
         raise ValueError("EMPTY_FILE")
     wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-    ws = wb.active
-    rows_iter = ws.iter_rows(values_only=True)
-    try:
-        header_row = next(rows_iter)
-    except StopIteration as exc:
-        raise ValueError("CSV_SIN_ENCABEZADOS") from exc
-    headers = [_cell_to_str(h) for h in header_row]
-    if not any(headers):
-        raise ValueError("CSV_SIN_ENCABEZADOS")
-    # Rellenar encabezados vacíos para no perder columnas
-    headers = [h if h else f"col_{i+1}" for i, h in enumerate(headers)]
-    out: List[Dict[str, str]] = []
-    for vals in rows_iter:
-        if vals is None:
+
+    def _sheet_score(name: str, header_cells: Sequence[Any]) -> int:
+        """Prioriza hoja Datos / encabezados de indicador."""
+        n = (name or "").strip().lower()
+        headers_l = [_cell_to_str(h).strip().lower() for h in header_cells]
+        score = 0
+        if n == "datos":
+            score += 100
+        if n in ("instrucciones", "escenario", "cambios", "readme"):
+            score -= 100
+        keys = set(headers_l)
+        if "cve_mun" in keys or "ent" in keys or "cve_ent" in keys:
+            score += 50
+        if "nom_mun" in keys or "nom_ent" in keys:
+            score += 20
+        return score
+
+    best = None  # (score, headers, rows_list)
+    for ws in wb.worksheets:
+        rows_iter = ws.iter_rows(values_only=True)
+        try:
+            header_row = next(rows_iter)
+        except StopIteration:
             continue
-        row = {
-            headers[i]: _cell_to_str(vals[i] if i < len(vals) else "")
-            for i in range(len(headers))
-        }
-        if not any(row.values()):
+        if not header_row or not any(header_row):
             continue
-        out.append(row)
+        score = _sheet_score(ws.title, header_row)
+        headers = [_cell_to_str(h) for h in header_row]
+        headers = [h if h else f"col_{i+1}" for i, h in enumerate(headers)]
+        out: List[Dict[str, str]] = []
+        for vals in rows_iter:
+            if vals is None:
+                continue
+            row = {
+                headers[i]: _cell_to_str(vals[i] if i < len(vals) else "")
+                for i in range(len(headers))
+            }
+            if not any(row.values()):
+                continue
+            out.append(row)
+        if not out and score < 50:
+            continue
+        if best is None or score > best[0]:
+            best = (score, headers, out)
+
     wb.close()
-    if not out:
+    if not best or not best[1]:
+        raise ValueError("CSV_SIN_ENCABEZADOS")
+    if not best[2]:
         raise ValueError("CSV_SIN_FILAS")
-    return headers, out
+    return best[1], best[2]
 
 
 def _decode_tabular(
@@ -342,33 +347,77 @@ def _parse_number(raw: str, typ: str) -> Optional[float]:
 
 
 def _prod_municipal_cves() -> List[str]:
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT TRIM(BOTH FROM cve_mun::text) AS cve
-                  FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                 WHERE TRIM(BOTH FROM cve_mun::text) ~ '^[0-9]{{3}}$'
-                   AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
-                       NOT IN ('nacional', 'estatal')
-                 ORDER BY 1
-                """
-            )
-            return [str(r["cve"]) for r in (cur.fetchall() or []) if r.get("cve")]
+    """Padrón municipal para validación: CORE (default_ent), luego legacy atlas."""
+    try:
+        from amigo.settings import get_amigo_settings
+        from database import get_core_db
+
+        ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+        with get_core_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT TRIM(cve_mun::text) AS cve
+                      FROM c_mun
+                     WHERE TRIM(cve_ent::text) = %s
+                       AND TRIM(cve_mun::text) ~ '^[0-9]{3}$'
+                     ORDER BY 1
+                    """,
+                    (ent,),
+                )
+                out = [str(r["cve"]) for r in (cur.fetchall() or []) if r.get("cve")]
+                if out:
+                    return out
+    except Exception as exc:
+        logger.warning("padrón municipal CORE falló: %s", exc)
+    try:
+        from database import get_legacy_atlas_db
+
+        with get_legacy_atlas_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT TRIM(BOTH FROM cve_mun::text) AS cve
+                      FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
+                     WHERE TRIM(BOTH FROM cve_mun::text) ~ '^[0-9]{{3}}$'
+                       AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
+                           NOT IN ('nacional', 'estatal')
+                     ORDER BY 1
+                    """
+                )
+                return [str(r["cve"]) for r in (cur.fetchall() or []) if r.get("cve")]
+    except Exception as exc:
+        logger.warning("padrón municipal legacy falló: %s", exc)
+        return []
 
 
 def _prod_special_noms() -> Dict[str, bool]:
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT LOWER(TRIM(BOTH FROM nom_mun::text)) AS nom
-                  FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                 WHERE LOWER(TRIM(BOTH FROM nom_mun::text)) IN ('nacional', 'estatal')
-                """
-            )
-            found = {str(r["nom"]) for r in (cur.fetchall() or []) if r.get("nom")}
-    return {"nacional": "nacional" in found, "estatal": "estatal" in found}
+    """Filas especiales: en amigo_only se asumen Nacional/Estatal disponibles."""
+    try:
+        from amigo.settings import get_amigo_settings
+
+        write = (get_amigo_settings().get("data_refresh_amigo_write") or "").lower()
+        src = (get_amigo_settings().get("indicators_data_source") or "").lower()
+        if write == "amigo_only" or src in ("amigo", "dual"):
+            return {"nacional": True, "estatal": True}
+    except Exception:
+        pass
+    try:
+        from database import get_legacy_atlas_db
+
+        with get_legacy_atlas_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT LOWER(TRIM(BOTH FROM nom_mun::text)) AS nom
+                      FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
+                     WHERE LOWER(TRIM(BOTH FROM nom_mun::text)) IN ('nacional', 'estatal')
+                    """
+                )
+                found = {str(r["nom"]) for r in (cur.fetchall() or []) if r.get("nom")}
+        return {"nacional": "nacional" in found, "estatal": "estatal" in found}
+    except Exception:
+        return {"nacional": True, "estatal": True}
 
 
 def _build_report(
@@ -478,21 +527,44 @@ def _build_report(
         csv_h = m0["csv_header"]
         changed = 0
         sample: List[Dict[str, Any]] = []
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"""
-                    SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
-                           "{col}" AS val
-                      FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                     WHERE TRIM(BOTH FROM cve_mun::text) ~ '^[0-9]{{3}}$'
-                       AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
-                           NOT IN ('nacional', 'estatal')
-                    """
-                )
-                prod_map = {
-                    str(r["cve"]): r.get("val") for r in (cur.fetchall() or []) if r.get("cve")
-                }
+        prod_map: Dict[str, Any] = {}
+        # Preferir valores AMIGO; fallback legacy tab_*; nunca get_db/GRO.tab_*
+        try:
+            from amigo.mold_fill import load_municipal_mold_values
+
+            fill = load_municipal_mold_values(
+                str(template.get("id") or ""), [m0]
+            )
+            by_mun = fill.get("by_mun") or {}
+            header = str(m0.get("column") or "")
+            for cve_k, vals in by_mun.items():
+                if isinstance(vals, dict) and header in vals:
+                    prod_map[str(cve_k)] = vals.get(header)
+        except Exception as fill_exc:
+            logger.debug("deltas AMIGO omitidos: %s", fill_exc)
+        if not prod_map:
+            try:
+                from database import get_legacy_atlas_db
+
+                with get_legacy_atlas_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"""
+                            SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
+                                   "{col}" AS val
+                              FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
+                             WHERE TRIM(BOTH FROM cve_mun::text) ~ '^[0-9]{{3}}$'
+                               AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
+                                   NOT IN ('nacional', 'estatal')
+                            """
+                        )
+                        prod_map = {
+                            str(r["cve"]): r.get("val")
+                            for r in (cur.fetchall() or [])
+                            if r.get("cve")
+                        }
+            except Exception as legacy_exc:
+                logger.debug("deltas legacy omitidos: %s", legacy_exc)
         for row in rows:
             nom = (row.get(nom_col) or "").strip().lower() if nom_col else ""
             if nom in SPECIAL_NOMS:
@@ -745,59 +817,125 @@ def create_indicator_job_from_csv(
 
 
 def _run_etl_007() -> Dict[str, Any]:
-    """Post-carga: total_unidades_medicas + backfill habxpol (sql/007)."""
+    """Post-carga: total_unidades_medicas + backfill habxpol (sql/007) en LEGACY atlas."""
     notes: List[str] = []
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            try:
-                cur.execute(
-                    f"""
-                    ALTER TABLE "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                      ADD COLUMN IF NOT EXISTS total_unidades_medicas double precision
-                    """
-                )
-                cur.execute(
-                    f"""
-                    UPDATE "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                       SET total_unidades_medicas =
-                             COALESCE(imss, 0) + COALESCE(issste, 0) + COALESCE(semar, 0)
-                           + COALESCE(imb, 0) + COALESCE(sesa, 0) + COALESCE(ssa, 0)
-                    """
-                )
-                notes.append("total_unidades_medicas actualizado")
-            except Exception as exc:
-                notes.append(f"total_unidades_medicas omitido: {exc}")
-            try:
-                # pop_tot es el nombre real frecuente
-                pop_col = None
-                for cand in ("pop_tot", "pob_tot"):
+    try:
+        with get_legacy_atlas_db() as conn:
+            with conn.cursor() as cur:
+                try:
                     cur.execute(
+                        f"""
+                        ALTER TABLE "{SCHEMA}"."{T_TAB_MUNICIPAL}"
+                          ADD COLUMN IF NOT EXISTS total_unidades_medicas double precision
                         """
-                        SELECT 1 FROM information_schema.columns
-                         WHERE table_schema=%s AND table_name=%s AND column_name=%s
-                        """,
-                        (SCHEMA, T_TAB_MUNICIPAL, cand),
                     )
-                    if cur.fetchone():
-                        pop_col = cand
-                        break
-                if pop_col:
                     cur.execute(
                         f"""
                         UPDATE "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                           SET habxpol = ("{pop_col}"::numeric / NULLIF(pol_prev::numeric, 0))
-                         WHERE habxpol IS NULL
-                           AND pol_prev IS NOT NULL
-                           AND pol_prev::numeric > 0
-                           AND "{pop_col}" IS NOT NULL
+                           SET total_unidades_medicas =
+                                 COALESCE(imss, 0) + COALESCE(issste, 0) + COALESCE(semar, 0)
+                               + COALESCE(imb, 0) + COALESCE(sesa, 0) + COALESCE(ssa, 0)
                         """
                     )
-                    notes.append("habxpol backfill OK")
-            except Exception as exc:
-                notes.append(f"habxpol omitido: {exc}")
+                    notes.append("total_unidades_medicas actualizado")
+                except Exception as exc:
+                    notes.append(f"total_unidades_medicas omitido: {exc}")
+                try:
+                    # pop_tot es el nombre real frecuente
+                    pop_col = None
+                    for cand in ("pop_tot", "pob_tot"):
+                        cur.execute(
+                            """
+                            SELECT 1 FROM information_schema.columns
+                             WHERE table_schema=%s AND table_name=%s AND column_name=%s
+                            """,
+                            (SCHEMA, T_TAB_MUNICIPAL, cand),
+                        )
+                        if cur.fetchone():
+                            pop_col = cand
+                            break
+                    if pop_col:
+                        cur.execute(
+                            f"""
+                            UPDATE "{SCHEMA}"."{T_TAB_MUNICIPAL}"
+                               SET habxpol = ("{pop_col}"::numeric / NULLIF(pol_prev::numeric, 0))
+                             WHERE habxpol IS NULL
+                               AND pol_prev IS NOT NULL
+                               AND pol_prev::numeric > 0
+                               AND "{pop_col}" IS NOT NULL
+                            """
+                        )
+                        notes.append("habxpol backfill OK")
+                except Exception as exc:
+                    notes.append(f"habxpol omitido: {exc}")
+            conn.commit()
+        clear_column_cache(SCHEMA, T_TAB_MUNICIPAL)
+        return {"ok": True, "notes": notes}
+    except Exception as exc:
+        logger.warning("ETL 007 (LEGACY atlas) omitido: %s", exc)
+        return {"ok": False, "notes": [f"LEGACY omitido: {exc}"], "skipped": True}
+
+
+def _merge_tab_municipal_legacy(
+    stg: str, metrics: Sequence[Dict[str, Any]]
+) -> Tuple[int, int]:
+    """Lee staging en GRO y aplica UPDATE a atlas.tab_municipal vía LEGACY.
+
+    Staging y tab_* viven en BDs distintas tras P3b; no se puede JOIN cruzado.
+    """
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f'SELECT * FROM "{STAGING_SCHEMA}"."{stg}"')
+            stg_rows = [dict(r) for r in (cur.fetchall() or [])]
+
+    if not stg_rows or not metrics:
+        return 0, 0
+
+    set_parts = []
+    for m in metrics:
+        col = _qident(m["resolved_column"])
+        set_parts.append(f'"{col}" = %({col})s')
+    set_sql = ", ".join(set_parts)
+
+    mun_updated = 0
+    special_updated = 0
+    with get_legacy_atlas_db() as conn:
+        with conn.cursor() as cur:
+            for row in stg_rows:
+                params: Dict[str, Any] = {}
+                for m in metrics:
+                    col = _qident(m["resolved_column"])
+                    params[col] = row.get(m["resolved_column"], row.get(m.get("column")))
+                nom = (row.get("nom_mun") or "").strip().lower()
+                if nom in SPECIAL_NOMS:
+                    params["_nom"] = nom
+                    cur.execute(
+                        f"""
+                        UPDATE "{SCHEMA}"."{T_TAB_MUNICIPAL}"
+                           SET {set_sql}
+                         WHERE LOWER(TRIM(BOTH FROM nom_mun::text)) = %(_nom)s
+                        """,
+                        params,
+                    )
+                    special_updated += int(cur.rowcount or 0)
+                    continue
+                cve = _normalize_cve_mun(row.get("cve_mun"))
+                if not CVE_RE.match(cve):
+                    continue
+                params["_cve"] = cve
+                cur.execute(
+                    f"""
+                    UPDATE "{SCHEMA}"."{T_TAB_MUNICIPAL}"
+                       SET {set_sql}
+                     WHERE TRIM(BOTH FROM cve_mun::text) = %(_cve)s
+                       AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
+                           NOT IN ('nacional', 'estatal')
+                    """,
+                    params,
+                )
+                mun_updated += int(cur.rowcount or 0)
         conn.commit()
-    clear_column_cache(SCHEMA, T_TAB_MUNICIPAL)
-    return {"ok": True, "notes": notes}
+    return mun_updated, special_updated
 
 
 def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
@@ -827,59 +965,99 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
     if not metrics:
         raise ValueError("NO_METRICS")
 
+    template_id = str(report.get("template_id") or "").strip()
+    amigo_write_mode = "off"
+    try:
+        from amigo.settings import get_amigo_settings
+
+        amigo_write_mode = (
+            get_amigo_settings().get("data_refresh_amigo_write") or "off"
+        ).strip().lower()
+    except Exception:
+        amigo_write_mode = "off"
+
+    write_atlas = amigo_write_mode != "amigo_only"
+    write_amigo = amigo_write_mode in ("dual", "amigo_only")
+
     t0 = time.monotonic()
     update_job(jid, status="applying")
 
     version_meta = None
-    try:
-        from data_refresh.versions import snapshot_table_as_version
+    if write_atlas:
+        try:
+            from data_refresh.versions import snapshot_table_as_version
 
-        version_meta = snapshot_table_as_version(
-            table_name=T_TAB_MUNICIPAL, job_id=jid, kind="indicator"
+            version_meta = snapshot_table_as_version(
+                table_name=T_TAB_MUNICIPAL, job_id=jid, kind="indicator"
+            )
+        except Exception as snap_exc:
+            logger.warning("Snapshot tab_municipal falló: %s", snap_exc)
+
+    mun_updated = 0
+    special_updated = 0
+    amigo_summary: Dict[str, Any] = {"ok": False, "mode": amigo_write_mode, "skipped": True}
+
+    def _do_amigo_write() -> Dict[str, Any]:
+        from amigo.mold_maps import mold_spec_for_template
+        from amigo.value_writer import fetch_staging_rows, write_valor_from_staging_rows
+
+        if not mold_spec_for_template(template_id):
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": f"template_sin_mapa:{template_id or '?'}",
+                "mode": amigo_write_mode,
+            }
+        rows = fetch_staging_rows(stg)
+        out = write_valor_from_staging_rows(
+            template_id=template_id,
+            staging_rows=rows,
+            mapped_metrics=metrics,
         )
-    except Exception as snap_exc:
-        logger.warning("Snapshot tab_municipal falló: %s", snap_exc)
-
-    set_parts = []
-    for m in metrics:
-        col = _qident(m["resolved_column"])
-        set_parts.append(f'"{col}" = s."{col}"')
-    set_sql = ", ".join(set_parts)
+        out["mode"] = amigo_write_mode
+        # Plantilla mapeada pero sin columnas reconocidas → error visible
+        if out.get("skipped") and out.get("reason") == "sin_metricas_mapeadas":
+            raise ValueError(
+                "AMIGO_WRITE_NO_METRICS:"
+                f"template={template_id} mapped={out.get('mapped_keys')}"
+            )
+        return out
 
     try:
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                # Merge municipal por cve — excluye filas Nacional/Estatal (cve espuria 012, etc.)
-                cur.execute(
-                    f"""
-                    UPDATE "{SCHEMA}"."{T_TAB_MUNICIPAL}" AS t
-                       SET {set_sql}
-                      FROM "{STAGING_SCHEMA}"."{stg}" AS s
-                     WHERE TRIM(BOTH FROM t.cve_mun::text) = TRIM(BOTH FROM s.cve_mun::text)
-                       AND TRIM(BOTH FROM s.cve_mun::text) ~ '^[0-9]{{3}}$'
-                       AND LOWER(TRIM(BOTH FROM COALESCE(s.nom_mun::text, '')))
-                           NOT IN ('nacional', 'estatal')
-                       AND LOWER(TRIM(BOTH FROM COALESCE(t.nom_mun::text, '')))
-                           NOT IN ('nacional', 'estatal')
-                    """
-                )
-                mun_updated = cur.rowcount
-                # Merge especial SOLO por nom_mun (nunca por cve_mun)
-                cur.execute(
-                    f"""
-                    UPDATE "{SCHEMA}"."{T_TAB_MUNICIPAL}" AS t
-                       SET {set_sql}
-                      FROM "{STAGING_SCHEMA}"."{stg}" AS s
-                     WHERE LOWER(TRIM(BOTH FROM t.nom_mun::text))
-                         = LOWER(TRIM(BOTH FROM s.nom_mun::text))
-                       AND LOWER(TRIM(BOTH FROM s.nom_mun::text)) IN ('nacional', 'estatal')
-                       AND LOWER(TRIM(BOTH FROM t.nom_mun::text)) IN ('nacional', 'estatal')
-                    """
-                )
-                special_updated = cur.rowcount
-            conn.commit()
+        # Con portal en amigo: escribir valor antes del merge atlas (dual).
+        prefer_amigo_first = False
+        try:
+            from amigo.settings import get_amigo_settings as _gas
 
-        etl = _run_etl_007()
+            prefer_amigo_first = (
+                _gas().get("indicators_data_source") or ""
+            ).strip().lower() in ("amigo", "dual")
+        except Exception:
+            prefer_amigo_first = False
+
+        if write_amigo and prefer_amigo_first:
+            amigo_summary = _do_amigo_write()
+            if not amigo_summary.get("ok") and not amigo_summary.get("skipped"):
+                raise ValueError(
+                    f"AMIGO_WRITE_FAILED:{amigo_summary.get('reason') or amigo_summary}"
+                )
+
+        if write_atlas:
+            try:
+                mun_updated, special_updated = _merge_tab_municipal_legacy(stg, metrics)
+            except Exception as atlas_exc:
+                logger.warning("Merge atlas tab_municipal omitido: %s", atlas_exc)
+                mun_updated = 0
+                special_updated = 0
+
+        if write_amigo and not prefer_amigo_first:
+            amigo_summary = _do_amigo_write()
+            if not amigo_summary.get("ok") and not amigo_summary.get("skipped"):
+                raise ValueError(
+                    f"AMIGO_WRITE_FAILED:{amigo_summary.get('reason') or amigo_summary}"
+                )
+
+        etl = {"ok": True, "notes": ["omitido (amigo_only)"]} if not write_atlas else _run_etl_007()
         validate = {}
         try:
             from indicators_service import validate_indicators_catalog
@@ -893,6 +1071,9 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
         report["phase"] = "applied"
         report["progress"] = 100
         report["label"] = "Indicadores actualizados"
+        amigo_ok = bool(amigo_summary.get("ok") or amigo_summary.get("skipped")) or (
+            not write_amigo
+        )
         report["apply_summary"] = {
             "rows_municipal_updated": mun_updated,
             "rows_special_updated": special_updated,
@@ -906,20 +1087,33 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
                 "etl_ready": validate.get("etl_ready"),
                 "summary": validate.get("summary"),
             },
+            "amigo_write": amigo_summary,
+            "atlas_write": write_atlas,
             "elapsed_seconds": elapsed,
             "checks": [
-                {"ok": True, "label": "Merge por columnas aplicado"},
+                {
+                    "ok": True,
+                    "label": (
+                        "Merge atlas omitido (amigo_only)"
+                        if not write_atlas
+                        else "Merge por columnas aplicado"
+                    ),
+                },
                 {"ok": True, "label": f"Municipios actualizados: {mun_updated}"},
                 {
                     "ok": True,
                     "label": f"Filas Nacional/Estatal actualizadas: {special_updated}",
                 },
                 {
-                    "ok": bool((version_meta or {}).get("backup_table")),
+                    "ok": bool((version_meta or {}).get("backup_table")) or not write_atlas,
                     "label": (
                         f"Snapshot: {(version_meta or {}).get('backup_table')}"
                         if (version_meta or {}).get("backup_table")
-                        else "Snapshot no disponible"
+                        else (
+                            "Snapshot omitido (amigo_only)"
+                            if not write_atlas
+                            else "Snapshot no disponible"
+                        )
                     ),
                 },
                 {
@@ -932,6 +1126,20 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
                         "Catálogo de indicadores validado"
                         if (validate.get("ok") or validate.get("etl_ready"))
                         else "Validación de indicadores con observaciones"
+                    ),
+                },
+                {
+                    "ok": amigo_ok,
+                    "label": (
+                        f"AMIGO valor: "
+                        f"+{amigo_summary.get('upserts_inserted', 0)} "
+                        f"~{amigo_summary.get('upserts_updated', 0)}"
+                        if write_amigo and not amigo_summary.get("skipped")
+                        else (
+                            f"AMIGO omitido ({amigo_summary.get('reason') or amigo_write_mode})"
+                            if write_amigo
+                            else "AMIGO write off"
+                        )
                     ),
                 },
             ],
@@ -1041,34 +1249,17 @@ def build_template_mold_xlsx(template_id: str) -> Tuple[str, bytes]:
 
     headers = ["cve_mun", "nom_mun"] + [str(m["column"]) for m in metrics]
 
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
-                       TRIM(BOTH FROM nom_mun::text) AS nom
-                  FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                 WHERE TRIM(BOTH FROM cve_mun::text) ~ '^[0-9]{{3}}$'
-                   AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
-                       NOT IN ('nacional', 'estatal')
-                 ORDER BY 1
-                """
-            )
-            mun_rows = cur.fetchall() or []
-            cur.execute(
-                f"""
-                SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
-                       TRIM(BOTH FROM nom_mun::text) AS nom
-                  FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                 WHERE LOWER(TRIM(BOTH FROM nom_mun::text)) IN ('nacional', 'estatal')
-                 ORDER BY CASE LOWER(TRIM(BOTH FROM nom_mun::text))
-                            WHEN 'nacional' THEN 0
-                            WHEN 'estatal' THEN 1
-                            ELSE 2
-                          END
-                """
-            )
-            special = cur.fetchall() or []
+    fill: Dict[str, Any] = {"source": "none", "by_mun": {}, "nacional": {}, "estatal": {}}
+    try:
+        from amigo.mold_fill import load_municipal_mold_values
+
+        fill = load_municipal_mold_values(str(template.get("id") or ""), metrics)
+    except Exception as fill_exc:
+        logger.warning("Prellenado molde omitido: %s", fill_exc)
+
+    from data_refresh.template_columns import municipal_skeleton_rows
+
+    mun_rows, special = municipal_skeleton_rows()
 
     wb = Workbook()
     ws = wb.active
@@ -1081,6 +1272,11 @@ def build_template_mold_xlsx(template_id: str) -> Tuple[str, bytes]:
         cell.font = header_font
         cell.alignment = Alignment(horizontal="center")
 
+    metric_headers = [str(m["column"]) for m in metrics]
+    by_mun = fill.get("by_mun") or {}
+    nat_vals = fill.get("nacional") or {}
+    est_vals = fill.get("estatal") or {}
+
     mun_cves = {_normalize_cve_mun(r.get("cve")) for r in mun_rows}
     row_i = 2
     for r in mun_rows:
@@ -1089,18 +1285,21 @@ def build_template_mold_xlsx(template_id: str) -> Tuple[str, bytes]:
         cve_cell = ws.cell(row_i, 1, cve)
         cve_cell.number_format = "@"
         ws.cell(row_i, 2, nom)
-        for col_i in range(3, len(headers) + 1):
-            ws.cell(row_i, col_i, None)
+        vals = by_mun.get(cve) or {}
+        for mi, h in enumerate(metric_headers):
+            ws.cell(row_i, 3 + mi, vals.get(h))
         row_i += 1
     for r in special:
         nom = str(r.get("nom") or "")
+        nom_l = nom.strip().lower()
         raw_cve = str(r.get("cve") or "").strip()
         cve = "" if _normalize_cve_mun(raw_cve) in mun_cves else raw_cve
         cve_cell = ws.cell(row_i, 1, cve)
         cve_cell.number_format = "@"
         ws.cell(row_i, 2, nom)
-        for col_i in range(3, len(headers) + 1):
-            ws.cell(row_i, col_i, None)
+        vals = nat_vals if nom_l == "nacional" else (est_vals if nom_l == "estatal" else {})
+        for mi, h in enumerate(metric_headers):
+            ws.cell(row_i, 3 + mi, vals.get(h))
         row_i += 1
 
     ws.column_dimensions["A"].width = 12
@@ -1108,18 +1307,28 @@ def build_template_mold_xlsx(template_id: str) -> Tuple[str, bytes]:
     for col_i in range(3, len(headers) + 1):
         ws.column_dimensions[get_column_letter(col_i)].width = 16
 
-    instr = wb.create_sheet("Instrucciones", 0)
+    instr = wb.create_sheet("Instrucciones")
+    src = fill.get("source") or "none"
+    src_label = {
+        "amigo": "AMIGO (indicadores.valor)",
+        "atlas": "atlas.tab_municipal (fallback)",
+        "none": "sin valores (celdas vacías)",
+    }.get(str(src), str(src))
+
     lines = [
         f"Molde: {template.get('label') or template.get('id')}",
+        f"Valores precargados desde: {src_label}",
         "",
-        "1. Rellene solo las columnas numéricas en la hoja «Datos».",
-        "2. No modifique cve_mun de municipios (3 dígitos: 001, 002, …).",
-        "3. Para municipios, el cruce se hace por cve_mun.",
-        "4. Filas Nacional / Estatal se actualizan SOLO por nom_mun (no por cve).",
+        "1. Use la hoja «Datos» (es la que se importa al subir).",
+        "2. Las columnas numéricas traen el valor actual (si hay dato).",
+        "3. Edite solo lo que quiera actualizar y suba el archivo.",
+        "4. No modifique cve_mun de municipios (3 dígitos: 001, 002, …).",
+        "5. Para municipios, el cruce se hace por cve_mun.",
+        "6. Filas Nacional / Estatal se actualizan SOLO por nom_mun (no por cve).",
         "   Deje cve_mun vacío en esas filas. En BD, Estatal puede tener cve «12»",
         "   (cve_ent); NO use 012 — colisiona con Ayutla de los Libres.",
-        "5. Guarde este .xlsx y súbalo en Data Refresh Studio (también acepta CSV).",
-        "6. Si exporta a CSV desde Excel, use UTF-8; el servidor acepta , o ;.",
+        "7. Guarde este .xlsx y súbalo en Data Refresh Studio (también acepta CSV).",
+        "8. Si exporta a CSV desde Excel, use UTF-8; el servidor acepta , o ;.",
         "",
         "Columnas de métricas:",
     ]

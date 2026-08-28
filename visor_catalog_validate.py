@@ -739,6 +739,9 @@ def build_layer_entry(payload: Dict[str, Any]) -> Dict[str, Any]:
         if detail_from_tab:
             spatial_block = {**spatial_block, "detail_columns": detail_from_tab}
             entry["spatial_analysis"] = spatial_block
+    origin = str(payload.get("origin") or "").strip().lower()
+    if origin in ("seed", "studio", "marco"):
+        entry["origin"] = origin
     return entry
 
 

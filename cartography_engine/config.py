@@ -7,11 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+from config import env_flag
 
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -27,7 +23,7 @@ DEFAULT_SOURCE_CRS = "EPSG:4326"
 def get_cartography_settings() -> dict:
     branding_raw = os.getenv("CARTOGRAPHY_BRANDING_FILE", "").strip()
     return {
-        "enabled": _env_bool("CARTOGRAPHY_ENGINE_ENABLED", False),
+        "enabled": env_flag("CARTOGRAPHY_ENGINE_ENABLED", False),
         "templates_dir": Path(
             os.getenv("CARTOGRAPHY_TEMPLATES_DIR", str(TEMPLATES_DIR))
         ).resolve(),

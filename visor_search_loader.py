@@ -6,7 +6,7 @@ import re
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence
 
-from tables import qualified
+from tables import qualified_geo
 from utils import mun_where_sql
 from visor_attribute_filter import attribute_filter_where_sql, parse_attribute_filter
 from visor_catalog_loader import load_visor_catalog_raw
@@ -223,34 +223,17 @@ def wgs84_coords_sql(geom_mode: str) -> str:
         ST_Y(ST_Transform(ST_Centroid(the_geom), 4326)) AS lat"""
 
 
-def build_search_sql(scoped: bool, limit_per_source: int) -> str:
-    """Construye UNION ALL parametrizado para /api/buscar (compatibilidad)."""
-    parts = [
-        build_search_sql_for_entry(entry, scoped, limit_per_source)
-        for entry in search_index_from_catalog()
-        if _entry_in_scope(entry, scoped)
-    ]
-    if not parts:
-        return "SELECT NULL::text AS nombre_busqueda WHERE false"
-    return "\nUNION ALL\n".join(parts)
-
-
-def _entry_in_scope(entry: Dict[str, Any], scoped: bool) -> bool:
-    scope = entry["scope"]
-    if scoped and scope == "estatal":
-        return False
-    if not scoped and scope == "municipio":
-        return False
-    return True
-
-
 def build_search_sql_for_entry(
     entry: Dict[str, Any], scoped: bool, limit_per_source: int
-) -> str:
-    """Subconsulta UNION ALL para una sola fuente del catálogo."""
-    lim = max(1, min(int(limit_per_source), 20))
+) -> tuple[str, Dict[str, Any]]:
+    """Subconsulta UNION ALL para una sola fuente del catálogo.
 
-    q_table = qualified(entry["table"])
+    Devuelve (sql, params_extra) — params_extra son binds del attribute_filter.
+    """
+    lim = max(1, min(int(limit_per_source), 20))
+    extra_params: Dict[str, Any] = {}
+
+    q_table = qualified_geo(entry["table"])
     name_col = _safe_ident(entry["name_column"])
     id_col = _safe_ident(entry["id_column"])
     coords = wgs84_coords_sql(entry["geom_mode"])
@@ -272,12 +255,16 @@ def build_search_sql_for_entry(
 
     attr_f = entry.get("attribute_filter")
     if isinstance(attr_f, dict):
-        attr_sql = attribute_filter_where_sql(attr_f)
+        prefix = f"af_{entry.get('layer_id') or entry.get('table') or 'src'}"
+        attr_sql, attr_params = attribute_filter_where_sql(
+            attr_f, param_prefix=prefix
+        )
         if attr_sql:
             where_parts.append(attr_sql)
+            extra_params.update(attr_params)
 
     where_sql = " AND ".join(where_parts)
-    return f"""(
+    sql = f"""(
     SELECT
         TRIM(BOTH FROM {name_col}::text) AS nombre_busqueda,
         '{tipo}' AS tipo,
@@ -290,3 +277,30 @@ def build_search_sql_for_entry(
       AND the_geom IS NOT NULL
     LIMIT {lim}
 )"""
+    return sql, extra_params
+
+
+def _entry_in_scope(entry: Dict[str, Any], scoped: bool) -> bool:
+    scope = entry["scope"]
+    if scoped and scope == "estatal":
+        return False
+    if not scoped and scope == "municipio":
+        return False
+    return True
+
+
+def build_search_sql(scoped: bool, limit_per_source: int) -> str:
+    """Construye UNION ALL parametrizado para /api/buscar (compatibilidad).
+
+    Nota: attribute_filter binds no se fusionan aquí; usar build_search_sql_for_entry
+    por fuente (geocoder).
+    """
+    parts = []
+    for entry in search_index_from_catalog():
+        if not _entry_in_scope(entry, scoped):
+            continue
+        sql, _params = build_search_sql_for_entry(entry, scoped, limit_per_source)
+        parts.append(sql)
+    if not parts:
+        return "SELECT NULL::text AS nombre_busqueda WHERE false"
+    return "\nUNION ALL\n".join(parts)

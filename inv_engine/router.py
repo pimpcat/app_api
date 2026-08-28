@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
 from auth.deps import require_admin_user
 from config_json_errors import ConfigJsonSyntaxError
+from http_errors import http_500, http_error, http_write_failed
 from inv_engine.admin_service import (
     admin_meta,
     get_admin_catalog,
@@ -20,7 +21,7 @@ from inv_engine.services import (
     public_catalog_payload,
     query_inv_bbox,
 )
-from tables import SCHEMA
+from tables import GEO_SCHEMA
 
 router = APIRouter(tags=["inv-engine"])
 
@@ -45,32 +46,11 @@ def inv_catalog_public():
     try:
         return public_catalog_payload()
     except FileNotFoundError as exc:
-        raise HTTPException(
-            503,
-            detail={
-                "ok": False,
-                "error": "CATALOG_MISSING",
-                "message": str(exc),
-            },
-        ) from exc
+        raise http_error(503, str(exc), error="CATALOG_MISSING") from exc
     except ConfigJsonSyntaxError as exc:
-        raise HTTPException(
-            503,
-            detail={
-                "ok": False,
-                "error": "CONFIG_JSON_SYNTAX",
-                "message": str(exc),
-            },
-        ) from exc
+        raise http_error(503, str(exc), error="CONFIG_JSON_SYNTAX") from exc
     except Exception as exc:
-        raise HTTPException(
-            500,
-            detail={
-                "ok": False,
-                "error": "CATALOG_LOAD_FAILED",
-                "message": str(exc),
-            },
-        ) from exc
+        raise http_500(error="CATALOG_LOAD_FAILED", log_exc=exc) from exc
 
 
 @router.get("/inv/bbox")
@@ -98,21 +78,12 @@ def inv_bbox(
     except ValueError as exc:
         code = str(exc)
         if code == "FIELD_NOT_ALLOWED":
-            raise HTTPException(
-                400, detail={"ok": False, "error": "FIELD_NOT_ALLOWED"}
+            raise http_error(
+                400, code, error="FIELD_NOT_ALLOWED"
             ) from exc
-        raise HTTPException(
-            400, detail={"ok": False, "error": code, "message": code}
-        ) from exc
+        raise http_error(400, code, error=code) from exc
     except Exception as exc:
-        raise HTTPException(
-            500,
-            detail={
-                "ok": False,
-                "error": "INV_BBOX_FAILED",
-                "message": str(exc),
-            },
-        ) from exc
+        raise http_500(error="INV_BBOX_FAILED", log_exc=exc) from exc
 
 
 @router.get("/api/inv/admin/meta")
@@ -120,18 +91,9 @@ def inv_admin_meta(_user: Dict[str, Any] = Depends(require_admin_user)):
     try:
         return admin_meta()
     except ConfigJsonSyntaxError as exc:
-        raise HTTPException(
-            503,
-            detail={
-                "ok": False,
-                "error": "CONFIG_JSON_SYNTAX",
-                "message": str(exc),
-            },
-        ) from exc
+        raise http_error(503, str(exc), error="CONFIG_JSON_SYNTAX") from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)}
-        ) from exc
+        raise http_500(error="INV_META_FAILED", log_exc=exc) from exc
 
 
 @router.get("/api/inv/admin/catalog")
@@ -139,9 +101,7 @@ def inv_admin_catalog_get(_user: Dict[str, Any] = Depends(require_admin_user)):
     try:
         return get_admin_catalog()
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)}
-        ) from exc
+        raise http_500(error="INV_LOAD_FAILED", log_exc=exc) from exc
 
 
 @router.put("/api/inv/admin/catalog")
@@ -151,18 +111,9 @@ def inv_admin_catalog_put(
     try:
         return save_admin_catalog(body.catalog, user_id=_user_id(user))
     except ValueError as exc:
-        raise HTTPException(
-            400, detail={"ok": False, "message": str(exc)}
-        ) from exc
+        raise http_error(400, str(exc), error="VALIDATION") from exc
     except OSError as exc:
-        raise HTTPException(
-            500,
-            detail={
-                "ok": False,
-                "error": "CATALOG_WRITE_FAILED",
-                "message": f"No se pudo escribir catalog.json (¿volumen rw?): {exc}",
-            },
-        ) from exc
+        raise http_write_failed(exc) from exc
 
 
 @router.get("/api/inv/admin/columns")
@@ -172,10 +123,8 @@ def inv_admin_columns(_user: Dict[str, Any] = Depends(require_admin_user)):
         return {
             "ok": True,
             "table": "c_inv",
-            "schema": SCHEMA,
+            "schema": GEO_SCHEMA,
             "columns": cols,
         }
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)}
-        ) from exc
+        raise http_500(error="INV_COLUMNS_FAILED", log_exc=exc) from exc

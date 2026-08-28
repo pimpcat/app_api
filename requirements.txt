@@ -9,3 +9,6 @@ python-jose[cryptography]
 bcrypt>=4.0,<5
 python-multipart>=0.0.9
 PyYAML>=6.0,<7
+
+# Smoke / tests en contenedor (docker exec … pytest)
+pytest>=8.0,<10

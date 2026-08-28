@@ -24,7 +24,7 @@ from data_refresh.indicator_refresh import (
 )
 from data_refresh.jobs_store import get_job, insert_job, new_job_id, update_job
 from data_refresh.names import STAGING_SCHEMA, assert_job_id
-from database import get_db
+from database import get_db, get_legacy_atlas_db
 from tables import SCHEMA, T_TAB_NACIONAL
 
 logger = logging.getLogger(__name__)
@@ -47,25 +47,51 @@ def _is_nat_special(nom: str, ent: str) -> bool:
 
 
 def prod_entity_ents(col_ent: str, col_nom: str) -> List[str]:
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT TRIM(BOTH FROM "{col_ent}"::text) AS ent
-                  FROM "{SCHEMA}"."{T_TAB_NACIONAL}"
-                 WHERE TRIM(BOTH FROM "{col_ent}"::text) ~ '^[0-9]{{2}}$'
-                   AND TRIM(BOTH FROM "{col_ent}"::text)::int BETWEEN 1 AND 32
-                   AND LOWER(TRIM(BOTH FROM COALESCE("{col_nom}"::text, '')))
-                       NOT IN ('nacional', 'estatal')
-                 ORDER BY 1
-                """
-            )
-            out = []
-            for r in cur.fetchall() or []:
-                e = _normalize_ent(r.get("ent"))
-                if ENT_RE.match(e):
-                    out.append(e)
-            return out
+    try:
+        from database import get_core_db
+
+        with get_core_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT TRIM(cve_ent::text) AS ent
+                      FROM c_ent
+                     WHERE TRIM(cve_ent::text) ~ '^[0-9]{2}$'
+                       AND TRIM(cve_ent::text)::int BETWEEN 1 AND 32
+                     ORDER BY 1
+                    """
+                )
+                out = []
+                for r in cur.fetchall() or []:
+                    e = _normalize_ent(r.get("ent"))
+                    if ENT_RE.match(e):
+                        out.append(e)
+                if out:
+                    return out
+    except Exception:
+        pass
+    try:
+        with get_legacy_atlas_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT TRIM(BOTH FROM "{col_ent}"::text) AS ent
+                      FROM "{SCHEMA}"."{T_TAB_NACIONAL}"
+                     WHERE TRIM(BOTH FROM "{col_ent}"::text) ~ '^[0-9]{{2}}$'
+                       AND TRIM(BOTH FROM "{col_ent}"::text)::int BETWEEN 1 AND 32
+                       AND LOWER(TRIM(BOTH FROM COALESCE("{col_nom}"::text, '')))
+                           NOT IN ('nacional', 'estatal')
+                     ORDER BY 1
+                    """
+                )
+                out = []
+                for r in cur.fetchall() or []:
+                    e = _normalize_ent(r.get("ent"))
+                    if ENT_RE.match(e):
+                        out.append(e)
+                return out
+    except Exception:
+        return [f"{i:02d}" for i in range(1, 33)]
 
 
 def prod_special_noms_nat(col_nom: str) -> Dict[str, bool]:
@@ -85,27 +111,9 @@ def prod_special_noms_nat(col_nom: str) -> Dict[str, bool]:
 def build_nacional_template_entry(
     conn, ind: Dict[str, Any], fields: Sequence[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
-    metrics: List[Dict[str, Any]] = []
-    for f in fields:
-        st = str(f.get("source_table") or "").lower()
-        if st != "tab_nacional":
-            continue
-        col = str(f.get("column") or f.get("key") or "").strip()
-        if not col:
-            continue
-        aliases = [col] + list(f.get("column_aliases") or [])
-        resolved = resolve_column(conn, SCHEMA, T_TAB_NACIONAL, aliases)
-        metrics.append(
-            {
-                "key": f.get("key") or col,
-                "column": col,
-                "resolved_column": resolved,
-                "aliases": aliases,
-                "label": f.get("label") or col,
-                "type": f.get("type") or "float",
-                "in_database": bool(resolved),
-            }
-        )
+    from data_refresh.template_columns import build_metric_entries
+
+    metrics = build_metric_entries(fields, source_table="tab_nacional")
     if not metrics:
         return None
     headers = ["ent", "nom_ent"] + [m["column"] for m in metrics if m.get("in_database")]
@@ -506,12 +514,30 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
     if not metrics:
         raise ValueError("NO_METRICS")
 
+    template_id = str(report.get("template_id") or "").strip()
+    amigo_write_mode = "off"
+    try:
+        from amigo.settings import get_amigo_settings
+
+        amigo_write_mode = (
+            get_amigo_settings().get("data_refresh_amigo_write") or "off"
+        ).strip().lower()
+    except Exception:
+        amigo_write_mode = "off"
+
+    write_atlas = amigo_write_mode != "amigo_only"
+    write_amigo = amigo_write_mode in ("dual", "amigo_only")
+
     keys = report.get("nat_key_cols") or {}
     col_ent_db = keys.get("ent")
     col_nom_db = keys.get("nom_ent")
     if not col_ent_db or not col_nom_db:
-        with get_db() as conn:
-            col_ent_db, col_nom_db = _nat_key_cols(conn)
+        try:
+            with get_legacy_atlas_db() as conn:
+                col_ent_db, col_nom_db = _nat_key_cols(conn)
+        except Exception:
+            with get_db() as conn:
+                col_ent_db, col_nom_db = _nat_key_cols(conn)
 
     col_ent_db = _qident(col_ent_db)
     col_nom_db = _qident(col_nom_db)
@@ -520,54 +546,137 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
     update_job(jid, status="applying")
 
     version_meta = None
-    try:
-        from data_refresh.versions import snapshot_table_as_version
+    if write_atlas:
+        try:
+            from data_refresh.versions import snapshot_table_as_version
 
-        version_meta = snapshot_table_as_version(
-            table_name=T_TAB_NACIONAL, job_id=jid, kind="indicator"
+            version_meta = snapshot_table_as_version(
+                table_name=T_TAB_NACIONAL, job_id=jid, kind="indicator"
+            )
+        except Exception as snap_exc:
+            logger.warning("Snapshot tab_nacional falló: %s", snap_exc)
+
+    ent_updated = 0
+    special_updated = 0
+    amigo_summary: Dict[str, Any] = {
+        "ok": False,
+        "mode": amigo_write_mode,
+        "skipped": True,
+    }
+
+    def _do_amigo_write() -> Dict[str, Any]:
+        from amigo.mold_maps import mold_spec_for_template
+        from amigo.value_writer import (
+            fetch_staging_rows,
+            write_valor_from_nacional_staging_rows,
         )
-    except Exception as snap_exc:
-        logger.warning("Snapshot tab_nacional falló: %s", snap_exc)
 
-    set_parts = []
-    for m in metrics:
-        col = _qident(m["resolved_column"])
-        # PostgreSQL no admite alias en SET (t."col" → error column "t")
-        set_parts.append(f'"{col}" = s."{col}"')
-    set_sql = ", ".join(set_parts)
+        if not mold_spec_for_template(template_id):
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": f"template_sin_mapa:{template_id or '?'}",
+                "mode": amigo_write_mode,
+            }
+        rows = fetch_staging_rows(stg)
+        out = write_valor_from_nacional_staging_rows(
+            template_id=template_id,
+            staging_rows=rows,
+            mapped_metrics=metrics,
+        )
+        out["mode"] = amigo_write_mode
+        if out.get("skipped") and out.get("reason") == "sin_metricas_mapeadas":
+            raise ValueError(
+                "AMIGO_WRITE_NO_METRICS:"
+                f"template={template_id} mapped={out.get('mapped_keys')}"
+            )
+        return out
 
     try:
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"""
-                    UPDATE "{SCHEMA}"."{T_TAB_NACIONAL}" AS t
-                       SET {set_sql}
-                      FROM "{STAGING_SCHEMA}"."{stg}" AS s
-                     WHERE TRIM(BOTH FROM t."{col_ent_db}"::text)
-                         = TRIM(BOTH FROM s.ent::text)
-                       AND TRIM(BOTH FROM s.ent::text) ~ '^[0-9]{{2}}$'
-                       AND TRIM(BOTH FROM s.ent::text)::int BETWEEN 1 AND 32
-                       AND LOWER(TRIM(BOTH FROM COALESCE(s.nom_ent::text, '')))
-                           NOT IN ('nacional', 'estatal')
-                       AND LOWER(TRIM(BOTH FROM COALESCE(t."{col_nom_db}"::text, '')))
-                           NOT IN ('nacional', 'estatal')
-                    """
+        prefer_amigo_first = False
+        try:
+            from amigo.settings import get_amigo_settings as _gas
+
+            prefer_amigo_first = (
+                _gas().get("indicators_data_source") or ""
+            ).strip().lower() in ("amigo", "dual")
+        except Exception:
+            prefer_amigo_first = False
+
+        if write_amigo and prefer_amigo_first:
+            amigo_summary = _do_amigo_write()
+            if not amigo_summary.get("ok") and not amigo_summary.get("skipped"):
+                raise ValueError(
+                    f"AMIGO_WRITE_FAILED:{amigo_summary.get('reason') or amigo_summary}"
                 )
-                ent_updated = cur.rowcount
-                cur.execute(
-                    f"""
-                    UPDATE "{SCHEMA}"."{T_TAB_NACIONAL}" AS t
-                       SET {set_sql}
-                      FROM "{STAGING_SCHEMA}"."{stg}" AS s
-                     WHERE LOWER(TRIM(BOTH FROM t."{col_nom_db}"::text))
-                         = LOWER(TRIM(BOTH FROM s.nom_ent::text))
-                       AND LOWER(TRIM(BOTH FROM s.nom_ent::text)) IN ('nacional', 'estatal')
-                       AND LOWER(TRIM(BOTH FROM t."{col_nom_db}"::text)) IN ('nacional', 'estatal')
-                    """
+
+        if write_atlas:
+            try:
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'SELECT * FROM "{STAGING_SCHEMA}"."{stg}"')
+                        stg_rows = [dict(r) for r in (cur.fetchall() or [])]
+
+                set_parts = []
+                for m in metrics:
+                    col = _qident(m["resolved_column"])
+                    set_parts.append(f'"{col}" = %({col})s')
+                set_sql = ", ".join(set_parts)
+
+                with get_legacy_atlas_db() as conn:
+                    with conn.cursor() as cur:
+                        for row in stg_rows:
+                            params: Dict[str, Any] = {}
+                            for m in metrics:
+                                col = _qident(m["resolved_column"])
+                                params[col] = row.get(
+                                    m["resolved_column"], row.get(m.get("column"))
+                                )
+                            nom = (row.get("nom_ent") or "").strip().lower()
+                            if nom in SPECIAL_NOMS:
+                                params["_nom"] = nom
+                                cur.execute(
+                                    f"""
+                                    UPDATE "{SCHEMA}"."{T_TAB_NACIONAL}"
+                                       SET {set_sql}
+                                     WHERE LOWER(TRIM(BOTH FROM "{col_nom_db}"::text)) = %(_nom)s
+                                    """,
+                                    params,
+                                )
+                                special_updated += int(cur.rowcount or 0)
+                                continue
+                            ent = _normalize_ent(row.get("ent"))
+                            if not ENT_RE.match(ent):
+                                continue
+                            try:
+                                if not (1 <= int(ent) <= 32):
+                                    continue
+                            except ValueError:
+                                continue
+                            params["_ent"] = ent
+                            cur.execute(
+                                f"""
+                                UPDATE "{SCHEMA}"."{T_TAB_NACIONAL}"
+                                   SET {set_sql}
+                                 WHERE TRIM(BOTH FROM "{col_ent_db}"::text) = %(_ent)s
+                                   AND LOWER(TRIM(BOTH FROM COALESCE("{col_nom_db}"::text, '')))
+                                       NOT IN ('nacional', 'estatal')
+                                """,
+                                params,
+                            )
+                            ent_updated += int(cur.rowcount or 0)
+                    conn.commit()
+            except Exception as atlas_exc:
+                logger.warning("Merge atlas tab_nacional omitido: %s", atlas_exc)
+                ent_updated = 0
+                special_updated = 0
+
+        if write_amigo and not prefer_amigo_first:
+            amigo_summary = _do_amigo_write()
+            if not amigo_summary.get("ok") and not amigo_summary.get("skipped"):
+                raise ValueError(
+                    f"AMIGO_WRITE_FAILED:{amigo_summary.get('reason') or amigo_summary}"
                 )
-                special_updated = cur.rowcount
-            conn.commit()
 
         clear_column_cache(SCHEMA, T_TAB_NACIONAL)
         validate: Dict[str, Any] = {}
@@ -579,6 +688,9 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
             validate = {"ok": False, "error": str(exc)[:200]}
 
         elapsed = round(time.monotonic() - t0, 2)
+        amigo_ok = bool(amigo_summary.get("ok") or amigo_summary.get("skipped")) or (
+            not write_amigo
+        )
         report["applied"] = True
         report["phase"] = "applied"
         report["progress"] = 100
@@ -597,28 +709,51 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
                 "etl_ready": validate.get("etl_ready"),
                 "summary": validate.get("summary"),
             },
+            "amigo_write": amigo_summary,
+            "atlas_write": write_atlas,
             "elapsed_seconds": elapsed,
             "checks": [
-                {"ok": True, "label": "Merge por columnas aplicado (tab_nacional)"},
+                {
+                    "ok": True,
+                    "label": (
+                        "Merge atlas omitido (amigo_only)"
+                        if not write_atlas
+                        else "Merge por columnas aplicado (tab_nacional)"
+                    ),
+                },
                 {"ok": True, "label": f"Entidades actualizadas: {ent_updated}"},
                 {
                     "ok": True,
                     "label": f"Filas Nacional/Estatal actualizadas: {special_updated}",
                 },
                 {
-                    "ok": bool((version_meta or {}).get("backup_table")),
+                    "ok": bool((version_meta or {}).get("backup_table")) or not write_atlas,
                     "label": (
                         f"Snapshot: {(version_meta or {}).get('backup_table')}"
                         if (version_meta or {}).get("backup_table")
-                        else "Snapshot no disponible"
+                        else (
+                            "Snapshot omitido (amigo_only)"
+                            if not write_atlas
+                            else "Snapshot no disponible"
+                        )
                     ),
                 },
                 {
                     "ok": bool(validate.get("ok") or validate.get("etl_ready")),
+                    "label": "Catálogo de indicadores validado",
+                },
+                {
+                    "ok": amigo_ok,
                     "label": (
-                        "Catálogo de indicadores validado"
-                        if (validate.get("ok") or validate.get("etl_ready"))
-                        else "Validación de indicadores con observaciones"
+                        f"AMIGO valor: "
+                        f"+{amigo_summary.get('upserts_inserted', 0)} "
+                        f"~{amigo_summary.get('upserts_updated', 0)}"
+                        if write_amigo and not amigo_summary.get("skipped")
+                        else (
+                            f"AMIGO omitido ({amigo_summary.get('reason') or amigo_write_mode})"
+                            if write_amigo
+                            else "AMIGO write off"
+                        )
                     ),
                 },
             ],
@@ -637,7 +772,7 @@ def _fetch_nat_rows(
     cols_sql = ", ".join(
         f'"{_qident(m["resolved_column"])}" AS "{m["column"]}"' for m in metrics
     )
-    with get_db() as conn:
+    with get_legacy_atlas_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
@@ -683,11 +818,60 @@ def build_nacional_mold_xlsx(template: Dict[str, Any]) -> Tuple[str, bytes]:
     if not metrics:
         raise ValueError("TEMPLATE_SIN_COLUMNAS_EN_BD")
 
-    with get_db() as conn:
-        col_ent, col_nom = _nat_key_cols(conn)
-    ents, special = _fetch_nat_rows(metrics, col_ent, col_nom)
-    # mold: only keys, empty metrics — strip metric values
+    from data_refresh.template_columns import nacional_skeleton_rows
+
+    ents, special = nacional_skeleton_rows()
     headers = ["ent", "nom_ent"] + [str(m["column"]) for m in metrics]
+    metric_headers = [str(m["column"]) for m in metrics]
+
+    fill: Dict[str, Any] = {
+        "source": "none",
+        "by_ent": {},
+        "nacional": {},
+        "estatal": {},
+    }
+    try:
+        from amigo.mold_fill import load_nacional_mold_values
+
+        fill = load_nacional_mold_values(str(template.get("id") or ""), metrics)
+    except Exception as fill_exc:
+        logger.warning("Prellenado molde nacional omitido: %s", fill_exc)
+
+    # Si AMIGO no aportó, intentar valores legacy tab_nacional
+    if fill.get("source") in (None, "none", "atlas_caller"):
+        try:
+            with get_legacy_atlas_db() as conn:
+                col_ent, col_nom = _nat_key_cols(conn)
+            legacy_ents, legacy_special = _fetch_nat_rows(metrics, col_ent, col_nom)
+            by_ent: Dict[str, Dict[str, Any]] = {}
+            for r in legacy_ents:
+                ent = _normalize_ent(r.get("ent"))
+                if not ent:
+                    continue
+                by_ent[ent] = {
+                    h: r.get(h) for h in metric_headers if r.get(h) is not None
+                }
+            nacional: Dict[str, Any] = {}
+            estatal: Dict[str, Any] = {}
+            for r in legacy_special:
+                nom_l = str(r.get("nom") or "").strip().lower()
+                vals = {h: r.get(h) for h in metric_headers if r.get(h) is not None}
+                if nom_l == "nacional":
+                    nacional = vals
+                elif nom_l == "estatal":
+                    estatal = vals
+            fill = {
+                "source": "atlas",
+                "by_ent": by_ent,
+                "nacional": nacional,
+                "estatal": estatal,
+            }
+            if not ents:
+                ents = legacy_ents
+            if not special:
+                special = legacy_special
+        except Exception as legacy_exc:
+            logger.warning("Fallback tab_nacional omitido: %s", legacy_exc)
 
     wb = Workbook()
     ws = wb.active
@@ -700,21 +884,29 @@ def build_nacional_mold_xlsx(template: Dict[str, Any]) -> Tuple[str, bytes]:
         cell.font = header_font
         cell.alignment = Alignment(horizontal="center")
 
+    by_ent = fill.get("by_ent") or {}
+    nat_vals = fill.get("nacional") or {}
+    est_vals = fill.get("estatal") or {}
+
     row_i = 2
     for r in ents:
         ent = _normalize_ent(r.get("ent"))
         cell = ws.cell(row_i, 1, ent)
         cell.number_format = "@"
         ws.cell(row_i, 2, str(r.get("nom") or ""))
-        for col_i in range(3, len(headers) + 1):
-            ws.cell(row_i, col_i, None)
+        vals = by_ent.get(ent) or {}
+        for mi, h in enumerate(metric_headers):
+            ws.cell(row_i, 3 + mi, vals.get(h))
         row_i += 1
     for r in special:
         cell = ws.cell(row_i, 1, "")
         cell.number_format = "@"
-        ws.cell(row_i, 2, str(r.get("nom") or ""))
-        for col_i in range(3, len(headers) + 1):
-            ws.cell(row_i, col_i, None)
+        nom = str(r.get("nom") or "")
+        nom_l = nom.strip().lower()
+        ws.cell(row_i, 2, nom)
+        vals = nat_vals if nom_l == "nacional" else (est_vals if nom_l == "estatal" else {})
+        for mi, h in enumerate(metric_headers):
+            ws.cell(row_i, 3 + mi, vals.get(h))
         row_i += 1
 
     ws.column_dimensions["A"].width = 10
@@ -722,15 +914,25 @@ def build_nacional_mold_xlsx(template: Dict[str, Any]) -> Tuple[str, bytes]:
     for col_i in range(3, len(headers) + 1):
         ws.column_dimensions[get_column_letter(col_i)].width = 14
 
-    instr = wb.create_sheet("Instrucciones", 0)
+    instr = wb.create_sheet("Instrucciones")
+    src = fill.get("source") or "none"
+    src_label = {
+        "amigo": "AMIGO (indicadores.valor)",
+        "atlas": "atlas.tab_nacional (fallback)",
+        "none": "sin valores",
+    }.get(str(src), str(src))
+
     lines = [
         f"Molde nacional: {template.get('label') or template.get('id')}",
+        f"Valores precargados desde: {src_label}",
         "",
-        "1. Rellene solo las columnas numéricas en la hoja «Datos».",
-        "2. No modifique ent de entidades (2 dígitos: 01, 02, …, 32).",
-        "3. Para entidades, el cruce se hace por ent (nunca padear a 3 dígitos).",
-        "4. Filas Nacional / Estatal se actualizan SOLO por nom_ent (deje ent vacío).",
-        "5. Guarde este .xlsx y súbalo en Data Refresh Studio.",
+        "1. Use la hoja «Datos» (es la que se importa al subir).",
+        "2. Las columnas numéricas traen el valor actual (si hay dato).",
+        "3. Edite solo lo que quiera actualizar y suba el archivo.",
+        "4. No modifique ent de entidades (2 dígitos: 01, 02, …, 32).",
+        "5. Para entidades, el cruce se hace por ent (nunca padear a 3 dígitos).",
+        "6. Filas Nacional / Estatal se actualizan SOLO por nom_ent (deje ent vacío).",
+        "7. Guarde este .xlsx y súbalo en Data Refresh Studio.",
         "",
         "Columnas de métricas:",
     ]

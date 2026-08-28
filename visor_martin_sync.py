@@ -84,6 +84,41 @@ def _martin_property_type(column: str) -> str:
     return "string"
 
 
+def _geo_schema() -> str:
+    try:
+        from config import get_settings
+
+        return (get_settings().get("geo_schema") or "geo").strip() or "geo"
+    except Exception:
+        return "geo"
+
+
+def _thematic_postgres_entry(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Entrada Martin de capas temáticas (GRO.geo).
+    Soporta postgres como lista (Martin 1.x multi-DB) o dict legacy.
+    """
+    postgres = data.get("postgres")
+    if isinstance(postgres, list):
+        for entry in postgres:
+            if not isinstance(entry, dict):
+                continue
+            auto = entry.get("auto_publish") or {}
+            tables_cfg = auto.get("tables") if isinstance(auto, dict) else {}
+            from_schemas = []
+            if isinstance(tables_cfg, dict):
+                from_schemas = list(tables_cfg.get("from_schemas") or [])
+            if "geo" in from_schemas or "atlas" in from_schemas:
+                return entry
+            # Fallback: primera entrada con bloque tables
+            if isinstance(entry.get("tables"), dict):
+                return entry
+        return postgres[0] if postgres and isinstance(postgres[0], dict) else None
+    if isinstance(postgres, dict):
+        return postgres
+    return None
+
+
 def sync_martin_table_properties(table: str, columns: List[str]) -> bool:
     """
     Escribe/actualiza bloque tables.{table}.properties en martin.yaml.
@@ -98,16 +133,21 @@ def sync_martin_table_properties(table: str, columns: List[str]) -> bool:
 
     raw_text = path.read_text(encoding="utf-8")
     data = yaml.safe_load(raw_text) or {}
-    postgres = data.setdefault("postgres", {})
-    tables = postgres.setdefault("tables", {})
+    entry = _thematic_postgres_entry(data)
+    if entry is None:
+        return False
+    tables = entry.setdefault("tables", {})
+    if not isinstance(tables, dict):
+        return False
 
+    schema = _geo_schema()
     props = {col: _martin_property_type(col) for col in columns}
     existing = tables.get(table)
     if isinstance(existing, dict) and existing.get("properties") == props:
         return False
 
     base = {
-        "schema": "atlas",
+        "schema": schema,
         "table": table,
         "geometry_column": "the_geom",
         "srid": 3857,
@@ -122,6 +162,7 @@ def sync_martin_table_properties(table: str, columns: List[str]) -> bool:
     if isinstance(existing, dict):
         merged = dict(existing)
         merged["properties"] = props
+        merged["schema"] = schema
         tables[table] = merged
     else:
         tables[table] = base

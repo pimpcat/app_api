@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from auth.deps import require_admin_user
+from auth.rate_limit import enforce_cartography_generate_rate_limit
 from cartography_engine.models import (
     CartographyError,
     GenerateMapRequest,
     HealthResponse,
     QgisSymbolRequest,
 )
+from http_errors import http_500, http_error
 
 router = APIRouter(tags=["cartography"])
 
@@ -29,21 +31,22 @@ def cartography_health():
 
 @router.post("/cartography/generate")
 @router.post("/api/cartography/generate")
-def cartography_generate(body: GenerateMapRequest):
+def cartography_generate(
+    body: GenerateMapRequest,
+    request: Request,
+    _user=Depends(require_admin_user),
+):
+    enforce_cartography_generate_rate_limit(request)
     try:
         from cartography_engine.services import generate_map
 
         payload, filename, media_type = generate_map(body)
     except CartographyError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail={"ok": False, "error": exc.code, "message": exc.message},
+        raise http_error(
+            exc.status_code, exc.message, error=exc.code
         ) from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "GENERATE_FAILED", "message": str(exc)},
-        ) from exc
+        raise http_500(error="GENERATE_FAILED", log_exc=exc) from exc
 
     return Response(
         content=payload,
@@ -58,7 +61,10 @@ def cartography_generate(body: GenerateMapRequest):
 
 @router.post("/cartography/symbols/from-qgis")
 @router.post("/api/cartography/symbols/from-qgis")
-def cartography_symbol_from_qgis(body: QgisSymbolRequest):
+def cartography_symbol_from_qgis(
+    body: QgisSymbolRequest,
+    _user=Depends(require_admin_user),
+):
     """Importa un símbolo QGIS XML y lo convierte a GroSIG Symbol JSON."""
     try:
         from cartography_engine.qgis_parser import qgis_symbol_to_grosig
@@ -66,15 +72,11 @@ def cartography_symbol_from_qgis(body: QgisSymbolRequest):
         symbol = qgis_symbol_to_grosig(body.xml)
         return {"ok": True, "symbol": symbol}
     except CartographyError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail={"ok": False, "error": exc.code, "message": exc.message},
+        raise http_error(
+            exc.status_code, exc.message, error=exc.code
         ) from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "error": "QGIS_PARSE_FAILED", "message": str(exc)},
-        ) from exc
+        raise http_500(error="QGIS_PARSE_FAILED", log_exc=exc) from exc
 
 
 class BrandingBody(BaseModel):
@@ -107,10 +109,7 @@ def cartography_admin_branding_put(
         }
         return save_branding_admin(payload)
     except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail={"ok": False, "error": "VALIDATION", "message": str(exc)},
-        ) from exc
+        raise http_error(400, str(exc), error="VALIDATION") from exc
 
 
 @router.post("/api/cartography/admin/logos")
@@ -125,7 +124,4 @@ async def cartography_admin_logo_upload(
         content = await file.read()
         return save_logo_upload(file.filename or "logo.png", content)
     except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail={"ok": False, "error": "VALIDATION", "message": str(exc)},
-        ) from exc
+        raise http_error(400, str(exc), error="VALIDATION") from exc

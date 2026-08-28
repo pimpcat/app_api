@@ -2,54 +2,43 @@
 
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from config_json_errors import load_json_object
+from config_io import JsonFileCache, catalog_candidate_paths, resolve_config_path
 
 INV_CATALOG_ENV = "INV_CATALOG_PATH"
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ALLOWED_KINDS = {"count", "percent", "grade", "entorno"}
 _ALLOWED_RENDERS = {"point", "polygon"}
 
-_cache: Dict[str, Any] = {"path": None, "mtime": None, "data": None}
-
 
 def _catalog_search_paths() -> List[Path]:
-    env = os.getenv(INV_CATALOG_ENV, "").strip()
-    paths: List[Path] = []
-    if env:
-        paths.append(Path(env))
-    here = Path(__file__).resolve().parent
-    paths.extend(
-        [
-            here.parent.parent / "config" / "inv" / "catalog.json",
-            Path("/config/inv/catalog.json"),
-            here.parent / "config" / "inv" / "catalog.json",
-        ]
+    return catalog_candidate_paths(
+        INV_CATALOG_ENV,
+        "inv",
+        module_file=__file__,
+        levels_to_repo=2,
     )
-    return paths
 
 
 def inv_catalog_path() -> Path:
-    for path in _catalog_search_paths():
-        try:
-            if path.is_file():
-                return path
-        except OSError:
-            continue
-    tried = ", ".join(str(p) for p in _catalog_search_paths())
-    raise FileNotFoundError(
-        f"No se encontró catalog.json de INV. Rutas: {tried}"
+    return resolve_config_path(
+        _catalog_search_paths(),
+        label="catalog.json de INV",
     )
 
 
+def _transform_inv(raw: Dict[str, Any], _path: Path) -> Dict[str, Any]:
+    return validate_inv_catalog(raw)
+
+
+_cache = JsonFileCache(inv_catalog_path, transform=_transform_inv)
+
+
 def invalidate_inv_catalog_cache() -> None:
-    _cache["path"] = None
-    _cache["mtime"] = None
-    _cache["data"] = None
+    _cache.invalidate()
 
 
 def assert_sql_ident(name: str, *, label: str = "identificador") -> str:
@@ -191,23 +180,7 @@ def validate_inv_catalog(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load_inv_catalog_raw() -> Dict[str, Any]:
-    path = inv_catalog_path()
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        mtime = None
-    if (
-        _cache["data"] is not None
-        and _cache["path"] == str(path)
-        and _cache["mtime"] == mtime
-    ):
-        return _cache["data"]
-    data = load_json_object(path)
-    validated = validate_inv_catalog(data)
-    _cache["path"] = str(path)
-    _cache["mtime"] = mtime
-    _cache["data"] = validated
-    return validated
+    return _cache.load()
 
 
 def enabled_indicators(

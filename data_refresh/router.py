@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
 from fastapi.responses import Response
+from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field
 from auth.deps import require_admin_user
+from upload_limits import indicators_upload_max_bytes, read_upload_limited
 from data_refresh.derived_refresh import (
     list_derived_targets,
     run_derived_refresh,
@@ -33,6 +35,7 @@ from data_refresh.service import (
     run_job_pipeline,
 )
 from data_refresh.versions import get_version, list_versions, restore_version
+from http_errors import http_500, http_error
 
 router = APIRouter(prefix="/api/data-refresh", tags=["data-refresh"])
 
@@ -44,6 +47,7 @@ def _user_id(user: Dict[str, Any]) -> int:
 def _http_exc(exc: Exception, default_code: int = 400) -> HTTPException:
     msg = str(exc)
     code = default_code
+    error = msg.split(":", 1)[0] if msg else "VALIDATION"
     if (
         msg.startswith("JOB_NOT_FOUND")
         or msg.startswith("TARGET_NOT_FOUND")
@@ -51,7 +55,7 @@ def _http_exc(exc: Exception, default_code: int = 400) -> HTTPException:
         or msg.startswith("BACKUP_NOT_FOUND")
     ):
         code = 404
-    return HTTPException(status_code=code, detail={"ok": False, "message": msg})
+    return http_error(code, msg, error=error)
 
 
 @router.get("/meta")
@@ -59,7 +63,7 @@ def data_refresh_meta(_user: Dict[str, Any] = Depends(require_admin_user)):
     try:
         return meta()
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.get("/targets")
@@ -67,7 +71,7 @@ def data_refresh_targets(_user: Dict[str, Any] = Depends(require_admin_user)):
     try:
         return {"ok": True, "targets": list_targets()}
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.get("/jobs")
@@ -112,9 +116,7 @@ def data_refresh_derived_refresh(
     except ValueError as exc:
         raise _http_exc(exc) from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)[:500]}
-        ) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.get("/versions")
@@ -132,7 +134,7 @@ def data_refresh_version_get(
 ):
     ver = get_version(version_id)
     if not ver:
-        raise HTTPException(404, detail={"ok": False, "message": "VERSION_NOT_FOUND"})
+        raise http_error(404, "VERSION_NOT_FOUND", error="VERSION_NOT_FOUND")
     return {"ok": True, "version": ver}
 
 
@@ -146,9 +148,7 @@ def data_refresh_version_restore(
     except ValueError as exc:
         raise _http_exc(exc) from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)[:500]}
-        ) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.get("/jobs/{job_id}")
@@ -161,7 +161,7 @@ def data_refresh_job_get(
         raise _http_exc(exc) from exc
     job = get_job(jid)
     if not job:
-        raise HTTPException(404, detail={"ok": False, "message": "JOB_NOT_FOUND"})
+        raise http_error(404, "JOB_NOT_FOUND", error="JOB_NOT_FOUND")
     return {"ok": True, "job": job}
 
 
@@ -185,9 +185,7 @@ async def data_refresh_job_create(
     except ValueError as exc:
         raise _http_exc(exc) from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)[:500]}
-        ) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.post("/jobs/{job_id}/normalize-geometry")
@@ -203,9 +201,7 @@ def data_refresh_job_normalize_geometry(
     except ValueError as exc:
         raise _http_exc(exc) from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)[:500]}
-        ) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.post("/jobs/{job_id}/apply")
@@ -221,19 +217,15 @@ def data_refresh_job_apply(
             job = get_job(assert_job_id(job_id))
         except Exception:
             pass
-        raise HTTPException(
-            status_code=400,
-            detail={"ok": False, "message": str(exc), "job": job},
-        ) from exc
+        raise http_error(400, str(exc), error="APPLY_FAILED", job=job) from exc
     except Exception as exc:
         job = None
         try:
             job = get_job(assert_job_id(job_id))
         except Exception:
             pass
-        raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "message": str(exc)[:500], "job": job},
+        raise http_500(
+            error="APPLY_FAILED", log_exc=exc, job=job
         ) from exc
 
 
@@ -251,7 +243,7 @@ def data_refresh_job_cancel(
     except ValueError as exc:
         raise _http_exc(exc) from exc
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.get("/indicators/templates")
@@ -259,7 +251,7 @@ def indicator_templates(_user: Dict[str, Any] = Depends(require_admin_user)):
     try:
         return {"ok": True, "templates": list_indicator_templates()}
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.get("/indicators/templates/{template_id}/mold")
@@ -279,7 +271,7 @@ def indicator_template_mold(
     except ValueError as exc:
         raise _http_exc(exc) from exc
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)}) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 class SyntheticIndicatorBody(BaseModel):
@@ -317,7 +309,7 @@ def indicator_synthetic_dataset(
     except ValueError as exc:
         raise _http_exc(exc) from exc
     except Exception as exc:
-        raise HTTPException(500, detail={"ok": False, "message": str(exc)[:500]}) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.get("/indicators/jobs")
@@ -329,12 +321,18 @@ def indicator_jobs_list(
 
 @router.post("/indicators/jobs")
 async def indicator_job_create(
+    request: Request,
     template_id: str = Form(...),
     file: UploadFile = File(...),
     user: Dict[str, Any] = Depends(require_admin_user),
 ):
     try:
-        content = await file.read()
+        content = await read_upload_limited(
+            file,
+            max_bytes=indicators_upload_max_bytes(),
+            label="indicadores CSV/XLSX",
+            request=request,
+        )
         job = create_indicator_job_from_csv(
             content=content,
             filename=file.filename or "upload.csv",
@@ -342,12 +340,12 @@ async def indicator_job_create(
             user_id=_user_id(user),
         )
         return {"ok": True, "job": job}
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise _http_exc(exc) from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)[:500]}
-        ) from exc
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.post("/indicators/jobs/{job_id}/apply")
@@ -363,17 +361,13 @@ def indicator_job_apply(
             job = get_job(assert_job_id(job_id))
         except Exception:
             pass
-        raise HTTPException(
-            status_code=400,
-            detail={"ok": False, "message": str(exc), "job": job},
-        ) from exc
+        raise http_error(400, str(exc), error="APPLY_FAILED", job=job) from exc
     except Exception as exc:
         job = None
         try:
             job = get_job(assert_job_id(job_id))
         except Exception:
             pass
-        raise HTTPException(
-            status_code=500,
-            detail={"ok": False, "message": str(exc)[:500], "job": job},
+        raise http_500(
+            error="APPLY_FAILED", log_exc=exc, job=job
         ) from exc

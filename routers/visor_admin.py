@@ -2,12 +2,13 @@
 
 from typing import Any, Dict, List, Optional, Union
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from visor_icon_upload import register_custom_icon
 from visor_shp_import import import_shapefile
 from auth.deps import require_admin_user
+from upload_limits import read_upload_limited, visor_shp_max_bytes
 from visor_catalog_admin_service import (
     admin_meta,
     create_group_from_payload,
@@ -249,7 +250,25 @@ def _http_from_value_error(exc: ValueError) -> HTTPException:
             detail={
                 "ok": False,
                 "error": "LAYER_NOT_MANAGED",
-                "message": "Solo se pueden editar capas publicadas desde Visor Studio",
+                "message": "Esta capa no se puede editar en Visor Studio",
+            },
+        )
+    if raw == "MARCO_LOCKED":
+        return HTTPException(
+            status_code=403,
+            detail={
+                "ok": False,
+                "error": "MARCO_LOCKED",
+                "message": "El marco nacional (entidad/municipio) no se edita ni se quita desde Visor Studio",
+            },
+        )
+    if raw == "SEED_DROP_FORBIDDEN":
+        return HTTPException(
+            status_code=403,
+            detail={
+                "ok": False,
+                "error": "SEED_DROP_FORBIDDEN",
+                "message": "Las capas del kit de la entidad se pueden despublicar, pero no borrar la tabla",
             },
         )
     if raw.startswith("UNKNOWN_GROUP:"):
@@ -385,13 +404,14 @@ def _http_from_value_error(exc: ValueError) -> HTTPException:
 
 
 def _http_from_runtime_error(exc: RuntimeError) -> HTTPException:
+    from http_errors import STABLE_500, http_error
+
     raw = str(exc)
     if raw.startswith("OGR2OGR:"):
-        return HTTPException(
-            status_code=400,
-            detail={"ok": False, "error": "SHP_IMPORT_FAILED", "message": raw.split(":", 1)[1]},
+        return http_error(
+            400, raw.split(":", 1)[1], error="SHP_IMPORT_FAILED"
         )
-    return HTTPException(status_code=500, detail={"ok": False, "error": "SERVER_ERROR", "message": raw})
+    return http_error(500, STABLE_500, error="SERVER_ERROR")
 
 
 def _identify_fields_to_payload(fields: List[Union[str, IdentifyFieldBody]]) -> List[Any]:
@@ -659,15 +679,19 @@ def visor_admin_apply_table_indexes(
 
 @router.post("/upload/shp")
 async def visor_admin_upload_shp(
+    request: Request,
     file: UploadFile = File(...),
     table_name: Optional[str] = Form(None),
     user: Dict[str, Any] = Depends(require_admin_user),
 ) -> Dict[str, Any]:
     import asyncio
 
-    content = await file.read()
-    if len(content) > 80 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail={"ok": False, "error": "FILE_TOO_LARGE", "message": "Máx. 80 MB"})
+    content = await read_upload_limited(
+        file,
+        max_bytes=visor_shp_max_bytes(),
+        label="shapefile",
+        request=request,
+    )
     try:
         result = await asyncio.to_thread(
             import_shapefile,

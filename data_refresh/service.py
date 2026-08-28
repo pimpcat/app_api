@@ -22,8 +22,8 @@ from data_refresh.names import (
     assert_table_name,
     staging_table_name,
 )
-from database import get_db
-from tables import SCHEMA
+from database import get_db, get_geo_db
+from tables import GEO_SCHEMA
 from visor_catalog_admin_service import record_audit
 from visor_shp_import import (
     _extract_shp_dir,
@@ -43,6 +43,7 @@ _JOB_WORKDIRS: Dict[str, Path] = {}
 
 
 def ensure_staging_schema() -> None:
+    """CREATE SCHEMA atlas_staging en GRO (misma BD que geo)."""
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(f"CREATE SCHEMA IF NOT EXISTS {STAGING_SCHEMA}")
@@ -50,12 +51,12 @@ def ensure_staging_schema() -> None:
 
 
 def list_targets() -> List[Dict[str, Any]]:
-    """Tablas atlas con geometría (candidatas a refresh).
+    """Tablas geo con geometría (candidatas a refresh espacial).
 
     Usa ``pg_class.reltuples`` (estimado) para no bloquear con COUNT(*) exacto
     si alguna tabla grande está bajo lock (p. ej. swap a medias).
     """
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = '15s'")
             cur.execute(
@@ -78,7 +79,7 @@ def list_targets() -> List[Dict[str, Any]]:
                  WHERE g.f_table_schema = %s
                  ORDER BY g.f_table_name
                 """,
-                (SCHEMA,),
+                (GEO_SCHEMA,),
             )
             rows = cur.fetchall()
     out: List[Dict[str, Any]] = []
@@ -115,7 +116,7 @@ def meta() -> Dict[str, Any]:
         "ok": True,
         "version": "1.0.0",
         "staging_schema": STAGING_SCHEMA,
-        "production_schema": SCHEMA,
+        "production_schema": GEO_SCHEMA,
         "formats": [".zip", ".shp"],
         "pipeline": "spatial_shp_swap",
         "blocked_targets": sorted(BLOCKED_REFRESH_TARGETS),
@@ -124,7 +125,7 @@ def meta() -> Dict[str, Any]:
 
 
 def _drop_table(schema: str, table: str) -> None:
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(f'DROP TABLE IF EXISTS "{schema}"."{table}" CASCADE')
         conn.commit()
@@ -140,7 +141,7 @@ _KEY_DIFF_MAX_FEATURES = 40_000
 
 def _estimate_count(schema: str, table: str) -> int:
     """Conteo estimado (pg_class); no bloquea con locks de lectura pesada."""
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -162,7 +163,7 @@ def _safe_count(schema: str, table: str, *, timeout_s: int = 12) -> Dict[str, An
     if est > _KEY_DIFF_MAX_FEATURES:
         return {"count": est, "exact": False, "source": "estimate_large"}
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"SET LOCAL statement_timeout = '{int(timeout_s)}s'")
                 cur.execute(f'SELECT COUNT(*) AS n FROM "{schema}"."{table}"')
@@ -182,7 +183,7 @@ def _pick_key(prod_cols: Set[str], stg_cols: Set[str]) -> Optional[str]:
 
 def _table_srid(schema: str, table: str) -> Optional[int]:
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -209,7 +210,7 @@ def _table_srid(schema: str, table: str) -> Optional[int]:
 
 def _staging_duplicate_keys(schema: str, table: str, key: str) -> int:
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL statement_timeout = '20s'")
                 cur.execute(
@@ -245,7 +246,7 @@ def _critical_null_warnings(schema: str, table: str, key: Optional[str]) -> List
     out: List[str] = []
     for col in cols[:3]:
         try:
-            with get_db() as conn:
+            with get_geo_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SET LOCAL statement_timeout = '15s'")
                     cur.execute(
@@ -266,7 +267,7 @@ def _critical_null_warnings(schema: str, table: str, key: Optional[str]) -> List
 
 def _has_gist_index(schema: str, table: str) -> bool:
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -311,24 +312,24 @@ def _key_diff_stats(
         return base
 
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL statement_timeout = '20s'")
                 cur.execute(
                     f"""
                     SELECT
                       (SELECT COUNT(*) FROM (
-                        SELECT t."{key}" FROM "{SCHEMA}"."{target}" t
+                        SELECT t."{key}" FROM "{GEO_SCHEMA}"."{target}" t
                         EXCEPT
                         SELECT s."{key}" FROM "{STAGING_SCHEMA}"."{staging}" s
                       ) q) AS only_prod,
                       (SELECT COUNT(*) FROM (
                         SELECT s."{key}" FROM "{STAGING_SCHEMA}"."{staging}" s
                         EXCEPT
-                        SELECT t."{key}" FROM "{SCHEMA}"."{target}" t
+                        SELECT t."{key}" FROM "{GEO_SCHEMA}"."{target}" t
                       ) q) AS only_stg,
                       (SELECT COUNT(*) FROM (
-                        SELECT t."{key}" FROM "{SCHEMA}"."{target}" t
+                        SELECT t."{key}" FROM "{GEO_SCHEMA}"."{target}" t
                         INTERSECT
                         SELECT s."{key}" FROM "{STAGING_SCHEMA}"."{staging}" s
                       ) q) AS matched
@@ -400,7 +401,7 @@ def _inspect_point_geometry(schema: str, table: str) -> Dict[str, Any]:
         return base
 
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL statement_timeout = '60s'")
                 cur.execute(
@@ -469,7 +470,7 @@ def _convert_table_to_point(schema: str, table: str) -> Dict[str, Any]:
     if not insp.get("can_convert_to_point"):
         raise ValueError(insp.get("message") or "CONVERT_NOT_SAFE")
 
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = '180s'")
             cur.execute(
@@ -545,8 +546,8 @@ def normalize_job_geometry(job_id: str, *, accept: bool = True) -> Dict[str, Any
     report["geometry_validation"] = gv
     report["geometry_staging"] = "point"
     report["geometry_staging_detail"] = "point"
-    report["geometry_production"] = _geometry_type(SCHEMA, target)
-    report["geometry_production_detail"] = _geometry_type_detail(SCHEMA, target)
+    report["geometry_production"] = _geometry_type(GEO_SCHEMA, target)
+    report["geometry_production_detail"] = _geometry_type_detail(GEO_SCHEMA, target)
 
     warnings = [
         w
@@ -577,7 +578,7 @@ def normalize_job_geometry(job_id: str, *, accept: bool = True) -> Dict[str, Any
 
 def _diff_report(target: str, staging: str) -> Dict[str, Any]:
     """Resumen rápido: columnas + geometría + conteos (con timeout). Sin locks largos."""
-    prod_info = _safe_count(SCHEMA, target)
+    prod_info = _safe_count(GEO_SCHEMA, target)
     stg_info = _safe_count(STAGING_SCHEMA, staging)
     prod_count = int(prod_info["count"])
     stg_count = int(stg_info["count"])
@@ -586,7 +587,7 @@ def _diff_report(target: str, staging: str) -> Dict[str, Any]:
         stg_info = _safe_count(STAGING_SCHEMA, staging, timeout_s=30)
         stg_count = int(stg_info["count"])
 
-    prod_cols = _column_names(SCHEMA, target)
+    prod_cols = _column_names(GEO_SCHEMA, target)
     stg_cols = _column_names(STAGING_SCHEMA, staging)
     only_prod = sorted(prod_cols - stg_cols)
     only_stg = sorted(stg_cols - prod_cols)
@@ -616,9 +617,9 @@ def _diff_report(target: str, staging: str) -> Dict[str, Any]:
             ),
         }
 
-    prod_geom = _geometry_type(SCHEMA, target)
+    prod_geom = _geometry_type(GEO_SCHEMA, target)
     stg_geom = _geometry_type(STAGING_SCHEMA, staging)
-    prod_detail = _geometry_type_detail(SCHEMA, target)
+    prod_detail = _geometry_type_detail(GEO_SCHEMA, target)
     stg_detail = _geometry_type_detail(STAGING_SCHEMA, staging)
     geom_validation = _inspect_point_geometry(STAGING_SCHEMA, staging)
 
@@ -667,7 +668,7 @@ def _diff_report(target: str, staging: str) -> Dict[str, Any]:
         )
 
     # SRID staging vs producción
-    prod_srid = _table_srid(SCHEMA, target)
+    prod_srid = _table_srid(GEO_SCHEMA, target)
     stg_srid = _table_srid(STAGING_SCHEMA, staging)
     srid_ok = True
     if prod_srid is not None and stg_srid is not None and int(prod_srid) != int(stg_srid):
@@ -690,7 +691,7 @@ def _diff_report(target: str, staging: str) -> Dict[str, Any]:
     warnings.extend(null_warns)
 
     # GIST en producción (info/warn)
-    gist_ok = _has_gist_index(SCHEMA, target)
+    gist_ok = _has_gist_index(GEO_SCHEMA, target)
     if not gist_ok:
         infos.append(
             "Producción no tiene índice GIST detectado; se intentará recrear al aplicar."
@@ -856,7 +857,7 @@ def enqueue_job_from_upload(
 ) -> Dict[str, Any]:
     """Acepta el archivo, crea el job y deja el trabajo pesado para ``run_job_pipeline``."""
     target = assert_table_name(target_table)
-    if not _table_exists(SCHEMA, target):
+    if not _table_exists(GEO_SCHEMA, target):
         raise ValueError(f"TARGET_NOT_FOUND:{target}")
     if not content:
         raise ValueError("EMPTY_FILE")
@@ -934,7 +935,7 @@ def run_job_pipeline(job_id: str) -> None:
         folder = _extract_shp_dir(archive)
         shp_path = _find_shp_file(folder)
         # Capas punto: importar como POINT (evita MULTIPOINT por PROMOTE_TO_MULTI).
-        nlt = "POINT" if _geometry_type(SCHEMA, target) == "point" else "PROMOTE_TO_MULTI"
+        nlt = "POINT" if _geometry_type(GEO_SCHEMA, target) == "point" else "PROMOTE_TO_MULTI"
         _ogr2ogr_import(shp_path, stg, STAGING_SCHEMA, nlt=nlt)
 
         if not _table_exists(STAGING_SCHEMA, stg):
@@ -942,7 +943,7 @@ def run_job_pipeline(job_id: str) -> None:
 
         # Stats rápidas para que comparing use estimado fiable (timeout duro).
         try:
-            with get_db() as conn:
+            with get_geo_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SET LOCAL statement_timeout = '45s'")
                     cur.execute(f'ANALYZE "{STAGING_SCHEMA}"."{stg}"')
@@ -1052,7 +1053,7 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
             "STAGING_MISSING: la tabla temporal ya no existe. "
             "Vuelva a subir y comparar antes de aplicar."
         )
-    if not _table_exists(SCHEMA, target):
+    if not _table_exists(GEO_SCHEMA, target):
         raise ValueError(f"TARGET_NOT_FOUND:{target}")
 
     bak = f"{target}__dr_bak_{jid}"[:63]
@@ -1063,27 +1064,27 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
     indexes_note = "Sin recrear"
 
     try:
-        with get_db() as conn:
+        with get_geo_db() as conn:
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL lock_timeout = '45s'")
                 cur.execute("SET LOCAL statement_timeout = '180s'")
-                cur.execute(f'DROP TABLE IF EXISTS "{SCHEMA}"."{bak}" CASCADE')
-                cur.execute(f'ALTER TABLE "{SCHEMA}"."{target}" RENAME TO "{bak}"')
+                cur.execute(f'DROP TABLE IF EXISTS "{GEO_SCHEMA}"."{bak}" CASCADE')
+                cur.execute(f'ALTER TABLE "{GEO_SCHEMA}"."{target}" RENAME TO "{bak}"')
                 cur.execute(
-                    f'ALTER TABLE "{STAGING_SCHEMA}"."{stg}" SET SCHEMA "{SCHEMA}"'
+                    f'ALTER TABLE "{STAGING_SCHEMA}"."{stg}" SET SCHEMA "{GEO_SCHEMA}"'
                 )
-                cur.execute(f'ALTER TABLE "{SCHEMA}"."{stg}" RENAME TO "{target}"')
-                indexes_ok, indexes_note = _ensure_spatial_index(cur, SCHEMA, target)
+                cur.execute(f'ALTER TABLE "{GEO_SCHEMA}"."{stg}" RENAME TO "{target}"')
+                indexes_ok, indexes_note = _ensure_spatial_index(cur, GEO_SCHEMA, target)
                 try:
-                    _clone_useful_indexes(cur, SCHEMA, bak, target)
+                    _clone_useful_indexes(cur, GEO_SCHEMA, bak, target)
                     indexes_ok = True
                     indexes_note = "Índice espacial y clones útiles desde backup"
                 except Exception as idx_exc:
                     indexes_note = f"Índice espacial OK; clones parciales: {str(idx_exc)[:120]}"
-                cur.execute(f'ANALYZE "{SCHEMA}"."{target}"')
+                cur.execute(f'ANALYZE "{GEO_SCHEMA}"."{target}"')
                 # Retener versión (no DROP): renombrar bak → nombre estable
-                cur.execute(f'DROP TABLE IF EXISTS "{SCHEMA}"."{ver_name}" CASCADE')
-                cur.execute(f'ALTER TABLE "{SCHEMA}"."{bak}" RENAME TO "{ver_name}"')
+                cur.execute(f'DROP TABLE IF EXISTS "{GEO_SCHEMA}"."{ver_name}" CASCADE')
+                cur.execute(f'ALTER TABLE "{GEO_SCHEMA}"."{bak}" RENAME TO "{ver_name}"')
             conn.commit()
 
         try:
@@ -1096,7 +1097,7 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
         except Exception as ver_exc:
             logger.warning("No se registró versión %s: %s", ver_name, ver_exc)
 
-        final_count = _feature_count(SCHEMA, target)
+        final_count = _feature_count(GEO_SCHEMA, target)
         elapsed = round(time.monotonic() - t0, 1)
         martin = _wait_martin_soft(target, timeout_s=20)
         martin_ok = bool(martin.get("ok"))
@@ -1163,21 +1164,21 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
         # Intentar rollback si el bak sigue existiendo y target no
         staging_still = False
         try:
-            with get_db() as conn:
+            with get_geo_db() as conn:
                 with conn.cursor() as cur:
-                    if not _table_exists(SCHEMA, target):
-                        if _table_exists(SCHEMA, bak):
+                    if not _table_exists(GEO_SCHEMA, target):
+                        if _table_exists(GEO_SCHEMA, bak):
                             cur.execute(
-                                f'ALTER TABLE "{SCHEMA}"."{bak}" RENAME TO "{target}"'
+                                f'ALTER TABLE "{GEO_SCHEMA}"."{bak}" RENAME TO "{target}"'
                             )
-                        elif _table_exists(SCHEMA, ver_name):
+                        elif _table_exists(GEO_SCHEMA, ver_name):
                             cur.execute(
-                                f'ALTER TABLE "{SCHEMA}"."{ver_name}" RENAME TO "{target}"'
+                                f'ALTER TABLE "{GEO_SCHEMA}"."{ver_name}" RENAME TO "{target}"'
                             )
                     # Si staging quedó a medias en atlas como dr_*, intentar devolverla
-                    if _table_exists(SCHEMA, stg) and _table_exists(SCHEMA, target):
+                    if _table_exists(GEO_SCHEMA, stg) and _table_exists(GEO_SCHEMA, target):
                         cur.execute(
-                            f'ALTER TABLE "{SCHEMA}"."{stg}" SET SCHEMA "{STAGING_SCHEMA}"'
+                            f'ALTER TABLE "{GEO_SCHEMA}"."{stg}" SET SCHEMA "{STAGING_SCHEMA}"'
                         )
                         staging_still = True
                     elif _table_exists(STAGING_SCHEMA, stg):

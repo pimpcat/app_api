@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Set
 
-from database import get_db
+from database import get_geo_db
 from geography_context.catalog_loader import (
     assert_sql_ident,
     geography_catalog_path,
@@ -12,14 +12,15 @@ from geography_context.catalog_loader import (
 )
 from geography_context.catalog_writer import save_geography_catalog
 from geography_context.services import invalidate_texto_cache
-from tables import SCHEMA
-from visor_catalog_admin_service import _editable_studio_layer_ids
+from tables import GEO_SCHEMA
+from visor_catalog_admin_service import _studio_created_layer_ids
+from visor_seed import infer_origin, origin_payload
 from visor_catalog_loader import load_visor_catalog_raw
 
 
 def list_text_tables() -> List[Dict[str, Any]]:
-    """Tablas atlas.* con al menos una columna de texto (candidatas a ficha)."""
-    with get_db() as conn:
+    """Tablas geo.* con al menos una columna de texto (candidatas a ficha)."""
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -43,13 +44,13 @@ def list_text_tables() -> List[Dict[str, Any]]:
                        ) > 0
                  ORDER BY t.table_name
                 """,
-                (SCHEMA,),
+                (GEO_SCHEMA,),
             )
             rows = cur.fetchall()
     return [
         {
             "table": r["table_name"],
-            "label": f"{SCHEMA}.{r['table_name']}",
+            "label": f"{GEO_SCHEMA}.{r['table_name']}",
             "text_columns": int(r.get("text_cols") or 0),
         }
         for r in rows
@@ -59,7 +60,7 @@ def list_text_tables() -> List[Dict[str, Any]]:
 
 def list_table_columns(table_name: str) -> List[Dict[str, str]]:
     table = assert_sql_ident(table_name, label="table")
-    with get_db() as conn:
+    with get_geo_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -68,7 +69,7 @@ def list_table_columns(table_name: str) -> List[Dict[str, str]]:
                  WHERE table_schema = %s AND table_name = %s
                  ORDER BY ordinal_position
                 """,
-                (SCHEMA, table),
+                (GEO_SCHEMA, table),
             )
             rows = cur.fetchall()
     return [
@@ -79,14 +80,14 @@ def list_table_columns(table_name: str) -> List[Dict[str, str]]:
 
 
 def list_visor_layers_for_picker() -> List[Dict[str, Any]]:
-    """Todas las capas del Visor Catalog; managed=false = legacy/núcleo."""
+    """Capas del Visor Catalog con origen (marco / kit / studio)."""
     raw = load_visor_catalog_raw()
     layers = raw.get("layers") or {}
-    managed: Set[str] = set()
+    created: Set[str] = set()
     try:
-        managed = {x.lower() for x in _editable_studio_layer_ids()}
+        created = {x.lower() for x in _studio_created_layer_ids()}
     except Exception:
-        managed = set()
+        created = set()
     out: List[Dict[str, Any]] = []
     if not isinstance(layers, dict):
         return out
@@ -94,7 +95,8 @@ def list_visor_layers_for_picker() -> List[Dict[str, Any]]:
         if not isinstance(entry, dict):
             continue
         data = entry.get("data") or {}
-        is_managed = layer_id.lower() in managed
+        origin = infer_origin(str(layer_id), entry, studio_created_ids=created)
+        meta = origin_payload(origin)
         out.append(
             {
                 "layer_id": layer_id,
@@ -102,8 +104,9 @@ def list_visor_layers_for_picker() -> List[Dict[str, Any]]:
                 "table": data.get("table") or "",
                 "geometry": entry.get("geometry") or "",
                 "style_preset": entry.get("style_preset") or "",
-                "managed": is_managed,
-                "legacy": not is_managed,
+                "managed": origin in ("seed", "studio"),
+                "legacy": origin == "seed",
+                **meta,
             }
         )
     out.sort(key=lambda x: ((x.get("label") or "").lower(), x.get("layer_id") or ""))

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from auth.deps import require_admin_user
 from data_refresh import backup_studio as bs
+from http_errors import http_500, http_error
 
 router = APIRouter(prefix="/api/admin/backups", tags=["admin-backups"])
 
@@ -52,20 +53,16 @@ def backups_create(
         background_tasks.add_task(bs.run_backup_job, str(job["id"]))
         return {"ok": True, "backup": job, "async": True}
     except ValueError as exc:
-        raise HTTPException(
-            400, detail={"ok": False, "message": str(exc)}
-        ) from exc
+        raise http_error(400, str(exc), error="VALIDATION") from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)[:500]}
-        ) from exc
+        raise http_500(error="BACKUP_CREATE_FAILED", log_exc=exc) from exc
 
 
 @router.get("/{backup_id}")
 def backups_get(backup_id: str, _user: Dict[str, Any] = Depends(require_admin_user)):
     job = bs.get_backup(backup_id)
     if not job:
-        raise HTTPException(404, detail={"ok": False, "message": "BACKUP_NOT_FOUND"})
+        raise http_error(404, "BACKUP_NOT_FOUND", error="BACKUP_NOT_FOUND")
     return {"ok": True, "backup": job}
 
 
@@ -74,17 +71,14 @@ def backups_delete(backup_id: str, _user: Dict[str, Any] = Depends(require_admin
     try:
         return bs.delete_backup(backup_id)
     except FileNotFoundError as exc:
-        raise HTTPException(
-            404, detail={"ok": False, "message": "BACKUP_NOT_FOUND"}
+        raise http_error(
+            404, "BACKUP_NOT_FOUND", error="BACKUP_NOT_FOUND"
         ) from exc
     except ValueError as exc:
         msg = str(exc)
-        code = 400 if msg in ("BACKUP_IN_PROGRESS", "BACKUP_ID_INVALID") else 400
-        raise HTTPException(code, detail={"ok": False, "message": msg}) from exc
+        raise http_error(400, msg, error=msg) from exc
     except Exception as exc:
-        raise HTTPException(
-            500, detail={"ok": False, "message": str(exc)[:500]}
-        ) from exc
+        raise http_500(error="BACKUP_DELETE_FAILED", log_exc=exc) from exc
 
 
 @router.get("/{backup_id}/download")
@@ -95,13 +89,11 @@ def backups_download(
     if not path:
         job = bs.get_backup(backup_id)
         if not job:
-            raise HTTPException(404, detail={"ok": False, "message": "BACKUP_NOT_FOUND"})
-        raise HTTPException(
+            raise http_error(404, "BACKUP_NOT_FOUND", error="BACKUP_NOT_FOUND")
+        raise http_error(
             400,
-            detail={
-                "ok": False,
-                "message": f"BACKUP_NOT_READY:{job.get('status')}",
-            },
+            f"BACKUP_NOT_READY:{job.get('status')}",
+            error="BACKUP_NOT_READY",
         )
     return FileResponse(
         path,

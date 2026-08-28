@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from utils import quote_ident
 
@@ -29,15 +29,33 @@ def parse_attribute_filter(data: Optional[Dict[str, Any]]) -> Optional[Dict[str,
     return {"field": field, "values": cleaned}
 
 
-def attribute_filter_where_sql(attribute_filter: Dict[str, Any], *, alias: str = "") -> str:
+def attribute_filter_where_sql(
+    attribute_filter: Dict[str, Any],
+    *,
+    alias: str = "",
+    param_prefix: str = "attrf",
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Cláusula WHERE parametrizada + dict de binds (psycopg %(name)s).
+
+    El nombre de columna se valida como identificador; los valores van por bind.
+    """
     field = str(attribute_filter.get("field") or "").strip()
     values = attribute_filter.get("values") or []
     if not field or not _IDENT_RE.match(field):
-        return ""
-    cleaned = [str(v).strip().replace("'", "''") for v in values if str(v).strip()]
+        return "", {}
+    cleaned = [str(v).strip() for v in values if str(v).strip()]
     if not cleaned:
-        return ""
+        return "", {}
+    prefix = re.sub(r"[^a-zA-Z0-9_]", "_", param_prefix or "attrf") or "attrf"
     col = quote_ident(field)
-    prefix = f"{alias}." if alias else ""
-    in_list = ", ".join(f"'{v}'" for v in cleaned)
-    return f"TRIM(BOTH FROM {prefix}{col}::text) IN ({in_list})"
+    pref = f"{alias}." if alias else ""
+    placeholders: List[str] = []
+    params: Dict[str, Any] = {}
+    for i, val in enumerate(cleaned):
+        key = f"{prefix}_{i}"
+        placeholders.append(f"%({key})s")
+        params[key] = val
+    in_list = ", ".join(placeholders)
+    sql = f"TRIM(BOTH FROM {pref}{col}::text) IN ({in_list})"
+    return sql, params
