@@ -41,7 +41,7 @@ _LOCSPUNTO_FIELD_SPECS: Sequence[Tuple[str, Sequence[str], str]] = (
     ("cve_mun", ("cve_mun", "CVE_MUN"), "Clave del municipio"),
     ("nom_mun", ("nom_mun", "NOM_MUN"), "Nombre del municipio"),
     ("cve_loc", ("cve_loc", "CVE_LOC"), "Clave de la localidad"),
-    ("nom_loc", ("nom_loc", "NOM_LOC"), "Nombre de la localidad"),
+    ("nom_loc", ("nom_loc", "NOM_LOC", "nomgeo", "NOMGEO"), "Nombre de la localidad"),
     ("ambito", ("ambito", "AMBITO"), "Ámbito"),
     ("altitud", ("altitud", "ALTITUD"), "Altitud"),
     ("pob_total", ("pob_total", "POB_TOTAL"), "Población total"),
@@ -454,11 +454,14 @@ def _resolve_locspunto_columns(conn) -> List[Dict[str, str]]:
     return resolved
 
 
-def _fetch_nom_mun(cve: str) -> Optional[str]:
-    """Nombre municipal desde CORE.geo.c_mun (filtrado por AMIGO_DEFAULT_ENT)."""
-    from amigo.settings import get_amigo_settings
+def _fetch_nom_mun(cve: str, cve_ent: Optional[str] = None) -> Optional[str]:
+    """Nombre municipal desde CORE.geo.c_mun (filtrado por cve_ent / resolve)."""
+    from amigo.territory_resolver import TerritoryNotFoundError, normalize_cve_ent
 
-    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+    try:
+        ent = normalize_cve_ent(cve_ent)
+    except TerritoryNotFoundError:
+        return None
     with get_core_db() as conn:
         with conn.cursor() as cur:
             cur.execute(

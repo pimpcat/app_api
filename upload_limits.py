@@ -23,6 +23,15 @@ def visor_shp_max_bytes() -> int:
     return env_max_upload_bytes("VISOR_SHP_MAX_UPLOAD_MB", 80)
 
 
+def visor_shp_max_batch_files() -> int:
+    raw = (os.getenv("VISOR_SHP_MAX_BATCH_FILES") or "").strip()
+    try:
+        n = int(raw) if raw else 20
+    except ValueError:
+        n = 20
+    return max(1, min(n, 50))
+
+
 def indicators_upload_max_bytes() -> int:
     return env_max_upload_bytes("INDICATORS_UPLOAD_MAX_MB", 20)
 

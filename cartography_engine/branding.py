@@ -76,6 +76,10 @@ def get_branding() -> dict[str, Any]:
                     and raw["fecha_actualizacion"].strip()
                 ):
                     data["fecha_actualizacion"] = raw["fecha_actualizacion"].strip()
+                if isinstance(raw.get("primary_logo"), str) and raw["primary_logo"].strip():
+                    data["primary_logo"] = raw["primary_logo"].strip()
+                if raw.get("logo_bg_mode") in ("umbral", "bordes"):
+                    data["logo_bg_mode"] = raw["logo_bg_mode"]
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             pass
 

@@ -137,8 +137,9 @@ def build_national_state_amigo(
     variant = spec.get("variant") or "tabla"
     cve_max = int(spec.get("cve_max") or 999)
 
-    settings = get_amigo_settings()
-    ent = (cve_ent or settings.get("default_ent") or "12").strip().zfill(2)[-2:]
+    from amigo.territory_resolver import normalize_cve_ent
+
+    ent = normalize_cve_ent(cve_ent)
     cve = norm_cve_mun(cve_mun or "")
     nom = (nom_mun or "").strip().lower()
 

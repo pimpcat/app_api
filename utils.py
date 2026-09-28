@@ -50,17 +50,51 @@ def is_mun_cve3(cve_raw: Any) -> bool:
     return len(digits) == 3
 
 
-def mun_where_sql(alias: str = "", with_cvegeo: bool = True) -> str:
+def mun_where_sql(
+    alias: str = "",
+    with_cvegeo: bool = True,
+    *,
+    use_cve_mun: bool = True,
+) -> str:
     a = f"{alias.rstrip('.')}." if alias else ""
-    by_cve = (
-        f"lpad(right(regexp_replace(TRIM(COALESCE({a}cve_mun::text, '')), "
-        f"'[^0-9]', '', 'g'), 3), 3, '0') = %(cve)s"
-    )
-    if not with_cvegeo:
-        return f"({by_cve})"
-    return (
-        f"({by_cve} OR ({a}cvegeo IS NOT NULL "
-        f"AND length(regexp_replace(TRIM({a}cvegeo::text), '[^0-9]', '', 'g')) >= 5 "
-        f"AND substring(regexp_replace(TRIM({a}cvegeo::text), '[^0-9]', '', 'g') "
-        f"from 3 for 3) = %(cve)s))"
-    )
+    parts: list[str] = []
+    if use_cve_mun:
+        parts.append(
+            f"lpad(right(regexp_replace(TRIM(COALESCE({a}cve_mun::text, '')), "
+            f"'[^0-9]', '', 'g'), 3), 3, '0') = %(cve)s"
+        )
+    if with_cvegeo:
+        parts.append(
+            f"({a}cvegeo IS NOT NULL "
+            f"AND length(regexp_replace(TRIM({a}cvegeo::text), '[^0-9]', '', 'g')) >= 5 "
+            f"AND substring(regexp_replace(TRIM({a}cvegeo::text), '[^0-9]', '', 'g') "
+            f"from 3 for 3) = %(cve)s)"
+        )
+    if not parts:
+        return "(TRUE)"
+    return f"({' OR '.join(parts)})"
+
+
+def ent_where_sql(alias: str = "", *, use_cve_ent: bool = True, use_cvegeo: bool = False) -> str:
+    """Acota entidad (2 dígitos). Normaliza '17' / '017' / entero.
+
+    El prefijo de cvegeo solo se usa si el código tiene ≥ 9 dígitos (INEGI eee+mmm+…).
+    """
+    a = f"{alias.rstrip('.')}." if alias else ""
+    parts: list[str] = []
+    if use_cve_ent:
+        parts.append(
+            f"lpad(right(regexp_replace(TRIM(COALESCE({a}cve_ent::text, '')), "
+            f"'[^0-9]', '', 'g'), 2), 2, '0') = %(ent)s"
+        )
+    if use_cvegeo:
+        digits = (
+            f"regexp_replace(TRIM(COALESCE({a}cvegeo::text, '')), "
+            f"'[^0-9]', '', 'g')"
+        )
+        parts.append(
+            f"(length({digits}) >= 9 AND left({digits}, 2) = %(ent)s)"
+        )
+    if not parts:
+        return "(TRUE)"
+    return f"({' OR '.join(parts)})"

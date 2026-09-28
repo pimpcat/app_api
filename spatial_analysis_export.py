@@ -134,6 +134,18 @@ def _build_rows(data: Dict[str, Any]) -> List[List[Any]]:
         if not isinstance(c, dict):
             continue
         sheet.append([c.get("etiqueta") or c.get("columna") or "", _campo_valor(c)])
+    sheet.append([])
+    detail_title = (
+        "Detalle por localidad"
+        if str(data.get("capa_id") or "").lower() == "iter"
+        else f"Detalle — {data.get('capa_etiqueta') or ''}"
+    )
+    _append_detail(
+        sheet,
+        detail_title,
+        data.get("columns"),
+        data.get("rows"),
+    )
     return sheet
 
 

@@ -82,8 +82,9 @@ def build_municipal_ranking_amigo(
     sort_key = spec["sort_key"]
     fallback_metrics: Sequence[str] = spec.get("metric_keys") or [sort_key]
 
-    settings = get_amigo_settings()
-    ent = (cve_ent or settings.get("default_ent") or "12").strip().zfill(2)[-2:]
+    from amigo.territory_resolver import normalize_cve_ent
+
+    ent = normalize_cve_ent(cve_ent)
     cve = norm_cve_mun(cve_mun or "")
     nom = (nom_mun or "").strip().lower()
 

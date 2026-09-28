@@ -17,7 +17,11 @@ def martin_config_path() -> Path:
     candidates = [Path(env)] if env else []
     candidates.extend(
         [
+            Path(os.getenv("MARTIN_YAML_PATH") or ""),
+            Path(os.getenv("MARTIN_THEMATIC_YAML_PATH") or ""),
+            Path("/config/martin-thematic.yaml"),
             Path("/martin.yaml"),
+            Path(__file__).resolve().parent.parent / "martin-thematic.yaml",
             Path(__file__).resolve().parent.parent / "martin.yaml",
         ]
     )
@@ -38,7 +42,13 @@ def _field_name(item: Any) -> Optional[str]:
 
 
 def collect_mvt_columns(payload: Dict[str, Any]) -> List[str]:
-    """Columnas que deben ir en properties del MVT (identify + etiquetas + filtros)."""
+    """Columnas MVT (mapa: filtro, estilo, etiquetas, hover/identify). No tabular/export."""
+    try:
+        from amigo.martin.attribute_contract import resolve_buckets_from_layer_entry
+
+        return sorted(resolve_buckets_from_layer_entry(payload).required)
+    except Exception:
+        pass
     cols: Set[str] = {"gid"}
     data = payload.get("data") or {}
     table = str(data.get("table") or "").strip()
@@ -54,6 +64,14 @@ def collect_mvt_columns(payload: Dict[str, Any]) -> List[str]:
         name = _field_name(item)
         if name:
             cols.add(name)
+    tmpl = str(identify.get("template") or "").strip().lower()
+    if tmpl:
+        try:
+            from amigo.martin.attribute_contract import IDENTIFY_TEMPLATE_FIELDS
+
+            cols.update(IDENTIFY_TEMPLATE_FIELDS.get(tmpl, ()))
+        except Exception:
+            pass
 
     labels = payload.get("labels") or {}
     try:
@@ -71,9 +89,9 @@ def collect_mvt_columns(payload: Dict[str, Any]) -> List[str]:
         if name:
             cols.add(name)
 
-    for item in data.get("export_columns") or []:
-        if isinstance(item, str) and item.strip():
-            cols.add(item.strip())
+    style = payload.get("style") or {}
+    if style.get("field"):
+        cols.add(str(style["field"]).strip())
 
     return sorted(c for c in cols if c)
 
@@ -108,7 +126,7 @@ def _thematic_postgres_entry(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             from_schemas = []
             if isinstance(tables_cfg, dict):
                 from_schemas = list(tables_cfg.get("from_schemas") or [])
-            if "geo" in from_schemas or "atlas" in from_schemas:
+            if "geo" in from_schemas or "atlas" in from_schemas or "tiles" in from_schemas:
                 return entry
             # Fallback: primera entrada con bloque tables
             if isinstance(entry.get("tables"), dict):
@@ -121,9 +139,37 @@ def _thematic_postgres_entry(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def sync_martin_table_properties(table: str, columns: List[str]) -> bool:
     """
-    Escribe/actualiza bloque tables.{table}.properties en martin.yaml.
-    Retorna True si hubo cambios (reiniciar contenedor martin).
+    Publicación orquestada: modo tiles (VIEW + auto_publish) o manifest YAML.
+    Retorna True si la publicación tuvo éxito (Martin recargará o hay que restart).
     """
+    if not table or not columns:
+        return False
+    tiles_mode = False
+    try:
+        from amigo.martin.settings import is_manifest_mode, uses_tiles_hot_reload
+        from amigo.martin.tile_publication import publish_resource
+
+        tiles_mode = uses_tiles_hot_reload()
+        if tiles_mode or is_manifest_mode():
+            # GRANT ya se aplica a la VIEW en create_publication_view.
+            # apply_grants=True regenera privilegios de TODAS las tablas y puede
+            # colgar el PUT del wizard (504 → «No se pudo actualizar la capa»).
+            extra = {str(c).strip().lower() for c in columns if str(c).strip()}
+            result = publish_resource(
+                table,
+                validate_pg=True,
+                smoke=False,
+                apply_grants=False,
+                extra_fields=extra,
+            )
+            return result.get("status") == "PUBLISHED"
+    except Exception:
+        if tiles_mode:
+            return False
+    return _sync_martin_table_properties_legacy(table, columns)
+
+
+def _sync_martin_table_properties_legacy(table: str, columns: List[str]) -> bool:
     if not yaml or not table or not columns:
         return False
 

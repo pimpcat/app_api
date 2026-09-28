@@ -1,0 +1,4 @@
+# Drafts y versiones locales (P2). Active = templates/*.json en git.
+products/*/draft.json
+products/*/meta.json
+products/*/versions/

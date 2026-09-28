@@ -86,7 +86,8 @@ def polygon_label_geojson(
 
     q_table = qualified_geo(table)
     q_id = _safe_column(id_col)
-    q_geom = quote_ident("the_geom")
+    geom_col = str(data.get("geom_column") or "the_geom").strip() or "the_geom"
+    q_geom = quote_ident(geom_col)
     col_aliases = [(c, f"lbl_{i}") for i, c in enumerate(label_cols)]
     select_cols = ", ".join(
         f"TRIM({_safe_column(c)}::text) AS {alias}" for c, alias in col_aliases
@@ -101,7 +102,8 @@ def polygon_label_geojson(
     ]
     params: Dict[str, Any] = {}
     if scoped:
-        where_parts.append(mun_where_sql("", with_cvegeo=True))
+        with_cvegeo = data.get("mun_filter_cvegeo") is not False
+        where_parts.append(mun_where_sql("", with_cvegeo=with_cvegeo))
         params["cve"] = cve
 
     attr_f = parse_attribute_filter(data)

@@ -1,0 +1,369 @@
+{
+  "ok": true,
+  "status": "warn",
+  "ran_at": "2026-09-25T16:41:32+00:00",
+  "ran_by": "admin",
+  "include_preview": false,
+  "seconds": 1.71,
+  "engine": [
+    {
+      "key": "engine",
+      "label": "Motor de cartografía",
+      "status": "ok",
+      "detail": "v1.12.80 · fase P9"
+    },
+    {
+      "key": "cartography_db",
+      "label": "BD GroSIG_Cartography",
+      "status": "ok",
+      "detail": "GroSIG_Cartography"
+    },
+    {
+      "key": "amigo_fdw",
+      "label": "Conexión AMIGO (CORE + entidad) para «Actualizar»",
+      "status": "ok",
+      "detail": "lista"
+    }
+  ],
+  "products": [
+    {
+      "product_key": "atlas_municipal",
+      "name": "Atlas municipal (multipágina)",
+      "status": "ok",
+      "templates": [
+        {
+          "template_id": "atlas_municipal",
+          "active_version": 0,
+          "fingerprint": "d7d91ded81d0",
+          "checks": [
+            {
+              "key": "valid",
+              "label": "Plantilla publicada válida",
+              "status": "ok",
+              "detail": "válida"
+            },
+            {
+              "key": "visor_load",
+              "label": "Carga para el Visor",
+              "status": "ok",
+              "detail": "se carga igual que en producción"
+            },
+            {
+              "key": "aligned",
+              "label": "Visor alineado con la última publicación",
+              "status": "ok",
+              "detail": "sin publicaciones desde Studio (plantilla base)"
+            },
+            {
+              "key": "draft",
+              "label": "Draft pendiente",
+              "status": "ok",
+              "detail": "sin draft"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "product_key": "condensado_estatal",
+      "name": "Condensado / croquis estatal",
+      "status": "ok",
+      "templates": [
+        {
+          "template_id": "condensado_estatal",
+          "active_version": 0,
+          "fingerprint": "6186aeb3f9ec",
+          "checks": [
+            {
+              "key": "valid",
+              "label": "Plantilla publicada válida",
+              "status": "ok",
+              "detail": "válida"
+            },
+            {
+              "key": "visor_load",
+              "label": "Carga para el Visor",
+              "status": "ok",
+              "detail": "se carga igual que en producción"
+            },
+            {
+              "key": "aligned",
+              "label": "Visor alineado con la última publicación",
+              "status": "ok",
+              "detail": "sin publicaciones desde Studio (plantilla base)"
+            },
+            {
+              "key": "panel_symbology",
+              "label": "Simbología del panel coherente con el mapa",
+              "status": "ok",
+              "detail": "1 observación(es) informativa(s)",
+              "issues": [
+                {
+                  "level": "info",
+                  "msg": "la capa «Municipio (etiqueta)» (municipios) sale en el mapa y no tiene fila en la simbología",
+                  "section": null,
+                  "row": null,
+                  "label": "",
+                  "layer": "municipios"
+                }
+              ]
+            },
+            {
+              "key": "draft",
+              "label": "Draft pendiente",
+              "status": "ok",
+              "detail": "sin draft"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "product_key": "croquis_municipal",
+      "name": "Croquis municipal Atlas (carta)",
+      "status": "ok",
+      "templates": [
+        {
+          "template_id": "croquis_municipal",
+          "active_version": 0,
+          "fingerprint": "71ade7a505dc",
+          "checks": [
+            {
+              "key": "valid",
+              "label": "Plantilla publicada válida",
+              "status": "ok",
+              "detail": "válida"
+            },
+            {
+              "key": "visor_load",
+              "label": "Carga para el Visor",
+              "status": "ok",
+              "detail": "se carga igual que en producción"
+            },
+            {
+              "key": "aligned",
+              "label": "Visor alineado con la última publicación",
+              "status": "ok",
+              "detail": "sin publicaciones desde Studio (plantilla base)"
+            },
+            {
+              "key": "draft",
+              "label": "Draft pendiente",
+              "status": "ok",
+              "detail": "sin draft"
+            }
+          ]
+        },
+        {
+          "template_id": "croquis_map_focus",
+          "active_version": 0,
+          "fingerprint": "4577b320bba3",
+          "checks": [
+            {
+              "key": "valid",
+              "label": "Plantilla publicada válida",
+              "status": "ok",
+              "detail": "válida"
+            },
+            {
+              "key": "visor_load",
+              "label": "Carga para el Visor",
+              "status": "ok",
+              "detail": "se carga igual que en producción"
+            },
+            {
+              "key": "aligned",
+              "label": "Visor alineado con la última publicación",
+              "status": "ok",
+              "detail": "sin publicaciones desde Studio (plantilla base)"
+            },
+            {
+              "key": "draft",
+              "label": "Draft pendiente",
+              "status": "ok",
+              "detail": "sin draft"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "product_key": "grosig_croquis_municipal",
+      "name": "Croquis municipal GroSIG (plotter)",
+      "status": "warn",
+      "templates": [
+        {
+          "template_id": "grosig_croquis_municipal",
+          "active_version": 0,
+          "fingerprint": "ce24147d7ba0",
+          "checks": [
+            {
+              "key": "valid",
+              "label": "Plantilla publicada válida",
+              "status": "ok",
+              "detail": "válida"
+            },
+            {
+              "key": "visor_load",
+              "label": "Carga para el Visor",
+              "status": "ok",
+              "detail": "se carga igual que en producción"
+            },
+            {
+              "key": "aligned",
+              "label": "Visor alineado con la última publicación",
+              "status": "ok",
+              "detail": "sin publicaciones desde Studio (plantilla base)"
+            },
+            {
+              "key": "panel_symbology",
+              "label": "Simbología del panel coherente con el mapa",
+              "status": "ok",
+              "detail": "4 observación(es) informativa(s)",
+              "issues": [
+                {
+                  "level": "info",
+                  "msg": "en el mapa es carretera doble; la muestra es línea",
+                  "section": 0,
+                  "row": 0,
+                  "label": "Carretera",
+                  "layer": "carreteras_doble"
+                },
+                {
+                  "level": "info",
+                  "msg": "en el mapa es vía férrea (durmientes); no hay muestra equivalente",
+                  "section": 0,
+                  "row": 3,
+                  "label": "Ferrocarril",
+                  "layer": "via_ferrea"
+                },
+                {
+                  "level": "info",
+                  "msg": "la capa «Carretera» (carreteras_otra) sale en el mapa y no tiene fila en la simbología",
+                  "section": null,
+                  "row": null,
+                  "label": "",
+                  "layer": "carreteras_otra"
+                },
+                {
+                  "level": "info",
+                  "msg": "la capa «Aeropuerto» (aeropuertos) sale en el mapa y no tiene fila en la simbología",
+                  "section": null,
+                  "row": null,
+                  "label": "",
+                  "layer": "aeropuertos"
+                }
+              ]
+            },
+            {
+              "key": "draft",
+              "label": "Draft pendiente",
+              "status": "warn",
+              "detail": "hay cambios sin publicar (desde 2026-09-25T16:41:15+00:00)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "product_key": "plano_localidad",
+      "name": "Plano de localidad (urbana / rural)",
+      "status": "ok",
+      "templates": [
+        {
+          "template_id": "plano_localidad",
+          "active_version": 0,
+          "fingerprint": "886d1fbf9f94",
+          "checks": [
+            {
+              "key": "valid",
+              "label": "Plantilla publicada válida",
+              "status": "ok",
+              "detail": "válida"
+            },
+            {
+              "key": "visor_load",
+              "label": "Carga para el Visor",
+              "status": "ok",
+              "detail": "se carga igual que en producción"
+            },
+            {
+              "key": "aligned",
+              "label": "Visor alineado con la última publicación",
+              "status": "ok",
+              "detail": "sin publicaciones desde Studio (plantilla base)"
+            },
+            {
+              "key": "draft",
+              "label": "Draft pendiente",
+              "status": "ok",
+              "detail": "sin draft"
+            }
+          ]
+        },
+        {
+          "template_id": "plano_localidad_urbana",
+          "active_version": 0,
+          "fingerprint": "17521e1886e4",
+          "checks": [
+            {
+              "key": "valid",
+              "label": "Plantilla publicada válida",
+              "status": "ok",
+              "detail": "válida"
+            },
+            {
+              "key": "visor_load",
+              "label": "Carga para el Visor",
+              "status": "ok",
+              "detail": "se carga igual que en producción"
+            },
+            {
+              "key": "aligned",
+              "label": "Visor alineado con la última publicación",
+              "status": "ok",
+              "detail": "sin publicaciones desde Studio (plantilla base)"
+            },
+            {
+              "key": "draft",
+              "label": "Draft pendiente",
+              "status": "ok",
+              "detail": "sin draft"
+            }
+          ]
+        },
+        {
+          "template_id": "plano_localidad_rural",
+          "active_version": 0,
+          "fingerprint": "23d340a88468",
+          "checks": [
+            {
+              "key": "valid",
+              "label": "Plantilla publicada válida",
+              "status": "ok",
+              "detail": "válida"
+            },
+            {
+              "key": "visor_load",
+              "label": "Carga para el Visor",
+              "status": "ok",
+              "detail": "se carga igual que en producción"
+            },
+            {
+              "key": "aligned",
+              "label": "Visor alineado con la última publicación",
+              "status": "ok",
+              "detail": "sin publicaciones desde Studio (plantilla base)"
+            },
+            {
+              "key": "draft",
+              "label": "Draft pendiente",
+              "status": "ok",
+              "detail": "sin draft"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

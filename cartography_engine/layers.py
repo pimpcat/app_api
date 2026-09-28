@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Union
 
@@ -71,6 +72,8 @@ ALLOWED_LAYER_TABLES = frozenset(
 )
 
 CARTOGRAPHY_SCHEMAS = frozenset({"mgn", "info50k", "marco", "aux"})
+# Schemas adicionales aceptados al registrar fuentes managed (misma BD cartography).
+CARTOGRAPHY_EXTRA_SCHEMAS = frozenset({"public", "custom"})
 
 # Columnas permitidas en filter.{col} además de cve_mun / cve_loc (plugin-safe).
 ALLOWED_ATTR_FILTER_COLUMNS = frozenset(
@@ -111,7 +114,7 @@ def parse_table_ref(table: str) -> tuple[Optional[str], str]:
 
 def is_cartography_table(table: str) -> bool:
     schema, _ = parse_table_ref(table)
-    return schema in CARTOGRAPHY_SCHEMAS
+    return schema in CARTOGRAPHY_SCHEMAS or schema in CARTOGRAPHY_EXTRA_SCHEMAS
 
 
 @dataclass(frozen=True)
@@ -151,6 +154,15 @@ class LayerDef:
     attr_excludes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     label_along: bool = False  # texto paralelo a la línea (SIL / vialidades)
     label_case: str = ""  # "" | "title" | "proper" — nombres propios
+    label_underline: bool = False
+    # Plantilla con tokens {campo} (p. ej. "{tipo} {nombre}" o "Río {nombre}")
+    label_template: str = ""
+    # Reglas: ((campo, op, valor, plantilla), ...) op ∈ eq | ne | contains; gana la 1.ª
+    label_rules: tuple[tuple[str, str, str, str], ...] = ()
+    # True = solo etiquetar entidades que cumplan alguna regla
+    label_rules_only: bool = False
+    # True = también lo que cae en el extent del mapa fuera del territorio foco
+    show_outside: bool = False
 
 @dataclass(frozen=True)
 class LegendItem:
@@ -212,7 +224,9 @@ def parse_layer_def(data: dict[str, Any], index: int = 0) -> LayerDef:
     table = str(data.get("table") or "").strip()
     if not table:
         raise ValueError(f"Capa {lid}: falta table")
-    if table not in ALLOWED_LAYER_TABLES:
+    from cartography_engine.data_source_registry import is_table_allowed
+
+    if not is_table_allowed(table):
         raise ValueError(f"Capa {lid}: tabla no permitida: {table}")
 
     filt = data.get("filter") if isinstance(data.get("filter"), dict) else {}
@@ -269,7 +283,15 @@ def parse_layer_def(data: dict[str, Any], index: int = 0) -> LayerDef:
     label_anchor = "auto"
     label_along = False
     label_case = ""
+    label_underline = False
+    label_template = ""
+    label_rules: tuple[tuple[str, str, str, str], ...] = ()
+    label_rules_only = False
     if labels.get("enabled", False) or labels.get("field"):
+        label_underline = bool(labels.get("underline", False))
+        label_template = str(labels.get("template") or "").strip()[:200]
+        label_rules = _parse_label_rules(labels.get("rules"))
+        label_rules_only = bool(labels.get("rules_only", False)) and bool(label_rules)
         label_field = str(labels.get("field") or "").strip() or None
         try:
             label_limit = max(1, min(int(labels.get("limit") or 40), 50000))
@@ -402,7 +424,67 @@ def parse_layer_def(data: dict[str, Any], index: int = 0) -> LayerDef:
         attr_excludes=tuple(attr_excludes),
         label_along=label_along,
         label_case=label_case,
+        label_underline=label_underline,
+        label_template=label_template,
+        label_rules=label_rules,
+        label_rules_only=label_rules_only,
+        show_outside=bool(data.get("show_outside", False)) and not lid.startswith("ctx_"),
     )
+
+
+_LABEL_TOKEN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]{0,62})\}")
+_LABEL_RULE_OPS = frozenset({"eq", "ne", "contains"})
+
+
+def label_template_fields(template: str) -> list[str]:
+    """Campos referenciados en una plantilla ``{campo}`` (orden de aparición, únicos)."""
+    out: list[str] = []
+    for m in _LABEL_TOKEN.finditer(str(template or "")):
+        f = m.group(1).lower()
+        if f not in out:
+            out.append(f)
+    return out
+
+
+def _parse_label_rules(raw: Any) -> tuple[tuple[str, str, str, str], ...]:
+    if not isinstance(raw, list):
+        return ()
+    rules: list[tuple[str, str, str, str]] = []
+    for r in raw[:20]:
+        if not isinstance(r, dict):
+            continue
+        field = str(r.get("field") or "").strip().lower()
+        if not re.match(r"^[a-z_][a-z0-9_]{0,62}$", field):
+            continue
+        op = str(r.get("op") or "eq").strip().lower()
+        if op not in _LABEL_RULE_OPS:
+            op = "eq"
+        value = str(r.get("value") if r.get("value") is not None else "").strip()[:120]
+        template = str(r.get("template") or "").strip()[:200]
+        rules.append((field, op, value, template))
+    return tuple(rules)
+
+
+def label_rule_matches(op: str, cell: Any, value: str) -> bool:
+    a = str(cell if cell is not None else "").strip().upper()
+    b = str(value or "").strip().upper()
+    if op == "contains":
+        return bool(b) and b in a
+    if op == "ne":
+        return a != b
+    return a == b
+
+
+def render_label_template(template: str, values: dict[str, Any]) -> str:
+    """Sustituye ``{campo}`` con valores (clave en minúsculas); colapsa espacios."""
+
+    def _sub(m: "re.Match[str]") -> str:
+        v = values.get(m.group(1).lower())
+        return str(v).strip() if v is not None else ""
+
+    text = _LABEL_TOKEN.sub(_sub, str(template or ""))
+    lines = [" ".join(ln.split()) for ln in text.replace("\\n", "\n").split("\n")]
+    return "\n".join(ln for ln in lines if ln).strip()
 
 
 def parse_layers_from_template(template: dict[str, Any]) -> list[LayerDef]:

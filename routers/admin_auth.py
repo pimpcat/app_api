@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field
 from amigo.login_instancias import list_login_instancias, resolve_login_instance
 from amigo.nodo_provision import ProvisionError
 from amigo.session_instance import instance_scope
-from amigo.settings import get_amigo_settings
 from auth.deps import require_admin_user
 from auth.jwt_tokens import create_access_token
 from auth.passwords import verify_password
@@ -75,8 +74,21 @@ def admin_login_instancias() -> Dict[str, Any]:
 @router.post("/login")
 def admin_login(body: LoginBody, request: Request) -> Dict[str, Any]:
     enforce_admin_login_rate_limit(request)
-    settings = get_amigo_settings()
-    cve_ent = (body.cve_ent or "").strip() or str(settings.get("default_ent") or "12")
+    cve_ent = (body.cve_ent or "").strip()
+    if not cve_ent:
+        from amigo.territory_resolver import normalize_cve_ent
+
+        try:
+            cve_ent = normalize_cve_ent(None)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "ok": False,
+                    "error": "CVE_ENT_REQUIRED",
+                    "message": str(exc),
+                },
+            ) from exc
     try:
         inst = resolve_login_instance(cve_ent)
     except ProvisionError as exc:

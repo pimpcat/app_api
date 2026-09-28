@@ -41,7 +41,7 @@ def amigo_config() -> dict[str, Any]:
     """
     settings = get_amigo_settings()
     mode = settings.get("deployment_mode") or "estatal"
-    default_ent = settings.get("default_ent") or "12"
+    default_ent = (settings.get("default_ent") or "").strip()
     payload: dict[str, Any] = {
         "ok": True,
         "deployment_mode": mode,
@@ -54,10 +54,23 @@ def amigo_config() -> dict[str, Any]:
         "basemap_mbtiles": "mexico",
     }
     try:
+        from amigo.martin.instances import martin_source_prefix_by_ent
+
+        payload["martin_source_prefix_by_ent"] = martin_source_prefix_by_ent()
+    except Exception:
+        payload["martin_source_prefix_by_ent"] = {}
+    try:
         from amigo.catalog_package import resolve_package
 
-        pkg = resolve_package(cve_ent=default_ent)
-        payload["catalog_package"] = pkg.public_dict()
+        if default_ent:
+            pkg = resolve_package(cve_ent=default_ent)
+            payload["catalog_package"] = pkg.public_dict()
+        else:
+            payload["catalog_package"] = {
+                "ok": True,
+                "deferred": True,
+                "message": "Sin AMIGO_DEFAULT_ENT; elija cve_ent",
+            }
     except Exception as exc:
         payload["catalog_package"] = {"ok": False, "error": str(exc)[:200]}
     return payload
@@ -99,31 +112,37 @@ def amigo_health() -> dict[str, Any]:
     try:
         core = CoreRepository()
         payload["core"] = core.ping()
-        # Smoke resolver estatal por defecto
-        resolver = TerritoryResolver()
-        ctx = resolver.resolve(settings.get("default_ent"), None)
-        payload["resolve_default"] = ctx.public_dict()
-        # Verificar que el DSN del connection_key abre
-        mgr = get_connection_manager()
-        if ctx.connection_key:
-            with mgr.instance_connection(ctx.connection_key) as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT current_database() AS db")
-                    payload["instance"] = {
-                        "ok": True,
-                        "database": (cur.fetchone() or {}).get("db"),
-                        "connection_key": ctx.connection_key,
-                    }
-        payload["ok"] = True
-        try:
-            from amigo.catalog_package import resolve_package
+        # Smoke: solo si hay AMIGO_DEFAULT_ENT (estatal o seed nacional).
+        smoke_ent = (settings.get("default_ent") or "").strip()
+        if smoke_ent:
+            resolver = TerritoryResolver()
+            ctx = resolver.resolve(smoke_ent, None)
+            payload["resolve_default"] = ctx.public_dict()
+            mgr = get_connection_manager()
+            if ctx.connection_key:
+                with mgr.instance_connection(ctx.connection_key) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT current_database() AS db")
+                        payload["instance"] = {
+                            "ok": True,
+                            "database": (cur.fetchone() or {}).get("db"),
+                            "connection_key": ctx.connection_key,
+                        }
+            try:
+                from amigo.catalog_package import resolve_package
 
-            payload["catalog_package"] = resolve_package(
-                connection_key=ctx.connection_key,
-                cve_ent=settings.get("default_ent"),
-            ).public_dict()
-        except Exception as pkg_exc:
-            payload["catalog_package_error"] = str(pkg_exc)[:200]
+                payload["catalog_package"] = resolve_package(
+                    connection_key=ctx.connection_key,
+                    cve_ent=smoke_ent,
+                ).public_dict()
+            except Exception as pkg_exc:
+                payload["catalog_package_error"] = str(pkg_exc)[:200]
+        else:
+            payload["resolve_default"] = {
+                "deferred": True,
+                "message": "Sin AMIGO_DEFAULT_ENT (modo nacional sin seed)",
+            }
+        payload["ok"] = True
     except Exception as exc:
         payload["ok"] = False
         payload["error"] = str(exc)[:320]
@@ -207,8 +226,9 @@ def amigo_municipio_extent(
     ``cve_ent`` opcional: si falta, usa AMIGO_DEFAULT_ENT.
     """
     try:
-        settings = get_amigo_settings()
-        ent = (cve_ent or settings.get("default_ent") or "12").strip().zfill(2)[-2:]
+        from amigo.territory_resolver import normalize_cve_ent
+
+        ent = normalize_cve_ent(cve_ent)
         mun = "".join(ch for ch in str(cve_mun) if ch.isdigit()).zfill(3)[-3:]
         if len(mun) != 3:
             raise ValueError("INVALID_CVE_MUN")
@@ -236,9 +256,9 @@ def amigo_catalog_package(
     """
     try:
         from amigo.catalog_package import resolve_package
+        from amigo.territory_resolver import normalize_cve_ent
 
-        settings = get_amigo_settings()
-        ent = (cve_ent or settings.get("default_ent") or "12").strip()
+        ent = normalize_cve_ent(cve_ent)
         pkg = resolve_package(cve_ent=ent)
         return {"ok": True, "catalog_package": pkg.public_dict()}
     except Exception as exc:
@@ -495,3 +515,42 @@ def amigo_admin_mold_spec(template_id: str, _user: dict = Depends(require_admin_
             },
         )
     return {"ok": True, "template_id": template_id, "spec": spec}
+
+
+@router.post("/api/amigo/martin/bootstrap")
+def amigo_martin_bootstrap(
+    apply_grants: bool = Query(True),
+    _user: dict = Depends(require_admin_user),
+):
+    """Regenera martin.yaml desde allow-list + GRANTs grosig_martin (admin)."""
+    from amigo.martin.publisher import regenerate_martin_config
+
+    try:
+        meta = regenerate_martin_config(apply_grants=apply_grants)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"ok": False, "error": "MARTIN_BOOTSTRAP_FAILED", "message": str(exc)},
+        ) from exc
+    return {"ok": True, **meta}
+
+
+@router.get("/api/amigo/martin/catalog-meta")
+def amigo_martin_catalog_meta(_user: dict = Depends(require_admin_user)):
+    """Metadatos del último bootstrap (config/martin/generated_meta.json)."""
+    from pathlib import Path
+
+    from amigo.martin.settings import table_properties_path
+
+    meta_path = Path(table_properties_path()).parent / "generated_meta.json"
+    if not meta_path.is_file():
+        return {"ok": True, "meta": None}
+    import json
+
+    try:
+        return {"ok": True, "meta": json.loads(meta_path.read_text(encoding="utf-8"))}
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"ok": False, "error": "META_READ_FAILED", "message": str(exc)},
+        ) from exc

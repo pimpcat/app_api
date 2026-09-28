@@ -31,8 +31,15 @@ from cartography_engine.symbols.legal_texts import (
     resolve_fecha_actualizacion,
 )
 from cartography_engine.geopdf import GeoViewport, tag_pdf
-from cartography_engine.layouts import LayoutSpec, parse_layout_spec, resolve_layout_spec
+from cartography_engine.layouts import (
+    PAPER_LABELS,
+    LayoutSpec,
+    parse_layout_spec,
+    resolve_layout_spec,
+)
 from cartography_engine.layouts import build_layout as build_layout_from_spec
+from cartography_engine.label_placement_v2 import label_engine_from_template
+from cartography_engine.pdf.locality_inset import inset_options, street_core
 from cartography_engine.layers import (
     legend_items_from_layers,
     legend_items_from_template,
@@ -56,7 +63,9 @@ from cartography_engine.plu_multipage import (
     PLU_DETAIL_VIAL_SIZE,
     PLU_MAX_PAGES,
     clip_layers_to_bounds,
+    detail_label_sizes,
     filter_features_to_bounds,
+    index_paper,
     parse_assembly_package_param,
     parse_multipage_param,
     plan_plu_tile_grid,
@@ -77,6 +86,8 @@ def health_payload() -> dict[str, Any]:
     """
     from database import cartography_db_status
     from cartography_engine.branding import branding_updated_at_iso, resolve_logo_paths
+    from cartography_engine.product_registry import registry_public_payload
+    from cartography_engine.template_schema_v1 import SCHEMA_VERSION
 
     carto = cartography_db_status()
     templates = list_template_ids()
@@ -99,12 +110,68 @@ def health_payload() -> dict[str, Any]:
         "grosig_condensado",
         "grosig_croquis",
         "sip_icons",
+        "template_schema_v1",
+        "product_registry_runtime",
+        "product_draft_store",
+        "cartography_studio_mvp",
+        "engine_contracts_p4",
+        "render_metrics",
+        "data_source_registry",
+        "instance_overrides",
+        "managed_datasources",
+        "custom_product_builder",
+        "layout_strip_geometry",
+        "studio_strip_ux",
+        "strip_compose_columns",
+        "side_panel_compose",
     ]
+    try:
+        from cartography_engine.cartography_data_ops import is_data_ops_enabled
+
+        if is_data_ops_enabled():
+            caps.append("cartography_data_ops")
+    except Exception:
+        pass
+    caps.extend(["product_diff", "studio_checklist", "branding_profiles", "layer_show_outside"])
+    caps.extend(["logo_gallery", "logo_processing", "panel_symbology_edit", "panel_symbology_link", "panel_symbology_check"])
+    caps.extend(["strip_symbology_edit", "strip_symbology_link", "strip_symbology_check"])
+    caps.extend(["label_placement_v2", "locality_inset"])
+    registry = registry_public_payload()
+    from cartography_engine.data_source_registry import (
+        REGISTRY_VERSION as DS_REGISTRY_VERSION,
+    )
+    from cartography_engine.data_source_registry import registry_public_payload as ds_payload
+    from cartography_engine.engine_contracts import CONTRACTS_VERSION, contracts_public_payload
+    from cartography_engine.render_metrics import metrics_public_payload
+
+    contracts = contracts_public_payload()
+    metrics = metrics_public_payload()
+    datasources = ds_payload()
     return {
         "engine": ENGINE_NAME,
         "version": __version__,
         "enabled": True,
         "status": status,
+        "schema_version": SCHEMA_VERSION,
+        "contracts_version": CONTRACTS_VERSION,
+        "datasource_registry_version": DS_REGISTRY_VERSION,
+        "registry_phase": registry.get("registry_phase") or "P9",
+        "official_products": registry.get("products") or [],
+        "contracts": {
+            "symbol_types": contracts["symbol"]["types"],
+            "label_formats": contracts["label"]["formats"],
+            "layout_presets": contracts["layout"]["presets"],
+        },
+        "metrics": {
+            "avg_total_ms_by_product": metrics.get("avg_total_ms_by_product") or {},
+            "recent_count": metrics.get("recent_count") or 0,
+        },
+        "datasources": {
+            "allowlist_mode": datasources.get("allowlist_mode"),
+            "sources_count": datasources.get("sources_count"),
+            "backends": datasources.get("backends"),
+            "instance_overrides": datasources.get("instance_overrides"),
+        },
         "templates": templates,
         "templates_count": len(templates),
         "logos_count": len(logos),
@@ -157,6 +224,9 @@ def _emit(
                 "condensado_panel_content",
                 "sip_features",
                 "cd_features",
+                "label_engine",
+                "inset_focus",
+                "inset_options",
             )
         }
         data = render_svg(**svg_kwargs)
@@ -218,6 +288,120 @@ def _maybe_geopdf_footer(footer: str, fmt: str) -> str:
     return f"{footer} · GeoPDF"
 
 
+OUTSIDE_LAYER_PREFIX = "out_"
+
+
+def _merge_outside_focus(
+    layer_defs: Sequence[Any],
+    layers: Sequence[Any],
+    labels: Sequence[dict[str, Any]],
+    *,
+    bounds: tuple[float, float, float, float],
+    map_frame: Any,
+    focus_geom: Any,
+    exclude_cve_mun: Optional[str] = None,
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Capas con ``show_outside``: añade lo que cae en el extent visible fuera del foco.
+
+    La copia fuera del foco se dibuja justo debajo de la capa original, con el mismo
+    símbolo, sin entrada de leyenda y con id ``out_<id>`` (no dispara lógica por id).
+    Sin capas marcadas devuelve ``layers``/``labels`` intactos.
+    """
+    from dataclasses import replace as dc_replace
+
+    from cartography_engine.layers import LayerData
+
+    ids = {str(getattr(L, "id", "") or "") for L in layer_defs}
+    wanted = [
+        L
+        for L in layer_defs
+        if getattr(L, "show_outside", False)
+        and f"ctx_{L.id}" not in ids
+        and (getattr(L, "draw", True) or L.label_field)
+    ]
+    if (
+        not wanted
+        or focus_geom is None
+        or getattr(focus_geom, "is_empty", True)
+        or not bounds
+        or len(bounds) != 4
+    ):
+        return list(layers), list(labels)
+
+    query_bounds = tuple(bounds)
+    if map_frame is not None:
+        try:
+            query_bounds = expand_bounds_to_frame_aspect(query_bounds, map_frame)
+        except Exception:
+            query_bounds = tuple(bounds)
+
+    outside_defs = [
+        dc_replace(
+            L,
+            filter_cve_mun=False,
+            filter_cve_loc=False,
+            clip_to_municipio=False,
+            clip_to_localidad=False,
+            show_in_legend=False,
+        )
+        for L in wanted
+    ]
+    exclude = str(exclude_cve_mun or "").strip() or None
+    by_id: dict[str, Any] = {}
+    try:
+        fetched = fetch_layers_in_bbox(
+            [L for L in outside_defs if getattr(L, "draw", True)],
+            bbox=query_bounds,
+            focus_geom=focus_geom,
+            exclude_cve_mun=exclude,
+        )
+    except Exception:
+        log.exception("show_outside: capas fuera del foco fallaron")
+        fetched = []
+    for data in fetched:
+        geom = getattr(data, "geometry", None)
+        if geom is None or getattr(geom, "is_empty", True):
+            continue
+        d = data.definition
+        by_id[str(d.id)] = LayerData(
+            definition=dc_replace(d, id=f"{OUTSIDE_LAYER_PREFIX}{d.id}"),
+            geometry=geom,
+            feature_count=int(getattr(data, "feature_count", 0) or 0),
+        )
+
+    out_layers: list[Any] = []
+    for data in layers:
+        lid = str(getattr(getattr(data, "definition", None), "id", "") or "")
+        extra = by_id.pop(lid, None)
+        if extra is not None:
+            out_layers.append(extra)
+        out_layers.append(data)
+    out_layers = list(by_id.values()) + out_layers
+
+    out_labels = list(labels)
+    label_defs = [L for L in outside_defs if L.label_field]
+    if label_defs:
+        try:
+            extra_labels = fetch_labels_in_bbox(
+                label_defs,
+                bbox=query_bounds,
+                focus_geom=focus_geom,
+                exclude_cve_mun=exclude,
+            )
+        except Exception:
+            log.exception("show_outside: etiquetas fuera del foco fallaron")
+            extra_labels = []
+        for lab in extra_labels or []:
+            g = lab.get("geometry")
+            try:
+                if g is not None and focus_geom.contains(g.representative_point()):
+                    continue
+            except Exception:
+                pass
+            out_labels.append(lab)
+    return out_layers, out_labels
+
+
 def _croquis_page_payload(
     *,
     template: dict[str, Any],
@@ -238,13 +422,17 @@ def _croquis_page_payload(
         legend_items=len(legend),
         spec=spec,
     )
+    cve_ent = str((params or {}).get("cve_ent") or "").strip() or None
 
     layers = fetch_template_layers(
         layer_defs,
         cve_mun=feature.cve_mun,
         clip_geom=feature.geometry,
+        cve_ent=cve_ent,
     )
-    labels = fetch_template_labels(layer_defs, cve_mun=feature.cve_mun)
+    labels = fetch_template_labels(
+        layer_defs, cve_mun=feature.cve_mun, cve_ent=cve_ent
+    )
 
     minx, miny, maxx, maxy = feature.geometry.bounds
     for layer in layers:
@@ -253,6 +441,15 @@ def _croquis_page_payload(
             break
     bounds = padded_bounds(minx, miny, maxx, maxy, pad_ratio=0.08)
     scale = compute_map_scale(bounds, layout.map_frame)
+    layers, labels = _merge_outside_focus(
+        layer_defs,
+        layers,
+        labels,
+        bounds=bounds,
+        map_frame=layout.map_frame,
+        focus_geom=feature.geometry,
+        exclude_cve_mun=feature.cve_mun,
+    )
 
     title_tpl = str(template.get(title_key) or template.get("title") or "Croquis municipal — {nomgeo}")
     title = title_tpl.format(nomgeo=feature.nomgeo, cve_mun=feature.cve_mun)
@@ -458,13 +655,49 @@ def _generate_atlas_municipal(
     return data, f"atlas_municipal_{n}mun.pdf", "application/pdf"
 
 
-def generate_map(request: GenerateMapRequest) -> tuple[bytes, str, str]:
+def generate_map(
+    request: GenerateMapRequest,
+    *,
+    template_override: Optional[dict[str, Any]] = None,
+) -> tuple[bytes, str, str]:
     """
     Genera PDF, SVG o GeoPDF vectorial.
     Returns: (bytes, filename, media_type)
+
+    P1: product_key y params pasan por Product Registry; despacho if/elif intacto.
+    P2: template_override usa un draft en memoria (preview) sin tocar active en disco.
     """
-    template = load_template(request.template_id)
-    product = str(template.get("product") or template.get("id") or request.template_id)
+    from cartography_engine.product_registry import (
+        ensure_product_dispatchable,
+        resolve_product_key,
+        validate_product_params,
+    )
+
+    if template_override is not None:
+        if not isinstance(template_override, dict):
+            raise CartographyError("INVALID_TEMPLATE", "template_override debe ser objeto")
+        template = dict(template_override)
+        template.setdefault("id", request.template_id)
+        from cartography_engine.template_schema_v1 import validate_template_v1
+
+        report = validate_template_v1(
+            template,
+            template_id=str(template.get("id") or request.template_id),
+            strict_official=False,
+        )
+        if not report.ok:
+            msg = "; ".join(i.message for i in report.issues if i.level == "error")
+            raise CartographyError(
+                "TEMPLATE_SCHEMA_INVALID",
+                f"Plantilla override inválida: {msg}",
+                status_code=400,
+            )
+    else:
+        template = load_template(request.template_id)
+
+    product = resolve_product_key(request.template_id, template)
+    ensure_product_dispatchable(product)
+    validate_product_params(product, request.params)
     fmt = (request.format or "pdf").lower()
     if fmt not in ("pdf", "svg", "geopdf"):
         raise CartographyError("INVALID_FORMAT", "format debe ser pdf, svg o geopdf")
@@ -561,9 +794,21 @@ def _locality_is_urban(ambito: str) -> bool:
     return True
 
 
-def _resolve_plano_localidad_template(feature) -> dict[str, Any]:
-    """Router PLR/PLU: rural congelado vs urbano fino."""
-    if _locality_is_urban(getattr(feature, "ambito", "")):
+def _resolve_plano_localidad_template(
+    feature, current: Optional[dict[str, Any]] = None
+) -> dict[str, Any]:
+    """Router PLR/PLU: rural congelado vs urbano fino.
+
+    Si ``current`` ya es la plantilla del ámbito (p. ej. draft en preview), se respeta.
+    """
+    want = (
+        "plano_localidad_urbana"
+        if _locality_is_urban(getattr(feature, "ambito", ""))
+        else "plano_localidad_rural"
+    )
+    if isinstance(current, dict) and str(current.get("id") or "").strip() == want:
+        return current
+    if want == "plano_localidad_urbana":
         return load_template("plano_localidad_urbana")
     return load_template("plano_localidad_rural")
 
@@ -589,7 +834,7 @@ def _generate_plano_localidad(
         )
 
     feature = fetch_locality(cve_mun=cve_mun, cve_loc=cve_loc, cve_ent=cve_ent)
-    template = _resolve_plano_localidad_template(feature)
+    template = _resolve_plano_localidad_template(feature, template)
     layer_defs = parse_layers_from_template(template)
     legend = legend_items_from_layers(layer_defs)
     spec = _layout_spec_for_request(template, request, params)
@@ -603,11 +848,12 @@ def _generate_plano_localidad(
         cve_mun=feature.cve_mun,
         cve_loc=feature.cve_loc,
         clip_geom=feature.geometry,
+        cve_ent=cve_ent,
     )
     t_layers = time.perf_counter() - t_fetch0
     t_lab0 = time.perf_counter()
     labels = fetch_template_labels(
-        layer_defs, cve_mun=feature.cve_mun, cve_loc=feature.cve_loc
+        layer_defs, cve_mun=feature.cve_mun, cve_loc=feature.cve_loc, cve_ent=cve_ent
     )
     sip_features = fetch_sip_points(
         cve_mun=feature.cve_mun, cve_loc=feature.cve_loc, limit=2500
@@ -631,6 +877,7 @@ def _generate_plano_localidad(
     pe_geom = None
     mza_geom = None
     cd_geom = None
+    ejes_geom = None
     # Encuadre = SOLO localidad + PE (no abrir zoom por colindantes).
     # Las AGEB rurales que caigan dentro del marco se dibujan; las demás quedan fuera.
     for ld in layers:
@@ -644,6 +891,8 @@ def _generate_plano_localidad(
             mza_geom = geom
         elif lid == "cd":
             cd_geom = geom
+        elif lid == "ejes":
+            ejes_geom = geom
         if lid == "pe":
             try:
                 if not geom.is_empty:
@@ -702,6 +951,16 @@ def _generate_plano_localidad(
     # PLU (urbano): conservar TODAS las etiquetas AGEB del datasource.
     if not _locality_is_urban(feature.ambito):
         labels = [lab for lab in labels if str(lab.get("layer_id") or "") != "ageb"]
+        own = format_ageb_clave(ageb_clave or "") or str(ageb_clave or "")
+        if own:
+            labels = [
+                lab
+                for lab in labels
+                if not (
+                    str(lab.get("layer_id") or "") == "colindantes"
+                    and (format_ageb_clave(str(lab.get("text") or "")) or str(lab.get("text") or "")) == own
+                )
+            ]
         if ageb_clave:
             pt = ageb_label_point(pe_geom, mza_geom, feature.geometry)
             if pt is not None:
@@ -766,6 +1025,20 @@ def _generate_plano_localidad(
     if not cd_features and cd_geom is not None:
         cd_features = cd_features_from_geometry(cd_geom)
     labels = [lab for lab in labels if str(lab.get("layer_id") or "") != "cd"]
+
+    loc_focus = None
+    for cand in (index_loc, feature.geometry):
+        if cand is not None and "Polygon" in str(getattr(cand, "geom_type", "")):
+            loc_focus = cand
+            break
+    layers, labels = _merge_outside_focus(
+        layer_defs,
+        layers,
+        labels,
+        bounds=bounds,
+        map_frame=layout.map_frame,
+        focus_geom=loc_focus,
+    )
 
     is_urban = _locality_is_urban(feature.ambito)
     if parse_multipage_param(params) and not is_urban:
@@ -837,6 +1110,26 @@ def _generate_plano_localidad(
         sip_features=sip_features,
         cd_features=cd_features,
     )
+    label_engine = label_engine_from_template(template)
+    if label_engine != "v1":
+        kwargs["label_engine"] = label_engine
+    inset_opts = inset_options(template)
+    loc_poly = next(
+        (
+            g
+            for g in (index_loc, feature.geometry, mza_geom)
+            if g is not None and "Polygon" in str(getattr(g, "geom_type", ""))
+        ),
+        None,
+    )
+    inset_focus = street_core(ejes_geom, loc_poly) if inset_opts else None
+    if inset_focus is None:
+        inset_focus = loc_poly
+    if inset_opts and inset_focus is not None:
+        kwargs["inset_focus"] = inset_focus
+        kwargs["inset_options"] = inset_opts
+    elif inset_opts:
+        log.info("locality_inset: sin zona a ampliar (ni calles ni polígono de localidad)")
     base = f"plano_localidad_{feature.cve_mun}_{feature.cve_loc}"
     geoviewports = None
     if fmt == "geopdf":
@@ -851,17 +1144,23 @@ def _generate_plano_localidad(
     t_ren0 = time.perf_counter()
     out = _emit(fmt, kwargs, base, geoviewports=geoviewports)
     t_render = time.perf_counter() - t_ren0
-    log.info(
-        "plano %s-%s: layers=%.1fs labels=%.1fs render=%.1fs total=%.1fs feats=%s labs=%s bytes=%s",
-        feature.cve_mun,
-        feature.cve_loc,
-        t_layers,
-        t_labels,
-        t_render,
-        time.perf_counter() - t0,
-        sum(int(getattr(L, "feature_count", 0) or 0) for L in layers),
-        len(labels or []),
-        len(out[0]),
+    from cartography_engine.render_metrics import record_render
+
+    feats = sum(int(getattr(L, "feature_count", 0) or 0) for L in layers)
+    labs = len(labels or [])
+    total_s = time.perf_counter() - t0
+    record_render(
+        product_key="plano_localidad",
+        template_id=str(template.get("id") or "plano_localidad"),
+        format=fmt,
+        layers_s=t_layers,
+        labels_s=t_labels,
+        render_s=t_render,
+        total_s=total_s,
+        feature_count=feats,
+        label_count=labs,
+        output_bytes=len(out[0]),
+        log_prefix=f"plano {feature.cve_mun}-{feature.cve_loc}",
     )
     return out
 
@@ -906,6 +1205,8 @@ def _emit_plu_multipage(
     target_scale = float(template.get("detail_scale") or PLU_DETAIL_SCALE)
     max_pages = int(template.get("max_map_pages") or PLU_MAX_PAGES)
     max_pages = max(1, min(max_pages, PLU_MAX_PAGES))
+    label_sizes = detail_label_sizes(template)
+    idx_paper = index_paper(template)
 
     # Grilla sobre la localidad (no PE): menos cartas vacías / zoom más cercano.
     mask = index_loc if index_loc is not None else feature.geometry
@@ -971,7 +1272,7 @@ def _emit_plu_multipage(
         asm_spec = parse_layout_spec(
             {
                 "preset": "grosig_localidad",
-                "paper": "plotter_90x120",
+                "paper": idx_paper,
                 "orientation": "landscape",
                 "strip_ratio": 0.08,
             }
@@ -998,7 +1299,7 @@ def _emit_plu_multipage(
         asm_scale = compute_map_scale(asm_bounds, asm_layout.map_frame)
         asm_title = f"{title} — ÍNDICE DE ARMADO ({n} CARTAS)"
         asm_footer = _maybe_geopdf_footer(
-            f"{footer} · índice plotter 90×120 · {n} cartas", fmt
+            f"{footer} · índice {PAPER_LABELS.get(idx_paper, idx_paper)} · {n} cartas", fmt
         )
         asm_strip = StripContent(
             titulo=asm_title,
@@ -1106,13 +1407,13 @@ def _emit_plu_multipage(
             vialidad_labels_in_bounds(
                 vial_all,
                 tb,
-                size=PLU_DETAIL_VIAL_SIZE,
+                size=label_sizes["vialidad"],
                 max_labels=PLU_DETAIL_VIAL_MAX,
                 skip_ninguno=True,
                 text_mode="tipo_nom",
             )
         )
-        page_labels = style_plu_detail_page_labels(page_labels)
+        page_labels = style_plu_detail_page_labels(page_labels, label_sizes)
         map_pages.append(
             dict(
                 layout=layout,
@@ -1147,13 +1448,24 @@ def _emit_plu_multipage(
         map_pages=map_pages,
     )
     n_pages = len(map_pages)
+    from cartography_engine.render_metrics import record_render
+
+    total_s = time.perf_counter() - t0
+    record_render(
+        product_key="plano_localidad",
+        template_id=str(template.get("id") or "plano_localidad_urbana"),
+        format=fmt,
+        total_s=total_s,
+        output_bytes=len(data),
+        feature_count=n_pages,
+    )
     log.info(
         "PLU multipage %s-%s listo: %s págs%s, %.1fs, %.1f KB",
         feature.cve_mun,
         feature.cve_loc,
         n_pages,
         " (paquete)" if want_package else "",
-        time.perf_counter() - t0,
+        total_s,
         len(data) / 1024.0,
     )
     if want_package:
@@ -1189,13 +1501,14 @@ def _generate_condensado_estatal(
     # Python cara sobre multipolígonos estatales. Path exclusivo condensado.
     minx, miny, maxx, maxy = feature.geometry.bounds
     state_bbox = (float(minx), float(miny), float(maxx), float(maxy))
+    cve_ent = str((request.params or {}).get("cve_ent") or "").strip() or None
     t_fetch0 = time.perf_counter()
-    layers = fetch_template_layers(layer_defs, bbox=state_bbox)
+    layers = fetch_template_layers(layer_defs, bbox=state_bbox, cve_ent=cve_ent)
     layers = _condensado_ensure_localidades_area(layers, state_bbox)
     layers = _condensado_trim_municipio_along_estado(layers)
     t_layers = time.perf_counter() - t_fetch0
     t_lab0 = time.perf_counter()
-    labels = fetch_template_labels(layer_defs, bbox=state_bbox)
+    labels = fetch_template_labels(layer_defs, bbox=state_bbox, cve_ent=cve_ent)
     t_labels = time.perf_counter() - t_lab0
 
     bounds = padded_bounds(minx, miny, maxx, maxy, pad_ratio=0.04)
@@ -1242,16 +1555,23 @@ def _generate_condensado_estatal(
     t_ren0 = time.perf_counter()
     out = _emit(fmt, kwargs, "condensado_estatal", geoviewports=geoviewports)
     t_render = time.perf_counter() - t_ren0
-    log.info(
-        "condensado %s: layers=%.1fs labels=%.1fs render=%.1fs total=%.1fs feats=%s labs=%s bytes=%s",
-        feature.nomgeo,
-        t_layers,
-        t_labels,
-        t_render,
-        time.perf_counter() - t0,
-        sum(int(getattr(L, "feature_count", 0) or 0) for L in layers),
-        len(labels),
-        len(out[0]),
+    from cartography_engine.render_metrics import record_render
+
+    feats = sum(int(getattr(L, "feature_count", 0) or 0) for L in layers)
+    labs = len(labels)
+    total_s = time.perf_counter() - t0
+    record_render(
+        product_key="condensado_estatal",
+        template_id="condensado_estatal",
+        format=fmt,
+        layers_s=t_layers,
+        labels_s=t_labels,
+        render_s=t_render,
+        total_s=total_s,
+        feature_count=feats,
+        label_count=labs,
+        output_bytes=len(out[0]),
+        log_prefix=f"condensado {feature.nomgeo}",
     )
     by_fc = {
         str(getattr(getattr(L, "definition", None), "id", "") or ""): int(
@@ -1402,13 +1722,14 @@ def _generate_grosig_croquis(
     ctx_defs = [L for L in layer_defs if str(L.id or "").startswith("ctx_")]
     legend = legend_items_from_layers(focus_defs)
     spec = _layout_spec_for_request(template, request)
+    cve_ent = str((request.params or {}).get("cve_ent") or "").strip() or None
     # Forzar caja de panel aunque la leyenda dinámica venga vacía
     layout = build_page_layout(
         spec.paper, spec.orientation, legend_items=max(1, len(legend)), spec=spec
     )
     t_fetch0 = time.perf_counter()
     layers = fetch_template_layers(
-        focus_defs, cve_mun=feature.cve_mun, clip_geom=feature.geometry
+        focus_defs, cve_mun=feature.cve_mun, clip_geom=feature.geometry, cve_ent=cve_ent
     )
     layers = _croquis_ensure_localidades_area(
         layers, cve_mun=feature.cve_mun, clip_geom=feature.geometry
@@ -1444,7 +1765,7 @@ def _generate_grosig_croquis(
     t_layers = time.perf_counter() - t_fetch0
 
     t_lab0 = time.perf_counter()
-    labels = fetch_template_labels(focus_defs, cve_mun=feature.cve_mun)
+    labels = fetch_template_labels(focus_defs, cve_mun=feature.cve_mun, cve_ent=cve_ent)
     if ctx_defs:
         ctx_label_defs = [
             L
@@ -1489,6 +1810,16 @@ def _generate_grosig_croquis(
             empty,
             getattr(g, "geom_type", None) if g is not None else None,
         )
+
+    layers, labels = _merge_outside_focus(
+        focus_defs,
+        layers,
+        labels,
+        bounds=bounds,
+        map_frame=None,
+        focus_geom=feature.geometry,
+        exclude_cve_mun=feature.cve_mun,
+    )
 
     layers, labels = _croquis_drop_points_covered_by_areas(layers, labels)
     layers, labels = _croquis_mask_ageb_under_localidades(layers, labels)
@@ -1547,16 +1878,23 @@ def _generate_grosig_croquis(
     t_ren0 = time.perf_counter()
     out = _emit(fmt, kwargs, base, geoviewports=geoviewports)
     t_render = time.perf_counter() - t_ren0
-    log.info(
-        "croquis %s: layers=%.1fs labels=%.1fs render=%.1fs total=%.1fs feats=%s labs=%s bytes=%s",
-        feature.cve_mun,
-        t_layers,
-        t_labels,
-        t_render,
-        time.perf_counter() - t0,
-        sum(int(getattr(L, "feature_count", 0) or 0) for L in layers),
-        len(labels or []),
-        len(out[0]),
+    from cartography_engine.render_metrics import record_render
+
+    feats = sum(int(getattr(L, "feature_count", 0) or 0) for L in layers)
+    labs = len(labels or [])
+    total_s = time.perf_counter() - t0
+    record_render(
+        product_key="grosig_croquis_municipal",
+        template_id="grosig_croquis_municipal",
+        format=fmt,
+        layers_s=t_layers,
+        labels_s=t_labels,
+        render_s=t_render,
+        total_s=total_s,
+        feature_count=feats,
+        label_count=labs,
+        output_bytes=len(out[0]),
+        log_prefix=f"croquis {feature.cve_mun}",
     )
     return out
 

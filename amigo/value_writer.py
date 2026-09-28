@@ -7,14 +7,18 @@ from typing import Any, Optional, Sequence
 
 from amigo.connection_manager import get_connection_manager
 from amigo.mold_maps import mold_spec_for_template, resolve_metric_clave
-from amigo.settings import get_amigo_settings
+from amigo.session_instance import ent_from_connection_key, get_instance_key
 from amigo.territory_resolver import TerritoryResolver
 
 logger = logging.getLogger("amigo.value_writer")
 
 
 def _norm_ent(cve_ent: str) -> str:
-    return (cve_ent or "").strip().zfill(2)[-2:]
+    raw = (cve_ent or "").strip()
+    if not raw:
+        return ""
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    return digits.zfill(2)[-2:] if digits else ""
 
 
 def _lookup_periodo(cur, metrica_clave: str) -> str:
@@ -145,14 +149,39 @@ def _build_metric_map_from_mapped(
 def _connection_for_home(
     cve_ent: Optional[str], connection_key: Optional[str]
 ) -> tuple[str, str]:
-    settings = get_amigo_settings()
-    ent = _norm_ent(cve_ent or settings.get("default_ent") or "12")
-    resolver = TerritoryResolver()
-    ctx = resolver.resolve(ent, None)
-    ck = connection_key or ctx.connection_key
+    """Instancia destino vía TerritoryContext. Nunca AMIGO_DEFAULT_ENT."""
+    ck = str(connection_key or "").strip()
     if not ck:
-        raise LookupError(f"Sin connection_key para entidad {ent}")
-    return ent, ck
+        try:
+            ck = (get_instance_key() or "").strip()
+        except Exception:
+            ck = ""
+
+    ent = _norm_ent(cve_ent or "") or ent_from_connection_key(ck)
+    if not ent:
+        raise LookupError(
+            "REFRESH_HOME_ABORT: falta cve_ent; el writer no usa default_ent"
+        )
+
+    resolver = TerritoryResolver()
+    ctx = resolver.resolve_strict(ent)
+    resolved_ent = _norm_ent(ctx.cve_ent)
+    resolved_ck = str(ctx.connection_key or "").strip()
+    if resolved_ent != ent:
+        raise LookupError(
+            f"REFRESH_HOME_ABORT: request_ent={ent} != resolved_ent={resolved_ent or '?'}"
+        )
+    if not resolved_ck:
+        raise LookupError(f"REFRESH_HOME_ABORT: sin connection_key para entidad {ent}")
+    if ck and _norm_ck_writer(ck) != _norm_ck_writer(resolved_ck):
+        raise LookupError(
+            f"REFRESH_HOME_ABORT: connection_key={ck} != resuelto={resolved_ck}"
+        )
+    return resolved_ent, resolved_ck
+
+
+def _norm_ck_writer(ck: str) -> str:
+    return (ck or "").strip().upper().replace("_", "-")
 
 
 def write_valor_from_staging_rows(

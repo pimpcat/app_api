@@ -122,13 +122,13 @@ class CoreRepository:
     def country_bbox(self) -> Optional[dict[str, float]]:
         """Extent de todas las entidades (WGS84)."""
         sql = """
-            SELECT ST_XMin(g) AS west, ST_YMin(g) AS south,
-                   ST_XMax(g) AS east, ST_YMax(g) AS north
+            SELECT ST_XMin(env) AS west, ST_YMin(env) AS south,
+                   ST_XMax(env) AS east, ST_YMax(env) AS north
               FROM (
-                SELECT ST_Transform(ST_Extent(the_geom)::geometry, 4326) AS g
+                SELECT ST_Extent(ST_Transform(the_geom, 4326))::geometry AS env
                   FROM geo.c_ent
                  WHERE the_geom IS NOT NULL
-              ) AS s
+              ) AS q
         """
         with self._mgr.core_connection() as conn:
             with conn.cursor() as cur:

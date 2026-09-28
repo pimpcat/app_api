@@ -7,5 +7,5 @@ Autoría: Víctor Alfonso Jorge Navarro — para INEGI Coordinación Estatal Gue
 Ver /NOTICE y /LICENSE en la raíz del stack.
 """
 
-__version__ = "1.12.51"
+__version__ = "1.12.87"
 ENGINE_NAME = "grosig-cartography"

@@ -275,9 +275,13 @@ def build_indicator_compare(
         raise ValueError(f"Máximo {MAX_TERRITORIES} municipios en la comparación")
 
     from amigo.settings import get_amigo_settings
+    from amigo.territory_resolver import normalize_cve_ent
 
     settings = get_amigo_settings()
-    fallback_ent = _pad_ent(default_ent or settings.get("default_ent") or "12")
+    try:
+        fallback_ent = _pad_ent(default_ent) or normalize_cve_ent(None)
+    except Exception as exc:
+        raise ValueError(str(exc)) from exc
 
     # Normalizar + deduplicar por (ent, mun) conservando orden.
     seen: set[tuple[str, str]] = set()

@@ -140,10 +140,12 @@ def get_job(job_id: str) -> Optional[Dict[str, Any]]:
             report = json.loads(report)
         except json.JSONDecodeError:
             report = {}
+    report = report or {}
     return {
         "id": row["id"],
         "user_id": row.get("user_id"),
         "target_table": row["target_table"],
+        "table_label": history_table_label(row["target_table"], report),
         "staging_table": row.get("staging_table"),
         "status": row["status"],
         "report": report or {},
@@ -195,6 +197,30 @@ def _job_kind(report: Any) -> str:
     if k == "derived":
         return "derived"
     return "spatial"
+
+
+def history_table_label(
+    target_table: Optional[str],
+    report: Optional[Dict[str, Any]] = None,
+    kind: Optional[str] = None,
+) -> str:
+    """Nombre de tabla que ve el operador (no el alias interno del job)."""
+    tgt = str(target_table or "").strip()
+    k = (kind or _job_kind(report or {})).strip().lower()
+    if k == "indicator":
+        atlas_write = (report or {}).get("apply_summary", {}).get("atlas_write")
+        if atlas_write is True:
+            if tgt.lower() == "tab_nacional" or (report or {}).get("scope") == "nacional":
+                return "atlas.tab_nacional"
+            return "atlas.tab_municipal"
+        return "indicadores.valor"
+    if k == "derived":
+        if "." in tgt:
+            return tgt
+        return f"explorador.{tgt}" if tgt else "explorador.municipio_conteos"
+    if "." in tgt:
+        return tgt
+    return f"geo.{tgt}" if tgt else tgt
 
 
 def _job_summary(report: Dict[str, Any], kind: str, status: str) -> str:
@@ -324,6 +350,7 @@ def list_history_jobs(
                 "user_id": r.get("user_id"),
                 "username": r.get("username") or (f"user#{r['user_id']}" if r.get("user_id") else "—"),
                 "target_table": r["target_table"],
+                "table_label": history_table_label(r["target_table"], report, k),
                 "status": r["status"],
                 "kind": k,
                 "kind_label": kind_label,

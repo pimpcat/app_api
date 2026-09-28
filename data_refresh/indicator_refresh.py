@@ -180,6 +180,60 @@ def list_indicator_templates() -> List[Dict[str, Any]]:
         if nat_entry:
             out.append(nat_entry)
 
+    # Plantillas solo-panel Inicio (no hay vista de indicador; sí hay mold_maps).
+    seen = {str(t.get("id") or "") for t in out}
+    for tid, label, metrics in (
+        (
+            "home_kpi_viviendas",
+            "Inicio KPI — Viviendas (habitadas / totales)",
+            [
+                {
+                    "column": "vivpar_hab",
+                    "key": "vivpar_hab",
+                    "label": "Viviendas particulares habitadas",
+                    "in_database": True,
+                },
+                {
+                    "column": "tvivpar",
+                    "key": "tvivpar",
+                    "label": "Total viviendas particulares",
+                    "in_database": True,
+                },
+            ],
+        ),
+        (
+            "home_kpi_pobreza",
+            "Inicio KPI — Población en pobreza",
+            [
+                {
+                    "column": "pob_pobre",
+                    "key": "pob_pobre",
+                    "label": "Población en situación de pobreza",
+                    "in_database": True,
+                },
+            ],
+        ),
+    ):
+        if tid in seen:
+            continue
+        headers = ["cve_mun", "nom_mun"] + [m["column"] for m in metrics]
+        out.append(
+            {
+                "id": tid,
+                "indicator_id": tid,
+                "label": label,
+                "group_id": "home_kpi",
+                "subtitle": "Métricas del panel Inicio que no tienen vista de indicador",
+                "table": T_TAB_MUNICIPAL,
+                "target_table": T_TAB_MUNICIPAL,
+                "scope": "municipal",
+                "key_columns": ["cve_mun", "nom_mun"],
+                "metrics": metrics,
+                "csv_headers_hint": ";".join(headers),
+                "metrics_in_db": len(metrics),
+            }
+        )
+
     out.sort(
         key=lambda t: (
             (t.get("group_id") or ""),
@@ -346,32 +400,33 @@ def _parse_number(raw: str, typ: str) -> Optional[float]:
     return val
 
 
-def _prod_municipal_cves() -> List[str]:
-    """Padrón municipal para validación: CORE (default_ent), luego legacy atlas."""
+def _prod_municipal_cves(cve_ent: Optional[str] = None) -> List[str]:
+    """Padrón municipal para validación: CORE de la instancia, luego legacy atlas."""
+    from geography_context.services import resolve_contexto_ent
+
+    ent = resolve_contexto_ent(cve_ent)
+    try:
+        from amigo.core_repository import CoreRepository
+
+        out = [
+            str(r.get("cve_mun") or "").strip()
+            for r in CoreRepository().list_municipalities(ent)
+            if str(r.get("cve_mun") or "").strip()
+        ]
+        if out:
+            return out
+    except Exception as exc:
+        logger.warning("padrón municipal CORE falló (ent=%s): %s", ent, exc)
     try:
         from amigo.settings import get_amigo_settings
-        from database import get_core_db
-
-        ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
-        with get_core_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT TRIM(cve_mun::text) AS cve
-                      FROM c_mun
-                     WHERE TRIM(cve_ent::text) = %s
-                       AND TRIM(cve_mun::text) ~ '^[0-9]{3}$'
-                     ORDER BY 1
-                    """,
-                    (ent,),
-                )
-                out = [str(r["cve"]) for r in (cur.fetchall() or []) if r.get("cve")]
-                if out:
-                    return out
-    except Exception as exc:
-        logger.warning("padrón municipal CORE falló: %s", exc)
-    try:
         from database import get_legacy_atlas_db
+
+        settings = get_amigo_settings()
+        src = (settings.get("indicators_data_source") or "legacy").strip().lower()
+        default_raw = (settings.get("default_ent") or "").strip()
+        default = default_raw.zfill(2)[-2:] if default_raw else ""
+        if src != "legacy" or not default or ent != default:
+            return []
 
         with get_legacy_atlas_db() as conn:
             with conn.cursor() as cur:
@@ -428,8 +483,9 @@ def _build_report(
     mapped_metrics: List[Dict[str, Any]],
     cve_col: str,
     nom_col: Optional[str],
+    cve_ent: Optional[str] = None,
 ) -> Dict[str, Any]:
-    prod_cves = set(_prod_municipal_cves())
+    prod_cves = set(_prod_municipal_cves(cve_ent))
     csv_cves: set = set()
     csv_special = {"nacional": False, "estatal": False}
     bad_cve = 0
@@ -533,7 +589,7 @@ def _build_report(
             from amigo.mold_fill import load_municipal_mold_values
 
             fill = load_municipal_mold_values(
-                str(template.get("id") or ""), [m0]
+                str(template.get("id") or ""), [m0], cve_ent=cve_ent
             )
             by_mun = fill.get("by_mun") or {}
             header = str(m0.get("column") or "")
@@ -694,6 +750,7 @@ def create_indicator_job_from_csv(
     filename: str,
     template_id: str,
     user_id: Optional[int] = None,
+    cve_ent: Optional[str] = None,
 ) -> Dict[str, Any]:
     template = _get_template(template_id)
     if _template_is_nacional(template):
@@ -704,6 +761,7 @@ def create_indicator_job_from_csv(
             filename=filename,
             template=template,
             user_id=user_id,
+            cve_ent=cve_ent,
         )
 
     headers, rows = _decode_tabular(content, filename)
@@ -739,10 +797,14 @@ def create_indicator_job_from_csv(
         mapped_metrics=mapped_metrics,
         cve_col=cve_col,
         nom_col=nom_col,
+        cve_ent=cve_ent,
     )
     report["filename"] = filename or "upload.csv"
     report["scope"] = "municipal"
     report["target_table"] = T_TAB_MUNICIPAL
+    from data_refresh.session_ent import stamp_refresh_home
+
+    stamp_refresh_home(report, cve_ent=cve_ent)
 
     if report["validation"]["level"] == "block":
         # Aún creamos job failed para auditoría
@@ -938,8 +1000,17 @@ def _merge_tab_municipal_legacy(
     return mun_updated, special_updated
 
 
-def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
+def apply_indicator_job(
+    job_id: str,
+    *,
+    user_id: Optional[int] = None,
+    user: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     import time
+    from contextlib import nullcontext
+
+    from amigo.session_instance import instance_scope
+    from data_refresh.session_ent import assert_refresh_write_scope
 
     jid = assert_job_id(job_id)
     job = get_job(jid)
@@ -955,7 +1026,7 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
     if tgt == T_TAB_NACIONAL or report.get("scope") == "nacional":
         from data_refresh.indicator_nacional import apply_nacional_job
 
-        return apply_nacional_job(job_id, user_id=user_id)
+        return apply_nacional_job(job_id, user_id=user_id, user=user)
 
     if (report.get("validation") or {}).get("level") == "block":
         raise ValueError("JOB_BLOCKED_VALIDATION")
@@ -964,6 +1035,10 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
     metrics = report.get("mapped_metrics") or []
     if not metrics:
         raise ValueError("NO_METRICS")
+
+    home = assert_refresh_write_scope(user=user, job=job)
+    home_ent = home["resolved_ent"]
+    home_ck = home["connection_key"]
 
     template_id = str(report.get("template_id") or "").strip()
     amigo_write_mode = "off"
@@ -980,18 +1055,25 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
     write_amigo = amigo_write_mode in ("dual", "amigo_only")
 
     t0 = time.monotonic()
-    update_job(jid, status="applying")
-
     version_meta = None
-    if write_atlas:
-        try:
-            from data_refresh.versions import snapshot_table_as_version
+    if write_amigo:
+        from data_refresh.versions import snapshot_valor_as_version
 
+        try:
+            version_meta = snapshot_valor_as_version(job_id=jid)
+        except Exception as snap_exc:
+            raise ValueError(f"SNAPSHOT_VALOR_FAILED:{snap_exc}") from snap_exc
+    elif write_atlas:
+        from data_refresh.versions import snapshot_table_as_version
+
+        try:
             version_meta = snapshot_table_as_version(
                 table_name=T_TAB_MUNICIPAL, job_id=jid, kind="indicator"
             )
         except Exception as snap_exc:
-            logger.warning("Snapshot tab_municipal falló: %s", snap_exc)
+            raise ValueError(f"SNAPSHOT_ATLAS_FAILED:{snap_exc}") from snap_exc
+
+    update_job(jid, status="applying")
 
     mun_updated = 0
     special_updated = 0
@@ -1008,12 +1090,16 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
                 "reason": f"template_sin_mapa:{template_id or '?'}",
                 "mode": amigo_write_mode,
             }
-        rows = fetch_staging_rows(stg)
-        out = write_valor_from_staging_rows(
-            template_id=template_id,
-            staging_rows=rows,
-            mapped_metrics=metrics,
-        )
+        scope = instance_scope(home_ck) if home_ck else nullcontext()
+        with scope:
+            rows = fetch_staging_rows(stg)
+            out = write_valor_from_staging_rows(
+                template_id=template_id,
+                staging_rows=rows,
+                mapped_metrics=metrics,
+                cve_ent=home_ent,
+                connection_key=home_ck or None,
+            )
         out["mode"] = amigo_write_mode
         # Plantilla mapeada pero sin columnas reconocidas → error visible
         if out.get("skipped") and out.get("reason") == "sin_metricas_mapeadas":
@@ -1071,9 +1157,19 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
         report["phase"] = "applied"
         report["progress"] = 100
         report["label"] = "Indicadores actualizados"
+        report["cve_ent"] = home_ent
+        if home_ck:
+            report["connection_key"] = home_ck
         amigo_ok = bool(amigo_summary.get("ok") or amigo_summary.get("skipped")) or (
             not write_amigo
         )
+        amigo_ins = int(amigo_summary.get("upserts_inserted") or 0)
+        amigo_upd = int(amigo_summary.get("upserts_updated") or 0)
+        amigo_cells = amigo_ins + amigo_upd
+        dest_ok = bool(home_ent and home_ck)
+        report["request_ent"] = home["request_ent"]
+        report["resolved_ent"] = home_ent
+        report["instance_db"] = home.get("instance_db")
         report["apply_summary"] = {
             "rows_municipal_updated": mun_updated,
             "rows_special_updated": special_updated,
@@ -1089,8 +1185,20 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
             },
             "amigo_write": amigo_summary,
             "atlas_write": write_atlas,
+            "request_ent": home["request_ent"],
+            "resolved_ent": home_ent,
+            "cve_ent": home_ent,
+            "connection_key": home_ck,
+            "instance_db": home.get("instance_db"),
             "elapsed_seconds": elapsed,
             "checks": [
+                {
+                    "ok": dest_ok,
+                    "label": (
+                        f"Destino {home.get('instance_db') or home_ck} "
+                        f"(request_ent={home['request_ent']} resolved_ent={home_ent})"
+                    ),
+                },
                 {
                     "ok": True,
                     "label": (
@@ -1099,26 +1207,35 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
                         else "Merge por columnas aplicado"
                     ),
                 },
-                {"ok": True, "label": f"Municipios actualizados: {mun_updated}"},
+                {
+                    "ok": True,
+                    "label": (
+                        f"Celdas AMIGO escritas: {amigo_cells}"
+                        if not write_atlas
+                        else f"Municipios actualizados: {mun_updated}"
+                    ),
+                },
                 {
                     "ok": True,
                     "label": f"Filas Nacional/Estatal actualizadas: {special_updated}",
                 },
                 {
-                    "ok": bool((version_meta or {}).get("backup_table")) or not write_atlas,
+                    "ok": bool((version_meta or {}).get("backup_table")),
                     "label": (
-                        f"Snapshot: {(version_meta or {}).get('backup_table')}"
+                        f"Snapshot restaurable: "
+                        f"{(version_meta or {}).get('schema_name') or 'indicadores'}."
+                        f"{(version_meta or {}).get('backup_table')}"
                         if (version_meta or {}).get("backup_table")
-                        else (
-                            "Snapshot omitido (amigo_only)"
-                            if not write_atlas
-                            else "Snapshot no disponible"
-                        )
+                        else "Snapshot no disponible"
                     ),
                 },
                 {
                     "ok": bool(etl.get("ok")),
-                    "label": "Post-ETL (007) ejecutado",
+                    "label": (
+                        "Post-ETL (007) omitido (amigo_only)"
+                        if not write_atlas
+                        else "Post-ETL (007) ejecutado"
+                    ),
                 },
                 {
                     "ok": bool(validate.get("ok") or validate.get("etl_ready")),
@@ -1131,9 +1248,8 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
                 {
                     "ok": amigo_ok,
                     "label": (
-                        f"AMIGO valor: "
-                        f"+{amigo_summary.get('upserts_inserted', 0)} "
-                        f"~{amigo_summary.get('upserts_updated', 0)}"
+                        f"AMIGO valor {home_ent}: "
+                        f"+{amigo_ins} nuevas, {amigo_upd} actualizadas"
                         if write_amigo and not amigo_summary.get("skipped")
                         else (
                             f"AMIGO omitido ({amigo_summary.get('reason') or amigo_write_mode})"
@@ -1146,6 +1262,12 @@ def apply_indicator_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[s
         }
         update_job(jid, status="applied", report=report, error_message="")
         _drop_staging(stg)
+        try:
+            from amigo.explorador_slice import invalidate_explorador_amigo_caches
+
+            invalidate_explorador_amigo_caches(home_ent)
+        except Exception:
+            logger.warning("invalidate explorador AMIGO omitido", exc_info=True)
         return get_job(jid) or job
     except Exception as exc:
         update_job(jid, status="ready", error_message=str(exc)[:800])
@@ -1171,7 +1293,9 @@ def cancel_indicator_job(job_id: str) -> Dict[str, Any]:
     return get_job(jid) or job
 
 
-def build_template_mold_csv(template_id: str) -> Tuple[str, str]:
+def build_template_mold_csv(
+    template_id: str, *, cve_ent: Optional[str] = None
+) -> Tuple[str, str]:
     """CSV molde legacy (separador ,). Preferir build_template_mold_xlsx."""
     template = _get_template(template_id)
     metrics = [m for m in (template.get("metrics") or []) if m.get("in_database")]
@@ -1183,35 +1307,9 @@ def build_template_mold_csv(template_id: str) -> Tuple[str, str]:
     writer = csv.writer(buf, delimiter=",", quoting=csv.QUOTE_MINIMAL)
     writer.writerow(headers)
 
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
-                       TRIM(BOTH FROM nom_mun::text) AS nom
-                  FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                 WHERE TRIM(BOTH FROM cve_mun::text) ~ '^[0-9]{{3}}$'
-                   AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
-                       NOT IN ('nacional', 'estatal')
-                 ORDER BY 1
-                """
-            )
-            mun_rows = cur.fetchall() or []
-            cur.execute(
-                f"""
-                SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
-                       TRIM(BOTH FROM nom_mun::text) AS nom
-                  FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                 WHERE LOWER(TRIM(BOTH FROM nom_mun::text)) IN ('nacional', 'estatal')
-                 ORDER BY CASE LOWER(TRIM(BOTH FROM nom_mun::text))
-                            WHEN 'nacional' THEN 0
-                            WHEN 'estatal' THEN 1
-                            ELSE 2
-                          END
-                """
-            )
-            special = cur.fetchall() or []
+    from data_refresh.template_columns import municipal_skeleton_rows
 
+    mun_rows, special = municipal_skeleton_rows(cve_ent)
     empty = [""] * len(metrics)
     mun_cves = {_normalize_cve_mun(r.get("cve")) for r in mun_rows}
     for r in mun_rows:
@@ -1228,13 +1326,15 @@ def build_template_mold_csv(template_id: str) -> Tuple[str, str]:
     return f"molde_{tid}.csv", buf.getvalue()
 
 
-def build_template_mold_xlsx(template_id: str) -> Tuple[str, bytes]:
+def build_template_mold_xlsx(
+    template_id: str, *, cve_ent: Optional[str] = None
+) -> Tuple[str, bytes]:
     """Molde Excel: municipal (cve_mun 3 dig) o nacional (ent 2 dig)."""
     template = _get_template(template_id)
     if _template_is_nacional(template):
         from data_refresh.indicator_nacional import build_nacional_mold_xlsx
 
-        return build_nacional_mold_xlsx(template)
+        return build_nacional_mold_xlsx(template, cve_ent=cve_ent)
 
     try:
         from openpyxl import Workbook
@@ -1253,13 +1353,15 @@ def build_template_mold_xlsx(template_id: str) -> Tuple[str, bytes]:
     try:
         from amigo.mold_fill import load_municipal_mold_values
 
-        fill = load_municipal_mold_values(str(template.get("id") or ""), metrics)
+        fill = load_municipal_mold_values(
+            str(template.get("id") or ""), metrics, cve_ent=cve_ent
+        )
     except Exception as fill_exc:
         logger.warning("Prellenado molde omitido: %s", fill_exc)
 
     from data_refresh.template_columns import municipal_skeleton_rows
 
-    mun_rows, special = municipal_skeleton_rows()
+    mun_rows, special = municipal_skeleton_rows(cve_ent)
 
     wb = Workbook()
     ws = wb.active
@@ -1350,6 +1452,7 @@ def build_synthetic_indicator_xlsx(
     changes: int = 40,
     seed: int = 1234,
     jitter_pct: float = 0.08,
+    cve_ent: Optional[str] = None,
 ) -> Tuple[str, bytes, Dict[str, Any]]:
     """Excel de prueba: valores actuales de BD + N celdas perturbadas (seed reproducible).
 
@@ -1385,39 +1488,36 @@ def build_synthetic_indicator_xlsx(
     jitter = max(0.01, min(float(jitter_pct), 0.5))
     rng = random.Random(seed_i)
 
-    cols_sql = ", ".join(
-        f'"{_qident(m["resolved_column"])}" AS "{m["column"]}"' for m in metrics
+    from amigo.mold_fill import load_municipal_mold_values
+    from data_refresh.template_columns import municipal_skeleton_rows
+
+    mun_rows_raw, special_raw = municipal_skeleton_rows(cve_ent)
+    fill = load_municipal_mold_values(
+        str(template.get("id") or ""), metrics, cve_ent=cve_ent
     )
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
-                       TRIM(BOTH FROM nom_mun::text) AS nom,
-                       {cols_sql}
-                  FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                 WHERE TRIM(BOTH FROM cve_mun::text) ~ '^[0-9]{{3}}$'
-                   AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
-                       NOT IN ('nacional', 'estatal')
-                 ORDER BY 1
-                """
-            )
-            mun_rows = cur.fetchall() or []
-            cur.execute(
-                f"""
-                SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
-                       TRIM(BOTH FROM nom_mun::text) AS nom,
-                       {cols_sql}
-                  FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                 WHERE LOWER(TRIM(BOTH FROM nom_mun::text)) IN ('nacional', 'estatal')
-                 ORDER BY CASE LOWER(TRIM(BOTH FROM nom_mun::text))
-                            WHEN 'nacional' THEN 0
-                            WHEN 'estatal' THEN 1
-                            ELSE 2
-                          END
-                """
-            )
-            special = cur.fetchall() or []
+    by_mun = fill.get("by_mun") or {}
+    nat_vals = fill.get("nacional") or {}
+    est_vals = fill.get("estatal") or {}
+
+    mun_rows: List[Dict[str, Any]] = []
+    for r in mun_rows_raw:
+        cve = _normalize_cve_mun(r.get("cve")) or str(r.get("cve") or "")
+        row: Dict[str, Any] = {"cve": cve, "nom": str(r.get("nom") or "")}
+        vals = by_mun.get(cve) or {}
+        for m in metrics:
+            mk = str(m["column"])
+            row[mk] = vals.get(mk)
+        mun_rows.append(row)
+
+    special: List[Dict[str, Any]] = []
+    for r in special_raw:
+        nom_l = str(r.get("nom") or "").strip().lower()
+        vals = nat_vals if nom_l == "nacional" else (est_vals if nom_l == "estatal" else {})
+        row = {"cve": r.get("cve"), "nom": str(r.get("nom") or "")}
+        for m in metrics:
+            mk = str(m["column"])
+            row[mk] = vals.get(mk)
+        special.append(row)
 
     if not mun_rows:
         raise ValueError("SIN_MUNICIPIOS_EN_BD")

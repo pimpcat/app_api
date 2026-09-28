@@ -23,10 +23,17 @@ def load_catalog_mutable() -> Dict[str, Any]:
 def invalidate_visor_catalog_cache() -> None:
     clear_catalog_cache()
     try:
+        from amigo.martin.attribute_contract import invalidate_attribute_contract_cache
+
+        invalidate_attribute_contract_cache()
+    except Exception:
+        pass
+    try:
         from spatial_analysis import refresh_capas_analisis
 
         refresh_capas_analisis()
-    except ImportError:
+    except Exception:
+        # No tumbar el Guardar del wizard por un fallo al refrescar CAPAS_ANALISIS.
         pass
 
 
@@ -38,7 +45,7 @@ def save_catalog(data: Dict[str, Any]) -> Path:
         from visor_search_loader import clear_search_catalog_cache
 
         clear_search_catalog_cache()
-    except ImportError:
+    except Exception:
         pass
     return path
 
@@ -228,6 +235,12 @@ def replace_layer_entry(
     entry.setdefault("checkbox_id", before.get("checkbox_id") or _checkbox_id_from_layer_id(lid))
     if before.get("origin") and not entry.get("origin"):
         entry["origin"] = before.get("origin")
+    # Capas compartidas / legacy: no degradar renderer a "overlay" al editar desde Studio.
+    before_renderer = str(before.get("renderer") or "").strip()
+    if before_renderer.startswith("visor_shared"):
+        entry["renderer"] = before_renderer
+    if "identify_visor_only" in before:
+        entry["identify_visor_only"] = before.get("identify_visor_only")
     layers[lid] = entry
 
     current_group = find_layer_group_id(catalog, lid)

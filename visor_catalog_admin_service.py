@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Dict, List, Optional
 
 from config import get_settings
@@ -30,7 +31,12 @@ from visor_catalog_writer import (
     slug_group_id,
     update_group_label_entry,
 )
-from visor_martin_ready import fetch_martin_table_ids, wait_for_martin_table
+from visor_martin_ready import (
+    fetch_martin_table_ids,
+    martin_has_table,
+    martin_table_id_set,
+    wait_for_martin_table,
+)
 from visor_seed import (
     can_drop_table,
     can_edit_in_studio,
@@ -39,6 +45,65 @@ from visor_seed import (
 )
 
 from auth.users import ADMIN_SCHEMA
+from visor_layer_lifecycle import (
+    attach_lifecycle,
+    discover_external_tables,
+    get_lifecycle,
+    public_payload as lifecycle_public_payload,
+    record_catalog_published,
+    record_catalog_publishing,
+    record_catalog_unpublished,
+    record_table_dropped,
+    set_state as set_lifecycle_state,
+)
+
+logger = logging.getLogger("visor.catalog_admin")
+
+
+def _after_catalog_save(
+    *,
+    action: str,
+    user_id: int,
+    layer_id: str,
+    table_name: str,
+    before: Optional[Dict[str, Any]],
+    entry: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Auditoría / publicación / Martin: no deben tumbar un catálogo ya escrito."""
+    try:
+        record_audit(user_id, action, layer_id, before, entry)
+    except Exception:
+        logger.exception("Auditoría %s falló (layer=%s)", action, layer_id)
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                _upsert_layer_publication(cur, layer_id, table_name, user_id, entry)
+    except Exception:
+        logger.exception("layer_publications upsert falló (layer=%s)", layer_id)
+
+    view_info: Dict[str, Any] = {}
+    try:
+        view_info = _rebuild_tiles_view_now({**entry, "layer_id": layer_id})
+        if view_info and not view_info.get("ok"):
+            logger.warning(
+                "Vista tiles no actualizada (%s): %s",
+                table_name,
+                view_info.get("error") or view_info.get("errors") or view_info,
+            )
+    except Exception as exc:
+        logger.exception("Rebuild tiles.* falló (tabla=%s)", table_name or "?")
+        view_info = {"ok": False, "resource_id": table_name, "error": str(exc)}
+
+    martin = _martin_publish_after_layer_save(entry)
+    martin["tiles_view"] = view_info
+    if table_name:
+        try:
+            record_catalog_published(
+                table_name, user_id=user_id, layer_id=layer_id, martin=martin
+            )
+        except Exception:
+            logger.exception("lifecycle PUBLISHED falló (table=%s)", table_name)
+    return martin
 
 
 def fetch_postgis_vector_table_ids() -> List[str]:
@@ -111,13 +176,70 @@ def postgis_relation_exists(table: str) -> bool:
     name = (table or "").strip().lower()
     if not name or not name.replace("_", "").isalnum():
         return False
+    return bool(geo_relations_exist([name]).get(name))
+
+
+def geo_relations_exist(tables: List[str]) -> Dict[str, bool]:
+    """Comprueba existencia de varias relaciones geo.* en una sola consulta."""
+    wanted = sorted(
+        {
+            (t or "").strip().lower()
+            for t in tables
+            if (t or "").strip() and str(t).replace("_", "").isalnum()
+        }
+    )
+    if not wanted:
+        return {}
     settings = get_settings()
     schema = settings.get("geo_schema") or "geo"
+    found: Dict[str, bool] = {t: False for t in wanted}
     with get_geo_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT to_regclass(%s) AS reg", (f"{schema}.{name}",))
-            row = cur.fetchone()
-    return bool(row and row.get("reg"))
+            cur.execute(
+                """
+                SELECT c.relname AS name
+                  FROM pg_class c
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = %s
+                   AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+                   AND c.relname = ANY(%s)
+                """,
+                (schema, wanted),
+            )
+            for row in cur.fetchall() or []:
+                name = str(row.get("name") or "").strip().lower()
+                if name in found:
+                    found[name] = True
+    return found
+
+def _register_discovered_publishables(table_names: List[str]) -> Dict[str, Any]:
+    """Fase C: tablas geo.c_* sin lifecycle → DETECTED/INVALID. No pisa Studio/SHP."""
+    try:
+        from visor_table_drop import PROTECTED_TABLES
+
+        return discover_external_tables(table_names, skip=PROTECTED_TABLES)
+    except Exception as exc:
+        print(f"[visor-admin] discover_external_tables: {exc}")
+        return {"created": 0, "skipped": 0, "invalid": 0, "results": []}
+
+
+def run_geo_table_discovery(*, user_id: Optional[int] = None) -> Dict[str, Any]:
+    """Escaneo explícito (POST /tables/discover): publicables no catalogadas."""
+    try:
+        postgis_ids = set(fetch_postgis_vector_table_ids())
+    except Exception:
+        postgis_ids = set()
+    used = catalog_table_names()
+    candidates = [t for t in sorted(postgis_ids) if t not in used]
+    try:
+        from visor_table_drop import PROTECTED_TABLES
+
+        return discover_external_tables(
+            candidates, user_id=user_id, skip=PROTECTED_TABLES
+        )
+    except Exception as exc:
+        print(f"[visor-admin] run_geo_table_discovery: {exc}")
+        return {"created": 0, "skipped": 0, "invalid": 0, "results": []}
 
 
 def list_publishable_tables() -> List[Dict[str, Any]]:
@@ -150,21 +272,14 @@ def list_publishable_tables() -> List[Dict[str, Any]]:
 
     used = catalog_table_names()
     out: List[Dict[str, Any]] = []
-    for table in sorted(postgis_ids):
-        if table in used:
-            continue
-        in_martin = table in martin_ids
-        pending = (not in_martin) and martin_ok
-        out.append(
-            {
-                "table": table,
-                "label": table,
-                "in_martin": in_martin,
-                "in_postgis": True,
-                "pending_martin": pending,
-                "needs_martin_restart": (not martin_ok),
-            }
-        )
+    candidates = [table for table in sorted(postgis_ids) if table not in used]
+    _register_discovered_publishables(candidates)
+    for table in candidates:
+        row = table_publish_status(table, include_lifecycle=False)
+        row["label"] = table
+        row["in_postgis"] = True
+        out.append(row)
+    attach_lifecycle(out, table_key="table")
     return out
 
 
@@ -190,21 +305,15 @@ def list_publishable_tables_with_meta() -> Dict[str, Any]:
     used = catalog_table_names()
     ghosts = sorted(m for m in martin_ids if m not in postgis_ids)
     blocked = sorted(postgis_ids & used)
+    candidates = [table for table in sorted(postgis_ids) if table not in used]
+    discovery = _register_discovered_publishables(candidates)
     tables = []
-    for table in sorted(postgis_ids):
-        if table in used:
-            continue
-        in_martin = table in martin_ids
-        tables.append(
-            {
-                "table": table,
-                "label": table,
-                "in_martin": in_martin,
-                "in_postgis": True,
-                "pending_martin": (not in_martin) and martin_ok,
-                "needs_martin_restart": (not martin_ok),
-            }
-        )
+    for table in candidates:
+        row = table_publish_status(table, include_lifecycle=False)
+        row["label"] = table
+        row["in_postgis"] = True
+        tables.append(row)
+    attach_lifecycle(tables, table_key="table")
     return {
         "tables": tables,
         "meta": {
@@ -216,6 +325,8 @@ def list_publishable_tables_with_meta() -> Dict[str, Any]:
             "martin_ghosts": len(ghosts),
             "sample_blocked": blocked[:15],
             "sample_ghosts": ghosts[:15],
+            "discovery_created": int(discovery.get("created") or 0),
+            "discovery_invalid": int(discovery.get("invalid") or 0),
         },
     }
 
@@ -400,10 +511,12 @@ def update_catalog_group_label(group_id: str, label: str, user_id: int) -> Dict[
     return {"group_id": saved_id, "label": clean}
 
 
-def table_publish_status(table: str) -> Dict[str, Any]:
+def table_publish_status(table: str, *, include_lifecycle: bool = True) -> Dict[str, Any]:
     name = (table or "").strip()
     if not name:
         raise ValueError("INVALID_TABLE")
+    from visor_martin_status import martin_status_from_wait
+
     martin_ok = True
     try:
         martin_ids = {t.lower() for t in fetch_martin_table_ids()}
@@ -412,27 +525,55 @@ def table_publish_status(table: str) -> Dict[str, Any]:
         martin_ids = set()
     in_martin = name.lower() in martin_ids
     in_catalog = name.lower() in catalog_table_names()
-    return {
+    wait = {
         "table": name,
         "in_martin": in_martin,
-        "in_catalog": in_catalog,
-        "pending_martin": martin_ok and not in_martin,
-        "needs_martin_restart": not martin_ok,
         "martin_available": martin_ok,
-        "is_denue_table": name.lower() == "c_denue",
+        "timed_out": False,
+        "waited_ms": 0,
+        "attempts": 1,
     }
+    status = martin_status_from_wait(wait)
+    status["in_catalog"] = in_catalog
+    status["is_denue_table"] = name.lower() == "c_denue"
+    if include_lifecycle:
+        status["lifecycle"] = lifecycle_public_payload(get_lifecycle(name))
+    return status
 
 
 def wait_table_in_martin(table: str, timeout_s: Optional[float] = None) -> Dict[str, Any]:
-    """Espera discovery de Martin; alinea flags de estado para el wizard."""
-    result = wait_for_martin_table(table, timeout_s=timeout_s)
-    in_martin = bool(result.get("in_martin"))
-    martin_ok = bool(result.get("martin_available"))
-    return {
-        **result,
-        "pending_martin": martin_ok and not in_martin,
-        "needs_martin_restart": not martin_ok,
+    """Espera a que Martin liste la tabla (reload_interval en modo tiles)."""
+    name = (table or "").strip()
+    if not name:
+        raise ValueError("INVALID_TABLE")
+    from visor_martin_status import martin_publication_flags, martin_status_from_wait
+
+    flags = martin_publication_flags()
+    if flags.get("uses_hot_reload"):
+        result = wait_for_martin_table(name, timeout_s=timeout_s)
+        return martin_status_from_wait(result)
+
+    # legacy_yaml: comprobación puntual; sin tabla → restart Martin
+    try:
+        in_martin = martin_has_table(name)
+        martin_ok = True
+        try:
+            martin_table_id_set()
+        except RuntimeError:
+            martin_ok = False
+            in_martin = False
+    except Exception:
+        in_martin = False
+        martin_ok = False
+    wait = {
+        "table": name,
+        "in_martin": in_martin,
+        "martin_available": martin_ok,
+        "timed_out": False,
+        "waited_ms": 0,
+        "attempts": 1,
     }
+    return martin_status_from_wait(wait)
 
 
 def _managed_layer_ids() -> set[str]:
@@ -591,6 +732,7 @@ def list_managed_layers() -> List[Dict[str, Any]]:
                 ),
             }
         )
+    attach_lifecycle(out, table_key="table")
     out.sort(key=lambda x: ((not x.get("seed")), (x.get("label") or "").lower()))
     return out
 
@@ -697,6 +839,7 @@ def get_layer_admin_detail(layer_id: str) -> Dict[str, Any]:
         "geometry": entry.get("geometry") or "polygon",
         "style_preset": entry.get("style_preset") or "",
         "style": entry.get("style") or {},
+        "renderer": entry.get("renderer") or "",
         "data": {
             "table": data.get("table") or "",
             "mun_filter": data.get("mun_filter", "cve_mun"),
@@ -724,9 +867,13 @@ def get_layer_admin_detail(layer_id: str) -> Dict[str, Any]:
         else None,
         "overlay_key": entry.get("overlay_key"),
         "checkbox_id": entry.get("checkbox_id"),
+        "publication": dict(entry.get("publication") or {})
+        if isinstance(entry.get("publication"), dict)
+        else {"tile_strategy": "shared"},
         "search": _normalize_search_for_admin(entry),
         "spatial_analysis": _normalize_spatial_for_admin(entry),
         "tabular": _normalize_tabular_for_admin(entry),
+        "lifecycle": lifecycle_public_payload(get_lifecycle(str(data.get("table") or ""))),
         **origin_payload(origin),
     }
 
@@ -856,7 +1003,234 @@ def validate_new_layer(payload: Dict[str, Any]) -> Dict[str, Any]:
     table = ((payload.get("data") or {}).get("table") or "").strip().lower()
     if table and table in catalog_table_names():
         warnings.append(f"La tabla '{table}' ya está registrada en otra capa del catálogo")
+    search = payload.get("search") or {}
+    if isinstance(search, dict) and search.get("enabled") and table:
+        if not postgis_relation_exists(table):
+            warnings.append(
+                f"Buscador: geo.{table} no existe en esta instancia "
+                f"(code=relation_missing). Cargue la tabla o desactive search."
+            )
+        else:
+            # Aviso suave si faltan gin_trgm (reparable en panel Índices).
+            try:
+                plan = __import__(
+                    "visor_table_indexes", fromlist=["build_index_plan"]
+                ).build_index_plan(table, payload)
+                missing_trgm = [
+                    s
+                    for s in (plan.get("suggestions") or [])
+                    if s.get("method") == "gin_trgm" and not s.get("exists")
+                ]
+                if missing_trgm:
+                    cols = ", ".join(s.get("column") for s in missing_trgm)
+                    warnings.append(
+                        f"Buscador: faltan índices gin_trgm en {cols} "
+                        f"(code=trgm_index_missing). Créelos en el panel Índices."
+                    )
+            except Exception:
+                pass
     return {"ok": not warnings, "warnings": warnings}
+
+
+def _rebuild_tiles_view_now(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """DROP + CREATE VIEW tiles.* en la BD de la sesión (mismo hilo que Guardar)."""
+    table_name = str((entry.get("data") or {}).get("table") or "").strip().lower()
+    if not table_name:
+        return {"ok": True, "skipped": True}
+    try:
+        from amigo.martin.settings import uses_tiles_hot_reload
+
+        if not uses_tiles_hot_reload():
+            return {"ok": True, "skipped": True}
+    except Exception:
+        pass
+
+    from amigo.session_instance import get_instance_key
+
+    instance_key = (get_instance_key() or "").strip()
+    if not instance_key:
+        return {
+            "ok": False,
+            "resource_id": table_name,
+            "error": "Sin connection_key en la sesión JWT; no se modificó tiles.*",
+        }
+
+    from visor_martin_sync import collect_mvt_columns
+
+    extra = {
+        str(c).strip().lower()
+        for c in collect_mvt_columns(
+            {
+                "data": entry.get("data") or {},
+                "identify": entry.get("identify") or {},
+                "hover": entry.get("hover") or {},
+                "labels": entry.get("labels") or {},
+                "style": entry.get("style") or {},
+                "search": entry.get("search") or {},
+            }
+        )
+        if str(c).strip()
+    }
+
+    from amigo.martin.publication_view_builder import (
+        PUBLICATION_SCHEMA,
+        build_spec_for_catalog_layer,
+        create_publication_view,
+        ensure_publication_schema,
+    )
+
+    layer_id = str(entry.get("layer_id") or entry.get("id") or "").strip().lower()
+    # entry guardado en catálogo no siempre trae layer_id; el caller lo inyecta.
+    if not layer_id:
+        pub = entry.get("publication") if isinstance(entry.get("publication"), dict) else {}
+        layer_id = str(pub.get("published_id") or table_name).strip().lower()
+
+    with get_geo_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database() AS db")
+            row = cur.fetchone()
+        db_name = ""
+        if isinstance(row, dict):
+            db_name = str(row.get("db") or "")
+        elif row:
+            db_name = str(row[0] or "")
+        ensure_publication_schema(conn)
+        try:
+            spec = build_spec_for_catalog_layer(
+                conn, layer_id, entry, extra_fields=extra
+            )
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "resource_id": layer_id or table_name,
+                "error": str(exc),
+                "database": db_name,
+            }
+        if spec.errors and spec.tile_strategy == "filtered":
+            return {
+                "ok": False,
+                "resource_id": spec.resource_id,
+                "error": "; ".join(spec.errors),
+                "database": db_name,
+                "tile_strategy": spec.tile_strategy,
+            }
+        create_publication_view(conn, spec)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT column_name
+                  FROM information_schema.columns
+                 WHERE table_schema = %s AND table_name = %s
+                 ORDER BY ordinal_position
+                """,
+                (PUBLICATION_SCHEMA, spec.resource_id),
+            )
+            cols = [r["column_name"] if isinstance(r, dict) else r[0] for r in cur.fetchall()]
+        conn.commit()
+    return {
+        "ok": True,
+        "resource_id": spec.resource_id,
+        "source_table": spec.source_table,
+        "tile_strategy": spec.tile_strategy,
+        "database": db_name,
+        "columns": cols,
+        "schema": PUBLICATION_SCHEMA,
+        "where_sql": spec.where_sql,
+    }
+
+
+def _martin_publish_sync(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Republica VIEW tiles.* (bloqueante). Preferir _martin_publish_after_layer_save."""
+    martin_synced = False
+    martin_wait: Dict[str, Any] = {}
+    table_name = str((entry.get("data") or {}).get("table") or "").strip()
+    sync_payload = {
+        "data": entry.get("data") or {},
+        "identify": entry.get("identify") or {},
+        "hover": entry.get("hover") or {},
+        "labels": entry.get("labels") or {},
+        "style": entry.get("style") or {},
+        "search": entry.get("search") or {},
+    }
+    try:
+        from visor_martin_sync import sync_martin_properties_from_payload
+
+        martin_synced = sync_martin_properties_from_payload(sync_payload)
+    except Exception:
+        martin_synced = False
+    if table_name:
+        try:
+            martin_wait = table_publish_status(table_name)
+        except Exception:
+            martin_wait = {}
+        if martin_synced and not martin_wait.get("in_martin"):
+            martin_wait["needs_martin_reload"] = True
+            martin_wait["pending_martin"] = True
+            martin_wait["message"] = (
+                "Catálogo actualizado. El mapa incorporará la capa en ~10 s."
+            )
+
+    return {
+        "martin_regenerated": martin_synced,
+        "needs_martin_restart": bool(martin_wait.get("needs_martin_restart")),
+        "needs_martin_reload": bool(martin_wait.get("needs_martin_reload")),
+        "pending_martin": bool(martin_wait.get("pending_martin")),
+        "in_martin": bool(martin_wait.get("in_martin")),
+        "martin_message": martin_wait.get("message"),
+    }
+
+
+def _martin_publish_after_layer_save(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Lanza la republicación Martin en segundo plano para no bloquear el PUT del wizard.
+
+    El catálogo ya quedó guardado; el mapa olfatea la VIEW en ~10 s.
+    Propaga connection_key al hilo (ContextVar no se hereda).
+    """
+    import threading
+
+    from amigo.session_instance import get_instance_key, instance_scope
+
+    table_name = str((entry.get("data") or {}).get("table") or "").strip()
+    instance_key = get_instance_key()
+    try:
+        entry_copy = json.loads(json.dumps(entry))
+    except (TypeError, ValueError):
+        logger.exception("No se pudo clonar la capa para Martin (tabla=%s)", table_name or "?")
+        entry_copy = {
+            "data": entry.get("data") or {},
+            "identify": entry.get("identify") or {},
+            "hover": entry.get("hover") or {},
+            "labels": entry.get("labels") or {},
+            "style": entry.get("style") or {},
+            "search": entry.get("search") or {},
+        }
+
+    def _worker() -> None:
+        try:
+            with instance_scope(instance_key):
+                _martin_publish_sync(entry_copy)
+        except Exception:
+            logger.exception(
+                "Martin publish en background falló (tabla=%s)", table_name or "?"
+            )
+
+    threading.Thread(
+        target=_worker,
+        name=f"visor-martin-{table_name or 'layer'}",
+        daemon=True,
+    ).start()
+
+    return {
+        "martin_regenerated": False,
+        "needs_martin_restart": False,
+        "needs_martin_reload": True,
+        "pending_martin": True,
+        "in_martin": False,
+        "martin_message": (
+            "Catálogo actualizado. El mapa incorporará la capa en ~10 s."
+        ),
+    }
 
 
 def create_layer_from_payload(payload: Dict[str, Any], user_id: int) -> Dict[str, Any]:
@@ -868,18 +1242,43 @@ def create_layer_from_payload(payload: Dict[str, Any], user_id: int) -> Dict[str
     layer_id = payload.get("layer_id") or ""
     group_id = payload.get("group_id") or ""
     entry = build_layer_entry({**payload, "origin": "studio"})
+    table_name = str((entry.get("data") or {}).get("table") or "").strip()
+    if table_name:
+        try:
+            record_catalog_publishing(table_name, user_id=user_id)
+        except Exception:
+            logger.exception("lifecycle PUBLISHING falló (table=%s)", table_name)
 
-    catalog = load_catalog_mutable()
-    catalog, lid, before = merge_layer_entry(catalog, layer_id, entry, group_id)
-    save_catalog(catalog)
+    try:
+        catalog = load_catalog_mutable()
+        catalog, lid, before = merge_layer_entry(catalog, layer_id, entry, group_id)
+        save_catalog(catalog)
+    except Exception:
+        if table_name:
+            set_lifecycle_state(table_name, "READY", user_id=user_id, force=True)
+        raise
 
-    record_audit(user_id, "create_layer", lid, before, entry)
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            table_name = (entry.get("data") or {}).get("table") or ""
-            _upsert_layer_publication(cur, lid, table_name, user_id, entry)
+    martin = _after_catalog_save(
+        action="create_layer",
+        user_id=user_id,
+        layer_id=lid,
+        table_name=table_name,
+        before=before,
+        entry=entry,
+    )
 
-    return {"layer_id": lid, "warnings": warnings, "entry": entry}
+    try:
+        lifecycle = lifecycle_public_payload(get_lifecycle(table_name))
+    except Exception:
+        lifecycle = None
+
+    return {
+        "layer_id": lid,
+        "warnings": warnings,
+        "entry": entry,
+        "lifecycle": lifecycle,
+        **martin,
+    }
 
 
 def update_layer_from_payload(layer_id: str, payload: Dict[str, Any], user_id: int) -> Dict[str, Any]:
@@ -905,13 +1304,28 @@ def update_layer_from_payload(layer_id: str, payload: Dict[str, Any], user_id: i
     catalog, saved_id, before = replace_layer_entry(catalog, lid, entry, group_id)
     save_catalog(catalog)
 
-    record_audit(user_id, "update_layer", saved_id, before, entry)
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            table_name = (entry.get("data") or {}).get("table") or ""
-            _upsert_layer_publication(cur, saved_id, table_name, user_id, entry)
+    table_name = str((entry.get("data") or {}).get("table") or "").strip()
+    martin = _after_catalog_save(
+        action="update_layer",
+        user_id=user_id,
+        layer_id=saved_id,
+        table_name=table_name,
+        before=before,
+        entry=entry,
+    )
 
-    return {"layer_id": saved_id, "warnings": warnings, "entry": entry}
+    try:
+        lifecycle = lifecycle_public_payload(get_lifecycle(table_name))
+    except Exception:
+        lifecycle = None
+
+    return {
+        "layer_id": saved_id,
+        "warnings": warnings,
+        "entry": entry,
+        "lifecycle": lifecycle,
+        **martin,
+    }
 
 
 def delete_managed_layer(
@@ -960,6 +1374,8 @@ def delete_managed_layer(
 
     # Auditoría inmediata (antes de DROP/wait) para listados concurrentes.
     record_audit(user_id, "delete_layer", saved_id, before, None)
+    if table_name:
+        record_catalog_unpublished(table_name, user_id=user_id, layer_id=saved_id)
 
     drop_info: Optional[Dict[str, Any]] = None
     martin_gone: Optional[Dict[str, Any]] = None
@@ -968,6 +1384,7 @@ def delete_managed_layer(
 
         target = table_name or str((before or {}).get("data", {}).get("table") or "")
         drop_info = drop_postgis_table(target)
+        record_table_dropped(drop_info.get("table") or target)
         if wait_martin:
             # Sondeo corto: no bloquear la respuesta HTTP del portal.
             martin_gone = wait_for_martin_table_gone(drop_info["table"], timeout_s=8)
@@ -1012,6 +1429,7 @@ def drop_orphan_postgis_table(
             "o use Despublicar y borrar tabla"
         )
     drop_info = drop_postgis_table(name)
+    record_table_dropped(drop_info.get("table") or name)
     martin_gone = None
     if wait_martin:
         martin_gone = wait_for_martin_table_gone(drop_info["table"], timeout_s=8)

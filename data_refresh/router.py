@@ -10,6 +10,7 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field
 from auth.deps import require_admin_user
 from upload_limits import indicators_upload_max_bytes, read_upload_limited
+from data_refresh.contexto_refresh import apply_contexto_upload, contexto_meta
 from data_refresh.derived_refresh import (
     list_derived_targets,
     run_derived_refresh,
@@ -110,7 +111,7 @@ def data_refresh_derived_refresh(
     """Ejecuta el recálculo de una tabla derivada y lo registra en el historial."""
     try:
         result = run_derived_refresh(
-            derived_id=derived_id, user_id=_user_id(user)
+            derived_id=derived_id, user_id=_user_id(user), user=user
         )
         return result
     except ValueError as exc:
@@ -143,7 +144,7 @@ def data_refresh_version_restore(
     version_id: int, user: Dict[str, Any] = Depends(require_admin_user)
 ):
     try:
-        result = restore_version(version_id, user_id=_user_id(user))
+        result = restore_version(version_id, user_id=_user_id(user), user=user)
         return {"ok": True, **result}
     except ValueError as exc:
         raise _http_exc(exc) from exc
@@ -170,6 +171,7 @@ async def data_refresh_job_create(
     background_tasks: BackgroundTasks,
     target_table: str = Form(...),
     file: UploadFile = File(...),
+    dbf_encoding: Optional[str] = Form("auto"),
     user: Dict[str, Any] = Depends(require_admin_user),
 ):
     try:
@@ -179,6 +181,7 @@ async def data_refresh_job_create(
             filename=file.filename or "upload.zip",
             target_table=target_table,
             user_id=_user_id(user),
+            dbf_encoding=dbf_encoding,
         )
         background_tasks.add_task(run_job_pipeline, str(job["id"]))
         return {"ok": True, "job": job, "async": True}
@@ -209,7 +212,7 @@ def data_refresh_job_apply(
     job_id: str, user: Dict[str, Any] = Depends(require_admin_user)
 ):
     try:
-        job = apply_job(job_id, user_id=_user_id(user))
+        job = apply_job(job_id, user_id=_user_id(user), user=user)
         return {"ok": True, "job": job}
     except ValueError as exc:
         job = None
@@ -256,11 +259,15 @@ def indicator_templates(_user: Dict[str, Any] = Depends(require_admin_user)):
 
 @router.get("/indicators/templates/{template_id}/mold")
 def indicator_template_mold(
-    template_id: str, _user: Dict[str, Any] = Depends(require_admin_user)
+    template_id: str, user: Dict[str, Any] = Depends(require_admin_user)
 ):
     """Descarga molde Excel (municipios + columnas vacías; cve_mun texto 3 dígitos)."""
+    from data_refresh.session_ent import refresh_cve_ent
+
     try:
-        filename, body = build_template_mold_xlsx(template_id)
+        filename, body = build_template_mold_xlsx(
+            template_id, cve_ent=refresh_cve_ent(user)
+        )
         return Response(
             content=body,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -284,18 +291,21 @@ class SyntheticIndicatorBody(BaseModel):
 @router.post("/indicators/synthetic")
 def indicator_synthetic_dataset(
     body: SyntheticIndicatorBody,
-    _user: Dict[str, Any] = Depends(require_admin_user),
+    user: Dict[str, Any] = Depends(require_admin_user),
 ):
     """Genera Excel de prueba reproducible (seed) a partir de valores actuales de BD.
 
     No escribe en producción. Pensado para validar el pipeline de Indicator Refresh.
     """
+    from data_refresh.session_ent import refresh_cve_ent
+
     try:
         filename, xlsx, _meta = build_synthetic_indicator_xlsx(
             template_id=body.template_id,
             changes=body.changes,
             seed=body.seed,
             jitter_pct=body.jitter_pct,
+            cve_ent=refresh_cve_ent(user),
         )
         return Response(
             content=xlsx,
@@ -333,11 +343,14 @@ async def indicator_job_create(
             label="indicadores CSV/XLSX",
             request=request,
         )
+        from data_refresh.session_ent import refresh_cve_ent
+
         job = create_indicator_job_from_csv(
             content=content,
             filename=file.filename or "upload.csv",
             template_id=template_id,
             user_id=_user_id(user),
+            cve_ent=refresh_cve_ent(user),
         )
         return {"ok": True, "job": job}
     except HTTPException:
@@ -348,12 +361,110 @@ async def indicator_job_create(
         raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
+@router.get("/contexto/mold")
+def data_refresh_contexto_mold(user: Dict[str, Any] = Depends(require_admin_user)):
+    from data_refresh.contexto_refresh import build_contexto_mold_xlsx
+    from data_refresh.session_ent import refresh_cve_ent
+
+    try:
+        filename, blob = build_contexto_mold_xlsx(cve_ent=refresh_cve_ent(user))
+    except ValueError as exc:
+        raise http_error(400, str(exc), error="CONTEXTO_MOLD_FAILED") from exc
+    return Response(
+        content=blob,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/contexto/meta")
+def data_refresh_contexto_meta(user: Dict[str, Any] = Depends(require_admin_user)):
+    from data_refresh.session_ent import refresh_cve_ent
+
+    try:
+        return contexto_meta(cve_ent=refresh_cve_ent(user))
+    except Exception as exc:
+        raise http_500(error="CONTEXTO_REFRESH_FAILED", log_exc=exc) from exc
+
+
+@router.post("/contexto/upload")
+async def data_refresh_contexto_upload(
+    file: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(require_admin_user),
+):
+    from data_refresh.session_ent import refresh_cve_ent
+
+    try:
+        content = await read_upload_limited(file, max_bytes=indicators_upload_max_bytes())
+        result = apply_contexto_upload(
+            content=content,
+            filename=file.filename or "upload.csv",
+            cve_ent=refresh_cve_ent(user),
+            user=user,
+        )
+        return result
+    except ValueError as exc:
+        raise http_error(400, str(exc), error="CONTEXTO_UPLOAD_FAILED") from exc
+    except Exception as exc:
+        raise http_500(error="CONTEXTO_UPLOAD_FAILED", log_exc=exc) from exc
+
+
+@router.get("/resumen/mold")
+def data_refresh_resumen_mold(user: Dict[str, Any] = Depends(require_admin_user)):
+    from data_refresh.resumen_refresh import build_resumen_mold_xlsx
+    from data_refresh.session_ent import refresh_cve_ent
+
+    try:
+        filename, blob = build_resumen_mold_xlsx(cve_ent=refresh_cve_ent(user))
+    except ValueError as exc:
+        raise http_error(400, str(exc), error="RESUMEN_MOLD_FAILED") from exc
+    return Response(
+        content=blob,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/resumen/meta")
+def data_refresh_resumen_meta(user: Dict[str, Any] = Depends(require_admin_user)):
+    from data_refresh.resumen_refresh import resumen_meta
+    from data_refresh.session_ent import refresh_cve_ent
+
+    try:
+        return resumen_meta(cve_ent=refresh_cve_ent(user))
+    except Exception as exc:
+        raise http_500(error="RESUMEN_REFRESH_FAILED", log_exc=exc) from exc
+
+
+@router.post("/resumen/upload")
+async def data_refresh_resumen_upload(
+    file: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(require_admin_user),
+):
+    from data_refresh.resumen_refresh import apply_resumen_upload
+    from data_refresh.session_ent import refresh_cve_ent
+
+    try:
+        content = await read_upload_limited(file, max_bytes=indicators_upload_max_bytes())
+        result = apply_resumen_upload(
+            content=content,
+            filename=file.filename or "upload.xlsx",
+            cve_ent=refresh_cve_ent(user),
+            user=user,
+        )
+        return result
+    except ValueError as exc:
+        raise http_error(400, str(exc), error="RESUMEN_UPLOAD_FAILED") from exc
+    except Exception as exc:
+        raise http_500(error="RESUMEN_UPLOAD_FAILED", log_exc=exc) from exc
+
+
 @router.post("/indicators/jobs/{job_id}/apply")
 def indicator_job_apply(
     job_id: str, user: Dict[str, Any] = Depends(require_admin_user)
 ):
     try:
-        job = apply_indicator_job(job_id, user_id=_user_id(user))
+        job = apply_indicator_job(job_id, user_id=_user_id(user), user=user)
         return {"ok": True, "job": job}
     except ValueError as exc:
         job = None

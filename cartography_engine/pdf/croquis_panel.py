@@ -6,7 +6,6 @@ Independiente de la tira de plano de localidad (`strip.py`).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -17,8 +16,15 @@ from reportlab.pdfgen.canvas import Canvas
 from shapely.geometry import MultiPolygon, Polygon
 from shapely.geometry.base import BaseGeometry
 
-from cartography_engine.branding import resolve_logo_paths
 from cartography_engine.layouts import Box
+from cartography_engine.logo_processing import primary_logo_path, processed_logo_png
+from cartography_engine.pdf.panel_symbology import (
+    SECTION_LEAD,
+    apply_layer_styles,
+    default_panel_symbology,
+    draw_symbology_block,
+)
+from cartography_engine.layouts.panel_compose import PanelComposeSpec, parse_panel_compose
 from cartography_engine.renderers import draw_north_arrow, draw_scale_bar, world_to_page
 from cartography_engine.symbols.legal_texts import ADVERTENCIA_TEXT
 
@@ -45,9 +51,9 @@ class CroquisPanelContent:
     datum: str = "ITRF2008 ÉPOCA 2010.0"
 
 
-def _fs(box: Box) -> dict[str, float]:
+def _fs(box: Box, type_scale: float = 1.0) -> dict[str, float]:
     """Tipografía del panel plotter 90×70 (legible a distancia)."""
-    k = max(0.95, min(1.25, box.width / 260.0))
+    k = max(0.95, min(1.25, box.width / 260.0)) * max(0.70, min(1.40, float(type_scale)))
     return {
         "title": round(18.5 * k, 1),
         "section": round(14.5 * k, 1),
@@ -115,45 +121,13 @@ def _draw_justified(
     return y
 
 
-@lru_cache(maxsize=4)
 def _croquis_logo_png_bytes(path_str: str) -> bytes:
     """Crop al contenido real: ignora márgenes negros Y blancos.
 
     La rutina de la tira de localidad solo transparenta negro; si el PNG del
     CESIEG tiene lienzo blanco, el escudo no crecía al “escalar” el archivo.
     """
-    from PIL import Image
-
-    im = Image.open(path_str).convert("RGBA")
-    cleaned = []
-    for r, g, b, a in im.getdata():
-        if a < 10:
-            cleaned.append((0, 0, 0, 0))
-        elif r < 30 and g < 30 and b < 30:
-            cleaned.append((0, 0, 0, 0))
-        elif r > 248 and g > 248 and b > 248:
-            cleaned.append((0, 0, 0, 0))
-        else:
-            cleaned.append((r, g, b, a))
-    im.putdata(cleaned)
-    bbox = im.getbbox()
-    if bbox:
-        # Recargar original y recortar al bbox (conserva colores del logo)
-        im0 = Image.open(path_str).convert("RGBA")
-        # Aplicar misma máscara de fondo en el crop
-        im0 = im0.crop(bbox)
-        # Re-aplicar transparencia de márgenes en el recorte
-        pix = []
-        for r, g, b, a in im0.getdata():
-            if a < 10 or (r < 30 and g < 30 and b < 30) or (r > 248 and g > 248 and b > 248):
-                pix.append((0, 0, 0, 0))
-            else:
-                pix.append((r, g, b, a))
-        im0.putdata(pix)
-        im = im0
-    buf = BytesIO()
-    im.save(buf, format="PNG")
-    return buf.getvalue()
+    return processed_logo_png(Path(path_str), "croquis")
 
 
 def _croquis_logo_reader(path: Path) -> ImageReader:
@@ -165,14 +139,7 @@ def _croquis_logo_reader(path: Path) -> ImageReader:
 
 def _draw_logos(c: Canvas, box: Box, y_top: float, pad: float) -> float:
     """Logo CESIEG propio del croquis (no reutiliza el crop solo-negro de strip)."""
-    paths = resolve_logo_paths()
-    path = None
-    for p in paths:
-        if "cesieg" in p.stem.lower():
-            path = p
-            break
-    if path is None and paths:
-        path = paths[0]
+    path = primary_logo_path()
     if path is None:
         return y_top
 
@@ -335,8 +302,8 @@ def _poly_swatch(c: Canvas, x: float, y: float, fill: str, stroke: str, *, hatch
         c.rect(x, y0, w, h, stroke=1, fill=0)
 
 
-def _point_swatch(c: Canvas, x: float, y: float):
-    c.setFillColor(black)
+def _point_swatch(c: Canvas, x: float, y: float, color: Optional[str] = None):
+    c.setFillColor(HexColor(color) if color else black)
     c.circle(x + 13, y + 3, 2.2, fill=1, stroke=0)
 
 
@@ -411,16 +378,20 @@ def draw_croquis_panel(
     content: CroquisPanelContent,
     *,
     legend_items: Optional[Sequence[Any]] = None,
+    compose: Optional[PanelComposeSpec] = None,
+    symbology: Optional[list[dict[str, Any]]] = None,
+    layer_symbols: Optional[dict[str, Any]] = None,
 ) -> None:
     """Dibuja el panel derecho; huecos iguales entre bloques principales."""
     del legend_items
-    t = _fs(box)
+    cmp = compose if isinstance(compose, PanelComposeSpec) else parse_panel_compose(None, kind="croquis")
+    t = _fs(box, cmp.type_scale)
     pad = t["pad"]
     x0 = box.x + pad
     x1 = box.x2 - pad
     content_w = x1 - x0
     # Fecha / advertencia levantadas del borde inferior
-    bottom_lift = max(48.0, pad * 3.5)
+    bottom_lift = max(float(cmp.bottom_lift_min), pad * float(cmp.bottom_lift_pad_mult))
     bottom = box.y + pad + bottom_lift
 
     g: dict[str, Canvas] = {"c": c}
@@ -441,65 +412,16 @@ def draw_croquis_panel(
             y -= t["title"] * 1.35
         return y - t["section_gap"]
 
+    if symbology is None:
+        symbology = cmp.symbology
+    sym_sections = symbology if symbology is not None else default_panel_symbology("croquis")
+    sym_sections = apply_layer_styles(sym_sections, layer_symbols)
+
     def block_sym(y: float) -> float:
-        cv = g["c"]
-        sg = t["section_gap"]
-        row = t["row"]
-        y = _section(cv, x0, y, "SIMBOLOGÍA", t["section"], after=sg * 0.35)
-        y = _section(cv, x0, y, "Vías de comunicación", t["small"], after=sg)
-        y = _leaders(
-            cv, x0, y, "Carretera", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _line_swatch(cv, sx, sy, "#212121", 2.2),
+        return draw_symbology_block(
+            g["c"], sym_sections, x0=x0, x1=x1, y=y, t=t,
+            default_swatch_w=28.0, section_lead=SECTION_LEAD["croquis"],
         )
-        y = _leaders(
-            cv, x0, y, "Carretera", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _mixed_double_swatch(cv, sx, sy),
-        )
-        y = _leaders(
-            cv, x0, y, "Brecha", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _line_swatch(cv, sx, sy, "#212121", 0.9, [1.5, 2.2]),
-        )
-        y = _leaders(
-            cv, x0, y, "Ferrocarril", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _line_swatch(cv, sx, sy, "#212121", 1.2, [2, 2]),
-        )
-        y = _section(cv, x0, y - sg * 0.4, "Rasgos hidrográficos", t["small"], after=sg)
-        y = _leaders(
-            cv, x0, y, "Corriente perenne", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _line_swatch(cv, sx, sy, _HYDRO_LINE, 1.3),
-        )
-        y = _leaders(
-            cv, x0, y, "Cuerpo de agua", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _poly_swatch(cv, sx, sy, _HYDRO_FILL, _HYDRO_STROKE),
-        )
-        y = _section(cv, x0, y - sg * 0.4, "Marco geoestadístico", t["small"], after=sg)
-        y = _leaders(
-            cv, x0, y, "Estatal", x1, t["body"], row=row, swatch_w=34.0,
-            draw_swatch=lambda sx, sy: _estatal_cross_swatch(cv, sx, sy),
-        )
-        y = _leaders(
-            cv, x0, y, "Límite municipal", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _line_swatch(cv, sx, sy, "#24C200", 2.8, [8, 6]),
-        )
-        y = _leaders(
-            cv, x0, y, "AGEB rural", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _line_swatch(cv, sx, sy, "#FFAA00", 2.6, [7, 4]),
-        )
-        y = _leaders(
-            cv, x0, y, "Localidad urbana", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _poly_swatch(cv, sx, sy, _URBAN_FILL, "#B2B2B2"),
-        )
-        y = _leaders(
-            cv, x0, y, "Rural amanzanada", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _poly_swatch(
-                cv, sx, sy, _URBAN_FILL, "#B2B2B2", hatch=True
-            ),
-        )
-        y = _leaders(
-            cv, x0, y, "Rural (punto)", x1, t["body"], row=row,
-            draw_swatch=lambda sx, sy: _point_swatch(cv, sx, sy),
-        )
-        return y
 
     def block_claves(y: float) -> float:
         cv = g["c"]
@@ -555,7 +477,11 @@ def draw_croquis_panel(
         sg = t["section_gap"]
         y = _section(cv, x0, y, "ÍNDICE DE ARMADO", t["section"], after=sg)
         idx_w = content_w
-        idx_h = min(idx_w * 0.88, max(140.0, box.height * 0.12), 220.0)
+        idx_h = min(
+            idx_w * float(cmp.index_h_ratio_w),
+            max(float(cmp.index_h_min), box.height * float(cmp.index_h_frac)),
+            float(cmp.index_h_max),
+        )
         idx_box = Box(x0, y - idx_h, idx_w, idx_h)
         _draw_index(cv, idx_box, content.index_geom)
         y = idx_box.y - sg
@@ -639,16 +565,18 @@ def draw_croquis_panel(
     warn_h = _estimate_warn_height()
     # Zona inferior fija (advertencia + fecha), ya levantada con bottom_lift
     warn_top = bottom + fecha_h + warn_h
-    content_floor = warn_top + 16.0
+    content_floor = warn_top + float(cmp.warn_floor_pad)
 
     # --- Medición (canvas descartable) para huecos iguales ---
-    content_blocks: list[Callable[[float], float]] = [
-        block_sym,
-        block_claves,
-        block_id,
-        block_index,
-        block_ref,
-    ]
+    block_map: dict[str, Callable[[float], float]] = {
+        "simbologia": block_sym,
+        "claves": block_claves,
+        "identificacion": block_id,
+        "indice": block_index,
+        "referencia": block_ref,
+    }
+    enabled = cmp.enabled_blocks() or ("simbologia",)
+    content_blocks: list[Callable[[float], float]] = [block_map[k] for k in enabled if k in block_map]
     g["c"] = Canvas(BytesIO())
     y_m = block_header(box.y2)
     y_after_header = y_m
@@ -664,9 +592,10 @@ def draw_croquis_panel(
     avail = max(40.0, y_after_header - content_floor)
     n_gaps = max(1, len(content_blocks) - 1)
     equal_gap = (avail - total_blocks_h) / n_gaps
-    # Mismo aire entre los 5 bloques; si falta espacio, reducir hueco (no inventar)
-    if equal_gap > 56.0:
-        equal_gap = 56.0
+    # Mismo aire entre bloques; tope = gap_max del compose
+    gap_cap = float(cmp.gap_max)
+    if equal_gap > gap_cap:
+        equal_gap = gap_cap
     elif equal_gap < 0.0:
         equal_gap = 0.0
     elif equal_gap < 8.0:

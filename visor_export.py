@@ -58,17 +58,12 @@ def layer_uses_cvegeo_filter(conn, cfg: Dict[str, Any]) -> bool:
 
 
 def layer_geom_column(conn, cfg: Dict[str, Any]) -> str:
-    if cfg.get("geom_column"):
-        return str(cfg["geom_column"])
-    if cfg.get("from_sql"):
-        return "the_geom"
-    table = cfg.get("table") or ""
-    if not table:
-        return "the_geom"
-    return (
-        resolve_column(conn, GEO_SCHEMA, table, ("the_geom", "geom", "wkb_geometry"))
-        or "the_geom"
-    )
+    """Columna de geometría: catálogo (`data.geom_column`) o `the_geom` canónico.
+
+    No se busca una columna `geom`: en este stack la geometría de `geo.*` es `the_geom`.
+    """
+    col = str(cfg.get("geom_column") or "").strip()
+    return col or "the_geom"
 
 
 def table_attribute_columns(

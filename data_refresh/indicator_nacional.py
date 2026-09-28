@@ -30,6 +30,19 @@ from tables import SCHEMA, T_TAB_NACIONAL
 logger = logging.getLogger(__name__)
 
 
+def _refresh_skips_atlas() -> bool:
+    """Portal/refresh en AMIGO: no exigir atlas.tab_* en la instancia."""
+    try:
+        from amigo.settings import get_amigo_settings
+
+        s = get_amigo_settings()
+        write = (s.get("data_refresh_amigo_write") or "").strip().lower()
+        src = (s.get("indicators_data_source") or "").strip().lower()
+        return write == "amigo_only" or src in ("amigo", "dual")
+    except Exception:
+        return False
+
+
 def _nat_key_cols(conn) -> Tuple[str, str]:
     col_ent = resolve_column(conn, SCHEMA, T_TAB_NACIONAL, ("ent", "ENT", "cve_ent", "CVE_ENT"))
     col_nom = resolve_column(
@@ -38,6 +51,27 @@ def _nat_key_cols(conn) -> Tuple[str, str]:
     if not col_ent or not col_nom:
         raise ValueError("TAB_NACIONAL_SIN_ENT_NOM: faltan columnas ent/nom_ent")
     return col_ent, col_nom
+
+
+def resolve_nat_key_cols() -> Tuple[str, str]:
+    """
+    Columnas clave para merge atlas.
+    En amigo_only no se consulta tab_nacional de la instancia (puede no existir).
+    """
+    try:
+        from amigo.settings import get_amigo_settings
+
+        if (get_amigo_settings().get("data_refresh_amigo_write") or "").strip().lower() == "amigo_only":
+            return "ent", "nom_ent"
+    except Exception:
+        pass
+    for opener in (get_legacy_atlas_db, get_db):
+        try:
+            with opener() as conn:
+                return _nat_key_cols(conn)
+        except Exception as exc:
+            logger.debug("nat_key_cols vía %s omitido: %s", opener.__name__, exc)
+    return "ent", "nom_ent"
 
 
 def _is_nat_special(nom: str, ent: str) -> bool:
@@ -70,6 +104,8 @@ def prod_entity_ents(col_ent: str, col_nom: str) -> List[str]:
                     return out
     except Exception:
         pass
+    if _refresh_skips_atlas():
+        return [f"{i:02d}" for i in range(1, 33)]
     try:
         with get_legacy_atlas_db() as conn:
             with conn.cursor() as cur:
@@ -95,17 +131,23 @@ def prod_entity_ents(col_ent: str, col_nom: str) -> List[str]:
 
 
 def prod_special_noms_nat(col_nom: str) -> Dict[str, bool]:
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT LOWER(TRIM(BOTH FROM "{col_nom}"::text)) AS nom
-                  FROM "{SCHEMA}"."{T_TAB_NACIONAL}"
-                 WHERE LOWER(TRIM(BOTH FROM "{col_nom}"::text)) IN ('nacional', 'estatal')
-                """
-            )
-            found = {str(r["nom"]) for r in (cur.fetchall() or []) if r.get("nom")}
-    return {"nacional": "nacional" in found, "estatal": "estatal" in found}
+    """Filas especiales: en amigo_only se asumen Nacional/Estatal disponibles."""
+    if _refresh_skips_atlas():
+        return {"nacional": True, "estatal": True}
+    try:
+        with get_legacy_atlas_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT LOWER(TRIM(BOTH FROM "{col_nom}"::text)) AS nom
+                      FROM "{SCHEMA}"."{T_TAB_NACIONAL}"
+                     WHERE LOWER(TRIM(BOTH FROM "{col_nom}"::text)) IN ('nacional', 'estatal')
+                    """
+                )
+                found = {str(r["nom"]) for r in (cur.fetchall() or []) if r.get("nom")}
+        return {"nacional": "nacional" in found, "estatal": "estatal" in found}
+    except Exception:
+        return {"nacional": True, "estatal": True}
 
 
 def build_nacional_template_entry(
@@ -144,6 +186,7 @@ def build_report_nacional(
     nom_col: Optional[str],
     col_ent_db: str,
     col_nom_db: str,
+    cve_ent: Optional[str] = None,
 ) -> Dict[str, Any]:
     prod_ents = set(prod_entity_ents(col_ent_db, col_nom_db))
     csv_ents: set = set()
@@ -241,24 +284,42 @@ def build_report_nacional(
         csv_h = m0["csv_header"]
         changed = 0
         sample: List[Dict[str, Any]] = []
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"""
-                    SELECT TRIM(BOTH FROM "{col_ent_db}"::text) AS ent,
-                           "{col}" AS val
-                      FROM "{SCHEMA}"."{T_TAB_NACIONAL}"
-                     WHERE TRIM(BOTH FROM "{col_ent_db}"::text) ~ '^[0-9]{{2}}$'
-                       AND TRIM(BOTH FROM "{col_ent_db}"::text)::int BETWEEN 1 AND 32
-                       AND LOWER(TRIM(BOTH FROM COALESCE("{col_nom_db}"::text, '')))
-                           NOT IN ('nacional', 'estatal')
-                    """
-                )
-                prod_map = {}
-                for r in cur.fetchall() or []:
-                    e = _normalize_ent(r.get("ent"))
-                    if e:
-                        prod_map[e] = r.get("val")
+        prod_map: Dict[str, Any] = {}
+        # Preferir valores AMIGO; fallback legacy tab_nacional; nunca get_db de instancia sin atlas
+        try:
+            from amigo.mold_fill import load_nacional_mold_values
+
+            fill = load_nacional_mold_values(
+                str(template.get("id") or ""), [m0], cve_ent=cve_ent
+            )
+            by_ent = fill.get("by_ent") or {}
+            header = str(m0.get("column") or "")
+            for ent_k, vals in by_ent.items():
+                if isinstance(vals, dict) and header in vals:
+                    prod_map[str(ent_k)] = vals.get(header)
+        except Exception as fill_exc:
+            logger.debug("deltas AMIGO nacional omitidos: %s", fill_exc)
+        if not prod_map and not _refresh_skips_atlas():
+            try:
+                with get_legacy_atlas_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"""
+                            SELECT TRIM(BOTH FROM "{col_ent_db}"::text) AS ent,
+                                   "{col}" AS val
+                              FROM "{SCHEMA}"."{T_TAB_NACIONAL}"
+                             WHERE TRIM(BOTH FROM "{col_ent_db}"::text) ~ '^[0-9]{{2}}$'
+                               AND TRIM(BOTH FROM "{col_ent_db}"::text)::int BETWEEN 1 AND 32
+                               AND LOWER(TRIM(BOTH FROM COALESCE("{col_nom_db}"::text, '')))
+                                   NOT IN ('nacional', 'estatal')
+                            """
+                        )
+                        for r in cur.fetchall() or []:
+                            e = _normalize_ent(r.get("ent"))
+                            if e:
+                                prod_map[e] = r.get("val")
+            except Exception as legacy_exc:
+                logger.debug("deltas legacy nacional omitidos: %s", legacy_exc)
         for row in rows:
             nom = (row.get(nom_col) or "").strip().lower() if nom_col else ""
             ent = _normalize_ent(row.get(ent_col))
@@ -381,9 +442,9 @@ def create_nacional_job(
     filename: str,
     template: Dict[str, Any],
     user_id: Optional[int] = None,
+    cve_ent: Optional[str] = None,
 ) -> Dict[str, Any]:
-    with get_db() as conn:
-        col_ent_db, col_nom_db = _nat_key_cols(conn)
+    col_ent_db, col_nom_db = resolve_nat_key_cols()
 
     headers, rows = _decode_tabular(content, filename)
     header_map = _norm_header_map(headers)
@@ -422,9 +483,13 @@ def create_nacional_job(
         nom_col=nom_col,
         col_ent_db=col_ent_db,
         col_nom_db=col_nom_db,
+        cve_ent=cve_ent,
     )
     report["filename"] = filename or "upload.xlsx"
     report["nat_key_cols"] = {"ent": col_ent_db, "nom_ent": col_nom_db}
+    from data_refresh.session_ent import stamp_refresh_home
+
+    stamp_refresh_home(report, cve_ent=cve_ent)
 
     if report["validation"]["level"] == "block":
         job_id = new_job_id()
@@ -494,8 +559,17 @@ def create_nacional_job(
     return get_job(job_id) or {"id": job_id, "status": "ready", "report": report}
 
 
-def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
+def apply_nacional_job(
+    job_id: str,
+    *,
+    user_id: Optional[int] = None,
+    user: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     import time
+    from contextlib import nullcontext
+
+    from amigo.session_instance import instance_scope
+    from data_refresh.session_ent import assert_refresh_write_scope
 
     jid = assert_job_id(job_id)
     job = get_job(jid)
@@ -513,6 +587,10 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
     metrics = report.get("mapped_metrics") or []
     if not metrics:
         raise ValueError("NO_METRICS")
+
+    home = assert_refresh_write_scope(user=user, job=job)
+    home_ent = home["resolved_ent"]
+    home_ck = home["connection_key"]
 
     template_id = str(report.get("template_id") or "").strip()
     amigo_write_mode = "off"
@@ -532,29 +610,31 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
     col_ent_db = keys.get("ent")
     col_nom_db = keys.get("nom_ent")
     if not col_ent_db or not col_nom_db:
-        try:
-            with get_legacy_atlas_db() as conn:
-                col_ent_db, col_nom_db = _nat_key_cols(conn)
-        except Exception:
-            with get_db() as conn:
-                col_ent_db, col_nom_db = _nat_key_cols(conn)
+        col_ent_db, col_nom_db = resolve_nat_key_cols()
 
     col_ent_db = _qident(col_ent_db)
     col_nom_db = _qident(col_nom_db)
 
     t0 = time.monotonic()
-    update_job(jid, status="applying")
-
     version_meta = None
-    if write_atlas:
-        try:
-            from data_refresh.versions import snapshot_table_as_version
+    if write_amigo:
+        from data_refresh.versions import snapshot_valor_as_version
 
+        try:
+            version_meta = snapshot_valor_as_version(job_id=jid)
+        except Exception as snap_exc:
+            raise ValueError(f"SNAPSHOT_VALOR_FAILED:{snap_exc}") from snap_exc
+    elif write_atlas:
+        from data_refresh.versions import snapshot_table_as_version
+
+        try:
             version_meta = snapshot_table_as_version(
                 table_name=T_TAB_NACIONAL, job_id=jid, kind="indicator"
             )
         except Exception as snap_exc:
-            logger.warning("Snapshot tab_nacional falló: %s", snap_exc)
+            raise ValueError(f"SNAPSHOT_ATLAS_FAILED:{snap_exc}") from snap_exc
+
+    update_job(jid, status="applying")
 
     ent_updated = 0
     special_updated = 0
@@ -578,12 +658,16 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
                 "reason": f"template_sin_mapa:{template_id or '?'}",
                 "mode": amigo_write_mode,
             }
-        rows = fetch_staging_rows(stg)
-        out = write_valor_from_nacional_staging_rows(
-            template_id=template_id,
-            staging_rows=rows,
-            mapped_metrics=metrics,
-        )
+        scope = instance_scope(home_ck) if home_ck else nullcontext()
+        with scope:
+            rows = fetch_staging_rows(stg)
+            out = write_valor_from_nacional_staging_rows(
+                template_id=template_id,
+                staging_rows=rows,
+                mapped_metrics=metrics,
+                cve_ent=home_ent,
+                connection_key=home_ck or None,
+            )
         out["mode"] = amigo_write_mode
         if out.get("skipped") and out.get("reason") == "sin_metricas_mapeadas":
             raise ValueError(
@@ -691,10 +775,20 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
         amigo_ok = bool(amigo_summary.get("ok") or amigo_summary.get("skipped")) or (
             not write_amigo
         )
+        amigo_ins = int(amigo_summary.get("upserts_inserted") or 0)
+        amigo_upd = int(amigo_summary.get("upserts_updated") or 0)
+        amigo_cells = amigo_ins + amigo_upd
+        dest_ok = bool(home_ent and home_ck)
         report["applied"] = True
         report["phase"] = "applied"
         report["progress"] = 100
         report["label"] = "Indicadores nacionales actualizados"
+        report["cve_ent"] = home_ent
+        report["request_ent"] = home["request_ent"]
+        report["resolved_ent"] = home_ent
+        report["instance_db"] = home.get("instance_db")
+        if home_ck:
+            report["connection_key"] = home_ck
         report["apply_summary"] = {
             "rows_entities_updated": ent_updated,
             "rows_municipal_updated": ent_updated,
@@ -711,8 +805,20 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
             },
             "amigo_write": amigo_summary,
             "atlas_write": write_atlas,
+            "request_ent": home["request_ent"],
+            "resolved_ent": home_ent,
+            "cve_ent": home_ent,
+            "connection_key": home_ck,
+            "instance_db": home.get("instance_db"),
             "elapsed_seconds": elapsed,
             "checks": [
+                {
+                    "ok": dest_ok,
+                    "label": (
+                        f"Destino {home.get('instance_db') or home_ck} "
+                        f"(request_ent={home['request_ent']} resolved_ent={home_ent})"
+                    ),
+                },
                 {
                     "ok": True,
                     "label": (
@@ -721,21 +827,26 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
                         else "Merge por columnas aplicado (tab_nacional)"
                     ),
                 },
-                {"ok": True, "label": f"Entidades actualizadas: {ent_updated}"},
+                {
+                    "ok": True,
+                    "label": (
+                        f"Celdas AMIGO escritas: {amigo_cells}"
+                        if not write_atlas
+                        else f"Entidades actualizadas: {ent_updated}"
+                    ),
+                },
                 {
                     "ok": True,
                     "label": f"Filas Nacional/Estatal actualizadas: {special_updated}",
                 },
                 {
-                    "ok": bool((version_meta or {}).get("backup_table")) or not write_atlas,
+                    "ok": bool((version_meta or {}).get("backup_table")),
                     "label": (
-                        f"Snapshot: {(version_meta or {}).get('backup_table')}"
+                        f"Snapshot restaurable: "
+                        f"{(version_meta or {}).get('schema_name') or 'indicadores'}."
+                        f"{(version_meta or {}).get('backup_table')}"
                         if (version_meta or {}).get("backup_table")
-                        else (
-                            "Snapshot omitido (amigo_only)"
-                            if not write_atlas
-                            else "Snapshot no disponible"
-                        )
+                        else "Snapshot no disponible"
                     ),
                 },
                 {
@@ -745,9 +856,8 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
                 {
                     "ok": amigo_ok,
                     "label": (
-                        f"AMIGO valor: "
-                        f"+{amigo_summary.get('upserts_inserted', 0)} "
-                        f"~{amigo_summary.get('upserts_updated', 0)}"
+                        f"AMIGO valor {home_ent}: "
+                        f"+{amigo_ins} nuevas, {amigo_upd} actualizadas"
                         if write_amigo and not amigo_summary.get("skipped")
                         else (
                             f"AMIGO omitido ({amigo_summary.get('reason') or amigo_write_mode})"
@@ -760,6 +870,12 @@ def apply_nacional_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[st
         }
         update_job(jid, status="applied", report=report, error_message="")
         _drop_staging(stg)
+        try:
+            from amigo.explorador_slice import invalidate_explorador_amigo_caches
+
+            invalidate_explorador_amigo_caches(home_ent)
+        except Exception:
+            logger.warning("invalidate explorador AMIGO omitido", exc_info=True)
         return get_job(jid) or job
     except Exception as exc:
         update_job(jid, status="ready", error_message=str(exc)[:800])
@@ -806,7 +922,9 @@ def _fetch_nat_rows(
     return ents, special
 
 
-def build_nacional_mold_xlsx(template: Dict[str, Any]) -> Tuple[str, bytes]:
+def build_nacional_mold_xlsx(
+    template: Dict[str, Any], *, cve_ent: Optional[str] = None
+) -> Tuple[str, bytes]:
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font, PatternFill
@@ -833,7 +951,9 @@ def build_nacional_mold_xlsx(template: Dict[str, Any]) -> Tuple[str, bytes]:
     try:
         from amigo.mold_fill import load_nacional_mold_values
 
-        fill = load_nacional_mold_values(str(template.get("id") or ""), metrics)
+        fill = load_nacional_mold_values(
+            str(template.get("id") or ""), metrics, cve_ent=cve_ent
+        )
     except Exception as fill_exc:
         logger.warning("Prellenado molde nacional omitido: %s", fill_exc)
 
@@ -971,9 +1091,15 @@ def build_nacional_synthetic_xlsx(
     jitter = max(0.01, min(float(jitter_pct), 0.5))
     rng = random.Random(seed_i)
 
-    with get_db() as conn:
-        col_ent, col_nom = _nat_key_cols(conn)
-    ents, special = _fetch_nat_rows(metrics, col_ent, col_nom)
+    try:
+        with get_db() as conn:
+            col_ent, col_nom = _nat_key_cols(conn)
+        ents, special = _fetch_nat_rows(metrics, col_ent, col_nom)
+    except RuntimeError as exc:
+        raise ValueError(
+            "SINTETICO_NACIONAL_REQUIERE_LEGACY: el Excel de prueba nacional "
+            "necesita LEGACY_ATLAS_DATABASE_URL (tab_nacional)."
+        ) from exc
     if not ents:
         raise ValueError("SIN_ENTIDADES_EN_BD")
 

@@ -107,7 +107,11 @@ def get_amigo_settings() -> dict[str, Any]:
     if source not in ("legacy", "amigo", "dual"):
         source = "legacy"
 
-    default_ent = (os.getenv("AMIGO_DEFAULT_ENT") or "12").strip() or "12"
+    # Vacío permitido en modo nacional (sin home territorial implícito).
+    # En estatal es obligatorio; TerritoryResolver falla si falta.
+    raw_default = (os.getenv("AMIGO_DEFAULT_ENT") or "").strip()
+    digits = "".join(ch for ch in raw_default if ch.isdigit())
+    default_ent = digits.zfill(2)[-2:] if digits else ""
 
     # off | dual | amigo_only — escritura Refresh Studio → indicadores.valor
     # P3b lab: preferir amigo_only vía .env (DATA_REFRESH_AMIGO_WRITE=amigo_only);

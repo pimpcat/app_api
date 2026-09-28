@@ -1,2 +1,10 @@
 gunicorn.ctl
 *.ctl
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+*.zip
+_tmp_*

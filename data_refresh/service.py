@@ -29,6 +29,7 @@ from visor_shp_import import (
     _extract_shp_dir,
     _feature_count,
     _find_shp_file,
+    _geo_dsn_for_ogr,
     _geometry_type,
     _geometry_type_detail,
     _list_columns,
@@ -845,6 +846,16 @@ def _phase_report(
     }
     if extra:
         out.update(extra)
+    ck = str(out.get("connection_key") or "").strip()
+    if not ck:
+        try:
+            from amigo.session_instance import get_instance_key
+
+            ck = (get_instance_key() or "").strip()
+        except Exception:
+            ck = ""
+    if ck:
+        out["connection_key"] = ck
     return out
 
 
@@ -854,6 +865,7 @@ def enqueue_job_from_upload(
     filename: str,
     target_table: str,
     user_id: Optional[int] = None,
+    dbf_encoding: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Acepta el archivo, crea el job y deja el trabajo pesado para ``run_job_pipeline``."""
     target = assert_table_name(target_table)
@@ -873,26 +885,39 @@ def enqueue_job_from_upload(
     archive.write_bytes(content)
     _JOB_WORKDIRS[job_id] = work
 
+    report = _phase_report(
+        filename=filename or archive.name,
+        phase="queued",
+        progress=15,
+        label="En cola: importación pendiente",
+    )
+    if dbf_encoding:
+        report["dbf_encoding"] = dbf_encoding
+
     insert_job(
         job_id=job_id,
         user_id=user_id,
         target_table=target,
         staging_table=stg,
         status="queued",
-        report=_phase_report(
-            filename=filename or archive.name,
-            phase="queued",
-            progress=15,
-            label="En cola: importación pendiente",
-        ),
+        report=report,
     )
     return get_job(job_id) or {
         "id": job_id,
         "status": "queued",
         "target_table": target,
         "staging_table": stg,
-        "report": {},
+        "report": report,
     }
+
+
+def _job_instance_scope(job: Optional[Dict[str, Any]]):
+    from contextlib import nullcontext
+
+    from amigo.session_instance import instance_scope
+
+    key = str(((job or {}).get("report") or {}).get("connection_key") or "").strip()
+    return instance_scope(key) if key else nullcontext()
 
 
 def run_job_pipeline(job_id: str) -> None:
@@ -907,8 +932,24 @@ def run_job_pipeline(job_id: str) -> None:
     target = assert_table_name(job["target_table"])
     stg = (job.get("staging_table") or staging_table_name(job_id)).strip()
     filename = str((job.get("report") or {}).get("filename") or "upload")
+    dbf_encoding = (job.get("report") or {}).get("dbf_encoding")
     work = _JOB_WORKDIRS.get(job_id)
 
+    with _job_instance_scope(job):
+        _run_job_pipeline_inner(
+            job_id, target, stg, filename, work, dbf_encoding=dbf_encoding
+        )
+
+
+def _run_job_pipeline_inner(
+    job_id: str,
+    target: str,
+    stg: str,
+    filename: str,
+    work,
+    *,
+    dbf_encoding: Optional[str] = None,
+) -> None:
     try:
         if not work or not work.exists():
             cur = get_job(job_id)
@@ -929,6 +970,7 @@ def run_job_pipeline(job_id: str) -> None:
                 phase="importing",
                 progress=35,
                 label="Importando SHP a staging (ogr2ogr)…",
+                extra={"dbf_encoding": dbf_encoding} if dbf_encoding else None,
             ),
         )
         _drop_table(STAGING_SCHEMA, stg)
@@ -936,7 +978,29 @@ def run_job_pipeline(job_id: str) -> None:
         shp_path = _find_shp_file(folder)
         # Capas punto: importar como POINT (evita MULTIPOINT por PROMOTE_TO_MULTI).
         nlt = "POINT" if _geometry_type(GEO_SCHEMA, target) == "point" else "PROMOTE_TO_MULTI"
-        _ogr2ogr_import(shp_path, stg, STAGING_SCHEMA, nlt=nlt)
+        enc_meta = _ogr2ogr_import(
+            shp_path,
+            stg,
+            STAGING_SCHEMA,
+            nlt=nlt,
+            database_url=_geo_dsn_for_ogr(),
+            dbf_encoding=dbf_encoding if isinstance(dbf_encoding, str) else None,
+        )
+        update_job(
+            job_id,
+            report=_phase_report(
+                filename=filename,
+                phase="importing",
+                progress=40,
+                label="SHP importado a staging",
+                extra={
+                    "dbf_encoding": dbf_encoding,
+                    "dbf_encoding_applied": enc_meta.get("encoding"),
+                    "dbf_encoding_source": enc_meta.get("source"),
+                    "dbf_encoding_warning": enc_meta.get("warning"),
+                },
+            ),
+        )
 
         if not _table_exists(STAGING_SCHEMA, stg):
             raise RuntimeError("STAGING_IMPORT_FAILED")
@@ -972,6 +1036,18 @@ def run_job_pipeline(job_id: str) -> None:
         report["phase"] = "ready"
         report["progress"] = 100
         report["label"] = "Comparación lista"
+        ck = str(
+            (((get_job(job_id) or {}).get("report") or {}).get("connection_key") or "")
+        ).strip()
+        if not ck:
+            try:
+                from amigo.session_instance import get_instance_key
+
+                ck = get_instance_key() or ""
+            except Exception:
+                ck = ""
+        if ck:
+            report["connection_key"] = ck
 
         cur_job = get_job(job_id)
         if cur_job and cur_job.get("status") == "cancelled":
@@ -1030,9 +1106,10 @@ def create_job_from_upload(
     return out
 
 
-def apply_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
+def apply_job(job_id: str, *, user_id: Optional[int] = None, user: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     import time
 
+    from data_refresh.session_ent import assert_refresh_write_scope
     from data_refresh.versions import register_version, version_backup_name
 
     jid = assert_job_id(job_id)
@@ -1045,6 +1122,8 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
     report0 = job.get("report") or {}
     if (report0.get("validation") or {}).get("level") == "block":
         raise ValueError("JOB_BLOCKED_VALIDATION")
+
+    assert_refresh_write_scope(user=user, job=job)
 
     target = assert_table_name(job["target_table"])
     stg = (job.get("staging_table") or staging_table_name(jid)).strip()
@@ -1093,6 +1172,7 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None) -> Dict[str, Any]:
                 backup_table=ver_name,
                 job_id=jid,
                 kind="spatial",
+                schema_name=GEO_SCHEMA,
             )
         except Exception as ver_exc:
             logger.warning("No se registró versión %s: %s", ver_name, ver_exc)

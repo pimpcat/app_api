@@ -68,32 +68,11 @@ def _packages_root() -> Path:
 
 
 def _global_domain_path(domain: str) -> Optional[Path]:
-    """Delega al resolver canónico de cada loader (sin romper comportamiento)."""
+    """Ruta global del nodo (sin paquete de instancia)."""
     try:
-        if domain == "indicators":
-            from indicators_catalog_loader import indicators_catalog_path
+        from catalog_global_paths import try_global_catalog_path
 
-            return Path(indicators_catalog_path())
-        if domain == "visor":
-            from visor_catalog_loader import catalog_path as visor_catalog_path
-
-            return Path(visor_catalog_path())
-        if domain == "visor_analysis":
-            from visor_analysis_loader import analysis_catalog_path
-
-            return Path(analysis_catalog_path())
-        if domain == "geography":
-            from geography_context.catalog_loader import geography_catalog_path
-
-            return Path(geography_catalog_path())
-        if domain == "inv":
-            from inv_engine.catalog_loader import inv_catalog_path
-
-            return Path(inv_catalog_path())
-        if domain == "explorer":
-            from explorer_catalog_loader import explorer_catalog_path
-
-            return Path(explorer_catalog_path())
+        return try_global_catalog_path(domain)
     except Exception as exc:
         logger.debug("global path %s: %s", domain, exc)
     return None
@@ -132,32 +111,39 @@ def resolve_package(
 ) -> CatalogPackage:
     """
     Resuelve paquete de presentación.
-    Orden: connection_key explícito → TerritoryResolver(cve_ent|default) → amigo_12_gro.
+    Orden: connection_key explícito → TerritoryResolver(cve_ent|default estatal).
+    Con connection_key (JWT Studio) no exige cve_ent en modo nacional.
     """
-    from amigo.settings import get_amigo_settings
+    from amigo.session_instance import ent_from_connection_key
+    from amigo.territory_resolver import TerritoryNotFoundError, TerritoryResolver, normalize_cve_ent
 
-    settings = get_amigo_settings()
     key = (connection_key or "").strip()
-    ent = (cve_ent or settings.get("default_ent") or "12").strip().zfill(2)[-2:]
-    instancia = "GRO"
-    source = "fallback"
+    instancia = ""
+    source = "resolver"
 
-    if not key:
+    if key:
+        # Instancia ya conocida (login admin): no llamar normalize_cve_ent(None).
+        ent = "".join(ch for ch in str(cve_ent or "") if ch.isdigit())
+        ent = ent.zfill(2)[-2:] if len(ent) >= 2 else ""
+        if not ent:
+            ent = ent_from_connection_key(key) or ""
+        source = "connection_key"
+    else:
+        ent = normalize_cve_ent(cve_ent)
         try:
-            from amigo.territory_resolver import TerritoryResolver
-
             ctx = TerritoryResolver().resolve(ent, None)
             key = (ctx.connection_key or "").strip()
-            instancia = (ctx.instancia_clave or instancia).strip() or instancia
+            instancia = (ctx.instancia_clave or "").strip()
             ent = (ctx.cve_ent or ent).strip().zfill(2)[-2:]
             source = "resolver"
         except Exception as exc:
             logger.debug("resolver package: %s", exc)
-            key = "amigo_12_gro"
-            source = "fallback"
+            raise TerritoryNotFoundError(
+                f"Sin paquete de catálogo para cve_ent={ent}: {exc}"
+            ) from exc
 
     if not key:
-        key = "amigo_12_gro"
+        raise TerritoryNotFoundError(f"Sin connection_key para cve_ent={ent}")
 
     package_id = key
     manifest = _read_manifest(package_id)

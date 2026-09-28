@@ -399,6 +399,33 @@ def _carto_default_src(
     return _probe_marco_source_srid(conn)
 
 
+def _layer_default_src(
+    conn,
+    *,
+    use_carto: bool,
+    schema: Optional[str],
+    table_name: str,
+    cve_mun: Optional[str] = None,
+    cve_loc: Optional[str] = None,
+) -> int:
+    """SRID origen efectivo (cartography o capas bare geo / CORE)."""
+    if use_carto:
+        return _carto_default_src(
+            conn,
+            table_name,
+            schema=schema or "marco",
+            cve_mun=cve_mun,
+            cve_loc=cve_loc,
+        )
+    return _source_srid_for_table(
+        conn,
+        schema or _operational_schema(),
+        table_name,
+        cve_mun=cve_mun,
+        cve_loc=cve_loc,
+    )
+
+
 def _force_src_sql(geom_col: str, default_src: int) -> str:
     """
     Reetiqueta SRID sin reproyectar coordenadas.
@@ -415,53 +442,73 @@ def _safe_ident(name: str) -> str:
 
 
 def _qualify(schema: Optional[str], table: str) -> str:
+    """schema.tabla (cartography) o capa bare en GEO_SCHEMA (AMIGO 2.0)."""
     t = _safe_ident(table)
     if schema:
         return f'"{_safe_ident(schema)}"."{t}"'
-    from tables import qualified
+    from tables import qualified_geo
 
-    return qualified(t)
+    return qualified_geo(t)
 
 
-def _db_cm(use_cartography: bool):
+def _operational_schema() -> str:
+    """Esquema de capas bare (c_mun, …) en BD operativa — no ATLAS_SCHEMA legacy."""
+    from tables import GEO_SCHEMA
+
+    return str(GEO_SCHEMA or "geo").strip() or "geo"
+
+
+# Marco nacional en AMIGO-00-CORE.geo (no en atlas.* ni necesariamente en IMPL).
+_CORE_GEO_TABLES = frozenset({"c_mun", "c_ent"})
+
+
+def _db_cm(use_cartography: bool, *, table: str = ""):
     if use_cartography:
         from database import get_cartography_db
 
         return get_cartography_db()
+    _, bare = parse_table_ref(table) if table else (None, "")
+    if bare.lower() in _CORE_GEO_TABLES:
+        from database import get_core_db
+
+        return get_core_db()
     from database import get_db
 
     return get_db()
 
 
 def fetch_municipality(cve_mun: str) -> MunicipalityFeature:
-    """Polígono municipal desde Atlas (c_mun)."""
+    """Polígono municipal desde CORE.geo.c_mun (marco nacional)."""
     cve = _norm_cve3(cve_mun)
     if not cve:
         raise CartographyError("INVALID_CVE_MUN", "Se requiere cve_mun válido (3 dígitos)")
 
-    from database import get_db
-    from tables import T_MUN, qualified
+    from tables import T_MUN, qualified_geo
 
     map_crs, srid = _srid_from_settings()
-    sql = f"""
+    with _db_cm(False, table=T_MUN) as conn:
+        src = _layer_default_src(
+            conn,
+            use_carto=False,
+            schema=_operational_schema(),
+            table_name=T_MUN,
+            cve_mun=cve,
+        )
+        sql = f"""
       SELECT
         TRIM(BOTH FROM cve_mun::text) AS cve_mun,
         TRIM(BOTH FROM COALESCE(nomgeo::text, '')) AS nomgeo,
         ST_AsBinary(
           ST_Transform(
-            CASE
-              WHEN ST_SRID(the_geom) = 0 THEN ST_SetSRID(the_geom, 4326)
-              ELSE the_geom
-            END,
+            ST_SetSRID(the_geom, {int(src)}),
             %(srid)s
           )
         ) AS wkb
-      FROM {qualified(T_MUN)}
+      FROM {qualified_geo(T_MUN)}
       WHERE TRIM(BOTH FROM cve_mun::text) = %(cve)s
         AND the_geom IS NOT NULL
       LIMIT 1
     """
-    with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, {"cve": cve, "srid": srid})
             row = cur.fetchone()
@@ -885,20 +932,61 @@ def fetch_locality(
     )
 
 
+def list_preview_territory(cve_mun: Optional[str] = None) -> list[dict[str, str]]:
+    """Catálogo para el Studio: municipios (mgn.municipios_a) o localidades amanzanadas (marco.l) de uno."""
+    if cve_mun:
+        mun = _norm_cve3(cve_mun)
+        if not mun:
+            raise CartographyError("INVALID_CVE_MUN", "cve_mun inválido")
+        sql = """
+          SELECT TRIM(BOTH FROM cve_loc::text) AS cve,
+                 TRIM(BOTH FROM COALESCE(nomgeo::text, '')) AS nomgeo,
+                 TRIM(BOTH FROM COALESCE(ambito::text, '')) AS ambito
+            FROM marco.l
+           WHERE TRIM(BOTH FROM cve_mun::text) = %(mun)s
+             AND the_geom IS NOT NULL
+        """
+        params: dict[str, Any] = {"mun": mun}
+        norm = _norm_cve4
+    else:
+        sql = """
+          SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
+                 TRIM(BOTH FROM COALESCE(nomgeo::text, '')) AS nomgeo,
+                 '' AS ambito
+            FROM mgn.municipios_a
+           WHERE cve_mun IS NOT NULL
+        """
+        params = {}
+        norm = _norm_cve3
+    with _db_cm(True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() or []
+    out: dict[str, dict[str, str]] = {}
+    for row in rows:
+        cve = norm(str(row.get("cve") or ""))
+        if cve and cve not in out:
+            out[cve] = {
+                "cve": cve,
+                "nomgeo": str(row.get("nomgeo") or "").strip(),
+                "ambito": str(row.get("ambito") or "").strip(),
+            }
+    return [out[k] for k in sorted(out, key=lambda c: int(c) if c.isdigit() else 10**9)]
+
+
 def list_municipalities() -> list[MunicipalityRef]:
-    from database import get_db
-    from tables import T_MUN, qualified
+    from tables import T_MUN, qualified_geo
 
     sql = f"""
       SELECT
         TRIM(BOTH FROM cve_mun::text) AS cve_mun,
         TRIM(BOTH FROM COALESCE(nomgeo::text, '')) AS nomgeo
-      FROM {qualified(T_MUN)}
+      FROM {qualified_geo(T_MUN)}
       WHERE cve_mun IS NOT NULL
         AND TRIM(BOTH FROM cve_mun::text) <> ''
       ORDER BY TRIM(BOTH FROM cve_mun::text) ASC
     """
-    with get_db() as conn:
+    with _db_cm(False, table=T_MUN) as conn:
         with conn.cursor() as cur:
             cur.execute(sql)
             rows = cur.fetchall() or []
@@ -955,18 +1043,24 @@ def fetch_layer(
     exclude_cve_mun: Optional[str] = None,
     bbox: Optional[tuple[float, float, float, float]] = None,
     focus_geom: Optional[BaseGeometry] = None,
+    cve_ent: Optional[str] = None,
 ) -> LayerData:
-    if layer.table not in ALLOWED_LAYER_TABLES:
-        raise CartographyError("LAYER_TABLE_FORBIDDEN", f"Tabla no permitida: {layer.table}")
+    from dataclasses import replace as dc_replace
+
+    from cartography_engine.data_source_registry import assert_table_allowed
+
+    effective_table = assert_table_allowed(layer.table, cve_ent=cve_ent)
+    if effective_table != layer.table:
+        layer = dc_replace(layer, table=effective_table)
 
     from column_resolver import resolve_column
-    from tables import SCHEMA, T_MUN, qualified
+    from tables import T_MUN, qualified_geo
 
     schema, table_name = parse_table_ref(layer.table)
     use_carto = is_cartography_table(layer.table)
-    resolve_schema = schema if use_carto else SCHEMA
+    resolve_schema = schema if use_carto else _operational_schema()
     map_crs, srid = _srid_from_settings()
-    table_sql = _qualify(schema, table_name) if use_carto else qualified(table_name)
+    table_sql = _qualify(schema, table_name) if use_carto else qualified_geo(table_name)
     cve = _norm_cve3(cve_mun) if cve_mun else ""
     loc = _norm_cve4(cve_loc) if cve_loc else ""
     post_ambito_want = _localidades_a_ambito_want(layer)
@@ -974,18 +1068,16 @@ def fetch_layer(
     amb_raw: Optional[str] = None
 
     try:
-        with _db_cm(use_carto) as conn:
-            # SRID origen: por tabla (3857 / UTM / México LCC 6372).
-            default_src = (
-                _carto_default_src(
-                    conn,
-                    table_name,
-                    schema=schema or "marco",
-                    cve_mun=cve or None,
-                    cve_loc=loc or None,
-                )
-                if use_carto
-                else 4326
+        with _db_cm(use_carto, table=layer.table) as conn:
+            # SRID origen: por tabla (3857 / UTM / México LCC 6372 / lon-lat).
+            # Capas bare (geo/CORE) NO asumen 4326 — suelen venir en metros.
+            default_src = _layer_default_src(
+                conn,
+                use_carto=use_carto,
+                schema=schema if use_carto else _operational_schema(),
+                table_name=table_name,
+                cve_mun=cve or None,
+                cve_loc=loc or None,
             )
             geom_col_raw = resolve_column(
                 conn,
@@ -1119,16 +1211,18 @@ def fetch_layer(
                         return LayerData(definition=layer, geometry=None, feature_count=0)
                     raise CartographyError("MISSING_CVE_MUN", f"Capa {layer.id} requiere cve_mun")
                 join_sql = f"""
-                  JOIN {qualified(T_MUN)} mun
+                  JOIN {qualified_geo(T_MUN)} mun
                     ON TRIM(BOTH FROM mun.cve_mun::text) = %(cve)s
                    AND mun.the_geom IS NOT NULL
                 """
+                mun_src = _source_srid_for_table(
+                    conn, _operational_schema(), T_MUN, cve_mun=cve
+                )
                 where.append(
                     f"""ST_Intersects(
                       CASE WHEN ST_SRID(g."{geom_col}") = 0 THEN ST_SetSRID(g."{geom_col}", {default_src})
                            ELSE g."{geom_col}" END,
-                      CASE WHEN ST_SRID(mun.the_geom) = 0 THEN ST_SetSRID(mun.the_geom, 4326)
-                           ELSE mun.the_geom END
+                      ST_SetSRID(mun.the_geom, {int(mun_src)})
                     )"""
                 )
                 params["cve"] = cve
@@ -1246,14 +1340,15 @@ def fetch_layer(
                 af_up = [str(v).strip().upper() for v in af_vals]
                 if af_col.lower() == "ambito" and af_up and af_up[0].startswith("U"):
                     # Defensa: letras U* + códigos INEGI 1/01 (por si algún path aún filtra en SQL).
+                    # psycopg3: '%' literal en SQL con params → '%%'
                     where.append(
-                        f"({expr} LIKE 'U%' OR {expr} IN ('1','01') "
+                        f"({expr} LIKE 'U%%' OR {expr} IN ('1','01') "
                         f"OR {expr} = ANY(%({key})s))"
                     )
                     params[key] = af_up
                 elif af_col.lower() == "ambito" and af_up and af_up[0].startswith("R"):
                     where.append(
-                        f"({expr} LIKE 'R%' OR {expr} IN ('2','02') "
+                        f"({expr} LIKE 'R%%' OR {expr} IN ('2','02') "
                         f"OR {expr} = ANY(%({key})s))"
                     )
                     params[key] = af_up
@@ -1334,12 +1429,12 @@ def fetch_layer(
                 )
                 if post_ambito_want == "U":
                     order_sql = (
-                        f" ORDER BY CASE WHEN {amb_expr} LIKE 'U%' "
+                        f" ORDER BY CASE WHEN {amb_expr} LIKE 'U%%' "
                         f"OR {amb_expr} IN ('1','01') THEN 0 ELSE 1 END"
                     )
                 elif post_ambito_want == "R":
                     order_sql = (
-                        f" ORDER BY CASE WHEN {amb_expr} LIKE 'R%' "
+                        f" ORDER BY CASE WHEN {amb_expr} LIKE 'R%%' "
                         f"OR {amb_expr} IN ('2','02') THEN 0 ELSE 1 END"
                     )
 
@@ -1559,6 +1654,7 @@ def fetch_template_layers(
     cve_loc: Optional[str] = None,
     clip_geom: Optional[BaseGeometry] = None,
     bbox: Optional[tuple[float, float, float, float]] = None,
+    cve_ent: Optional[str] = None,
 ) -> list[LayerData]:
     from dataclasses import replace
 
@@ -1574,6 +1670,7 @@ def fetch_template_layers(
             cve_loc=cve_loc,
             clip_geom=clip_geom,
             bbox=bbox,
+            cve_ent=cve_ent,
         )
         if (
             layer.id == "ejes"
@@ -2251,22 +2348,30 @@ def fetch_layer_labels(
     exclude_cve_mun: Optional[str] = None,
     bbox: Optional[tuple[float, float, float, float]] = None,
     focus_geom: Optional[BaseGeometry] = None,
+    cve_ent: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     if not layer.label_field:
         return []
-    if layer.table not in ALLOWED_LAYER_TABLES:
+    from dataclasses import replace as dc_replace
+
+    from cartography_engine.data_source_registry import is_table_allowed, resolve_table_ref
+
+    if not is_table_allowed(layer.table, cve_ent=cve_ent):
         return []
+    effective = resolve_table_ref(layer.table, cve_ent)
+    if effective != layer.table:
+        layer = dc_replace(layer, table=effective)
 
     from column_resolver import resolve_column
-    from tables import SCHEMA, qualified
+    from tables import qualified_geo
 
     schema, table_name = parse_table_ref(layer.table)
     use_carto = is_cartography_table(layer.table)
-    resolve_schema = schema if use_carto else SCHEMA
+    resolve_schema = schema if use_carto else _operational_schema()
     cve = _norm_cve3(cve_mun) if cve_mun else ""
     loc = _norm_cve4(cve_loc) if cve_loc else ""
     _, srid = _srid_from_settings()
-    table_sql = _qualify(schema, table_name) if use_carto else qualified(table_name)
+    table_sql = _qualify(schema, table_name) if use_carto else qualified_geo(table_name)
     post_ambito_want = _localidades_a_ambito_want(layer)
 
     label_candidates = (
@@ -2286,17 +2391,14 @@ def fetch_layer_labels(
     )
 
     try:
-        with _db_cm(use_carto) as conn:
-            default_src = (
-                _carto_default_src(
-                    conn,
-                    table_name,
-                    schema=schema or "marco",
-                    cve_mun=cve or None,
-                    cve_loc=loc or None,
-                )
-                if use_carto
-                else 4326
+        with _db_cm(use_carto, table=layer.table) as conn:
+            default_src = _layer_default_src(
+                conn,
+                use_carto=use_carto,
+                schema=schema if use_carto else _operational_schema(),
+                table_name=table_name,
+                cve_mun=cve or None,
+                cve_loc=loc or None,
             )
             geom_col_raw = resolve_column(
                 conn,
@@ -2340,6 +2442,29 @@ def fetch_layer_labels(
                 if suffix_raw:
                     suffix_col = _safe_ident(suffix_raw)
 
+            # Plantilla / reglas de etiqueta: columnas extra por alias lx_N
+            from cartography_engine.layers import label_template_fields
+
+            tmpl_rules = tuple(getattr(layer, "label_rules", ()) or ())
+            extra_wanted: list[str] = []
+            for fname in label_template_fields(getattr(layer, "label_template", "") or ""):
+                if fname not in extra_wanted:
+                    extra_wanted.append(fname)
+            for r_field, _op, _val, r_tmpl in tmpl_rules:
+                for fname in [r_field, *label_template_fields(r_tmpl)]:
+                    if fname not in extra_wanted:
+                        extra_wanted.append(fname)
+            extra_cols: dict[str, str] = {}  # campo lógico → columna real
+            for fname in extra_wanted:
+                if fname == "label":
+                    continue
+                raw_c = resolve_column(
+                    conn, resolve_schema, table_name, (fname, fname.upper(), fname.lower())
+                )
+                if raw_c:
+                    extra_cols[fname] = _safe_ident(raw_c)
+            extra_alias = {f: f"lx_{i}" for i, f in enumerate(extra_cols)}
+
             where = [
                 f'g."{geom_col}" IS NOT NULL',
                 f"NULLIF(TRIM(BOTH FROM g.\"{label_col}\"::text), '') IS NOT NULL",
@@ -2359,6 +2484,27 @@ def fetch_layer_labels(
                     f'UPPER(TRIM(BOTH FROM g."{label_col}"::text)) <> %({key})s'
                 )
                 params[key] = str(ex_val).strip().upper()
+
+            if getattr(layer, "label_rules_only", False) and tmpl_rules:
+                ors: list[str] = []
+                for r_i, (r_field, r_op, r_val, _t) in enumerate(tmpl_rules):
+                    col = extra_cols.get(r_field)
+                    if not col:
+                        continue
+                    key = f"lru_{r_i}"
+                    expr = f'UPPER(TRIM(BOTH FROM COALESCE(g."{col}"::text, \'\')))'
+                    if r_op == "contains":
+                        ors.append(f"{expr} LIKE %({key})s")
+                        params[key] = f"%{str(r_val).strip().upper()}%"
+                    elif r_op == "ne":
+                        ors.append(f"{expr} <> %({key})s")
+                        params[key] = str(r_val).strip().upper()
+                    else:
+                        ors.append(f"{expr} = %({key})s")
+                        params[key] = str(r_val).strip().upper()
+                if not ors:
+                    return []
+                where.append("(" + " OR ".join(ors) + ")")
 
             cve_list = [
                 _norm_cve3(x) for x in (cve_mun_in or []) if _norm_cve3(x)
@@ -2478,13 +2624,13 @@ def fetch_layer_labels(
                 af_up = [str(v).strip().upper() for v in af_vals]
                 if af_col.lower() == "ambito" and af_up and af_up[0].startswith("U"):
                     where.append(
-                        f"({expr} LIKE 'U%' OR {expr} IN ('1','01') "
+                        f"({expr} LIKE 'U%%' OR {expr} IN ('1','01') "
                         f"OR {expr} = ANY(%({key})s))"
                     )
                     params[key] = af_up
                 elif af_col.lower() == "ambito" and af_up and af_up[0].startswith("R"):
                     where.append(
-                        f"({expr} LIKE 'R%' OR {expr} IN ('2','02') "
+                        f"({expr} LIKE 'R%%' OR {expr} IN ('2','02') "
                         f"OR {expr} = ANY(%({key})s))"
                     )
                     params[key] = af_up
@@ -2605,6 +2751,10 @@ def fetch_layer_labels(
                 if suffix_col
                 else "NULL::text AS label_suffix,"
             )
+            extra_select = "".join(
+                f'TRIM(BOTH FROM g."{extra_cols[f]}"::text) AS {alias},'
+                for f, alias in extra_alias.items()
+            )
             where_sql = " AND ".join(where)
             along = bool(getattr(layer, "label_along", False) or layer.label_style == "along")
             geom_expr = _force_src_sql(geom_col, default_src)
@@ -2627,6 +2777,8 @@ def fetch_layer_labels(
                 select_label = f'TRIM(BOTH FROM g."{label_col}"::text) AS label_text'
                 prefix_select = "NULL::text AS label_prefix,"
                 suffix_select = "NULL::text AS label_suffix,"
+                extra_select = ""
+                extra_alias = {}
             else:
                 # Localidades de área: centroide si cae dentro; si no, PointOnSurface.
                 is_area_loc = str(layer.id or "") in (
@@ -2731,6 +2883,7 @@ def fetch_layer_labels(
               SELECT
                 {prefix_select}
                 {suffix_select}
+                {extra_select}
                 {select_label},
                 {ambito_select_sql},
                 {wkb_expr} AS wkb
@@ -2816,6 +2969,36 @@ def fetch_layer_labels(
             text = f"{prefix} {text}".strip()
         elif suffix:
             text = f"{text} ({suffix})"
+        if tmpl_rules or getattr(layer, "label_template", ""):
+            from cartography_engine.layers import label_rule_matches, render_label_template
+
+            vals: dict[str, Any] = {
+                f: row.get(alias) for f, alias in extra_alias.items()
+            }
+            base_raw = str(row.get("label_text") or "").strip()
+            vals.setdefault("label", text)
+            if layer.label_field:
+                vals.setdefault(str(layer.label_field).lower(), base_raw)
+            chosen = ""
+            matched = False
+            for r_field, r_op, r_val, r_tmpl in tmpl_rules:
+                if label_rule_matches(r_op, vals.get(r_field), r_val):
+                    matched = True
+                    chosen = r_tmpl
+                    break
+            if getattr(layer, "label_rules_only", False) and tmpl_rules and not matched:
+                continue
+            if not chosen:
+                chosen = str(getattr(layer, "label_template", "") or "")
+            if chosen:
+                rendered = render_label_template(chosen, vals)
+                if not rendered:
+                    continue
+                text = rendered
+                if str(getattr(layer, "label_case", "") or "") == "title":
+                    from cartography_engine.text_format import to_proper_name
+
+                    text = "\n".join(to_proper_name(ln) for ln in text.split("\n"))
         is_mza = layer.id in ("manzanas", "manzana", "cd", "caserio", "caserio_disperso") or (
             layer.label_field and layer.label_field.lower() == "cve_mza"
         )
@@ -2881,6 +3064,7 @@ def fetch_layer_labels(
                         "color": layer.label_color,
                         "bold": layer.label_bold,
                         "italic": bool(getattr(layer, "label_italic", False)),
+                        "underline": bool(getattr(layer, "label_underline", False)),
                         "size": layer.label_size,
                         "style": layer.label_style,
                         "anchor": layer.label_anchor,
@@ -2891,6 +3075,7 @@ def fetch_layer_labels(
                             if layer.id == "sil_carretera"
                             else (1.35 if is_sil else 0.0)
                         ),
+                        "_line": comp,
                     }
                 )
             if len(labels) >= max_labs:
@@ -2913,6 +3098,7 @@ def fetch_layer_labels(
                     "color": layer.label_color,
                     "bold": layer.label_bold,
                     "italic": bool(getattr(layer, "label_italic", False)),
+                    "underline": bool(getattr(layer, "label_underline", False)),
                     "size": layer.label_size,
                     "style": layer.label_style,
                     "anchor": layer.label_anchor,
@@ -3284,6 +3470,7 @@ def fetch_template_labels(
     cve_mun: Optional[str] = None,
     cve_loc: Optional[str] = None,
     bbox: Optional[tuple[float, float, float, float]] = None,
+    cve_ent: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for layer in layer_defs:
@@ -3326,7 +3513,7 @@ def fetch_template_labels(
                 out.extend(labs)
                 continue
         labs = fetch_layer_labels(
-            layer, cve_mun=cve_mun, cve_loc=cve_loc, bbox=bbox
+            layer, cve_mun=cve_mun, cve_loc=cve_loc, bbox=bbox, cve_ent=cve_ent
         )
         if (
             not labs
@@ -3453,6 +3640,7 @@ def fetch_labels_near_localidad(
                 "color": layer.label_color,
                 "bold": layer.label_bold,
                 "italic": bool(getattr(layer, "label_italic", False)),
+                "underline": bool(getattr(layer, "label_underline", False)),
                 "size": layer.label_size,
                 "style": layer.label_style,
                 "anchor": layer.label_anchor or "offset",

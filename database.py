@@ -92,7 +92,10 @@ def connect_geo():
 
 
 def connect_core():
-    """AMIGO-00-CORE: marco c_ent / c_mun."""
+    """AMIGO-00-CORE: marco c_ent / c_mun / sistema.*.
+
+    Nunca usa ``instance_key``. ``cve_ent`` en estos queries es filtro, no DSN.
+    """
     from amigo.connection_manager import get_connection_manager
 
     return psycopg.connect(

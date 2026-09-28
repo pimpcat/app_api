@@ -105,6 +105,16 @@ def _along_label_offset_mult(layer_id: str, explicit: Any = None) -> float:
     return 0.0
 
 
+def _layer_symbols(layers: Optional[Sequence[LayerData]]) -> dict[str, Any]:
+    """id de capa → símbolo del mapa (para ligar la simbología del panel)."""
+    out: dict[str, Any] = {}
+    for ld in layers or []:
+        definition = getattr(ld, "definition", None)
+        if definition is not None and definition.id and definition.symbol is not None:
+            out.setdefault(definition.id, definition.symbol)
+    return out
+
+
 def _begin_map_clip(c: Canvas, frame: Box) -> None:
     """Recorta dibujo al marco del mapa (evita elementos sobre el borde)."""
     c.saveState()
@@ -140,8 +150,27 @@ def draw_map_page(
     cd_features: Optional[Sequence[dict]] = None,
     assembly_tiles: Optional[Sequence[tuple[float, float, float, float]]] = None,
     label_page_cap: Optional[float] = None,
+    label_engine: str = "v1",
+    inset_focus: Optional[BaseGeometry] = None,
+    inset_options: Optional[dict] = None,
 ) -> None:
     """Dibuja una hoja de mapa en el canvas actual (sin showPage/save)."""
+    inset_plan = None
+    inset_labels: list[dict] = []
+    if inset_focus is not None and inset_options and layers and bounds is not None and not demo:
+        from cartography_engine.pdf.locality_inset import main_map_labels, plan_locality_inset
+
+        inset_plan = plan_locality_inset(
+            focus=inset_focus,
+            layers=layers,
+            labels=labels or [],
+            bounds=bounds,
+            frame=layout.map_frame,
+            options=inset_options,
+        )
+        if inset_plan is not None:
+            inset_labels = [dict(lab) for lab in labels or []]
+            labels = main_map_labels(labels or [], inset_plan)
     if layout.show_outer_frame:
         draw_frame(c, layout.outer_frame, stroke=1.8)
     if layout.show_brand_header and layout.brand_header.height > 0:
@@ -232,6 +261,9 @@ def draw_map_page(
         )
     else:
         obstacles = []
+    if inset_plan is not None:
+        b = inset_plan.box
+        obstacles = list(obstacles) + [(b.x - 2.0, b.y - 2.0, b.width + 4.0, b.height + 4.0)]
 
     # CD: drawer dedicado — fetch etiquetado; si vacío, geometría de capa (ya filtrada)
     cd_draw = list(cd_features or [])
@@ -603,6 +635,22 @@ def draw_map_page(
                 else:
                     lab["size"] = max(2.6, sz * dens)
         placed = []
+        if label_engine == "v2":
+            from cartography_engine.label_placement_v2 import place_along_labels_v2
+
+            placed.extend(
+                place_along_labels_v2(
+                    [
+                        (sil_labs, max(3.6, min(7.0, label_fs * 0.85)), min(80, max(1, int(max_labels)))),
+                        (ejes_labs, max(3.2, min(5.5, label_fs * 0.72)), min(380, max(1, int(max_labels) + 40))),
+                    ],
+                    bounds=bounds,
+                    frame=layout.map_frame,
+                    obstacles=list(obstacles or []),
+                )
+            )
+            sil_labs = []
+            ejes_labs = []
         if sil_labs:
             placed.extend(
                 resolve_label_collisions(
@@ -822,16 +870,25 @@ def draw_map_page(
             c.setFont(font, fs)
             lines = str(item.text or "").split("\n")
             leading = fs * 1.15
+            underline = bool(getattr(item, "underline", False))
+
+            def _underline(x0: float, baseline: float, width: float) -> None:
+                if not underline or width <= 0:
+                    return
+                c.setStrokeColor(fill)
+                c.setLineWidth(max(0.2, fs * 0.06))
+                c.setDash([], 0)
+                uy = baseline - fs * 0.14
+                c.line(x0, uy, x0 + width, uy)
 
             def _draw_lines_at(x0: float, y_bottom: float, centered: bool = False) -> None:
                 n = max(1, len(lines))
                 for i, line in enumerate(lines):
                     ly = y_bottom + (n - 1 - i) * leading
-                    if centered:
-                        tw = c.stringWidth(line, font, fs)
-                        c.drawString(x0 + (item.width - tw) / 2.0, ly, line)
-                    else:
-                        c.drawString(x0, ly, line)
+                    tw = c.stringWidth(line, font, fs)
+                    lx = x0 + (item.width - tw) / 2.0 if centered else x0
+                    c.drawString(lx, ly, line)
+                    _underline(lx, ly, tw)
 
             if style == "along":
                 import math
@@ -855,6 +912,8 @@ def draw_map_page(
                 for i, line in enumerate(lines):
                     ly = -fs * 0.28 + (n - 1 - i) * leading - (n - 1) * leading / 2.0
                     c.drawCentredString(0, ly, line)
+                    tw = c.stringWidth(line, font, fs)
+                    _underline(-tw / 2.0, ly, tw)
                 c.restoreState()
             elif style == "ageb_oval" or lid in (
                 "manzanas",
@@ -903,6 +962,20 @@ def draw_map_page(
             layout.map_frame,
         )
 
+    if inset_plan is not None:
+        _draw_locality_inset(
+            c,
+            plan=inset_plan,
+            layout=layout,
+            bounds=bounds,
+            layers=layers,
+            labels=inset_labels,
+            max_labels=max_labels,
+            sip_features=sip_features,
+            cd_features=cd_features,
+            label_engine=label_engine,
+        )
+
     if map_content and bounds is not None:
         _end_map_clip(c)
 
@@ -918,7 +991,14 @@ def draw_map_page(
         if isinstance(panel, CondensadoPanelContent):
             if (not panel.escala) and scale_value:
                 panel = replace(panel, escala=float(scale_value))
-            draw_condensado_panel(c, layout.legend, panel, legend_items=legend_items)
+            draw_condensado_panel(
+                c,
+                layout.legend,
+                panel,
+                legend_items=legend_items,
+                compose=getattr(layout, "panel_compose", None),
+                layer_symbols=_layer_symbols(layers),
+            )
     elif croquis_panel_content is not None and layout.legend:
         from cartography_engine.pdf.croquis_panel import (
             CroquisPanelContent,
@@ -931,7 +1011,14 @@ def draw_map_page(
         if isinstance(panel, CroquisPanelContent):
             if (not panel.escala) and scale_value:
                 panel = replace(panel, escala=float(scale_value))
-            draw_croquis_panel(c, layout.legend, panel, legend_items=legend_items)
+            draw_croquis_panel(
+                c,
+                layout.legend,
+                panel,
+                legend_items=legend_items,
+                compose=getattr(layout, "panel_compose", None),
+                layer_symbols=_layer_symbols(layers),
+            )
     elif legend_items and layout.legend:
         draw_legend(c, layout.legend, legend_items)
 
@@ -948,7 +1035,54 @@ def draw_map_page(
             sc = StripContent(**sc)
         if isinstance(sc, StripContent) and (not sc.escala) and scale_value:
             sc = replace(sc, escala=float(scale_value))
-        draw_info_strip(c, layout.strip, sc)
+        draw_info_strip(
+            c,
+            layout.strip,
+            sc,
+            compose=getattr(layout, "strip_compose", None),
+            layer_symbols=_layer_symbols(layers),
+        )
+
+
+def _draw_locality_inset(c: Canvas, *, plan, layout: PageLayout, bounds, layers, labels, max_labels, sip_features, cd_features, label_engine) -> None:
+    from cartography_engine.pdf.locality_inset import (
+        draw_focus_reference,
+        draw_inset_background,
+        draw_inset_chrome,
+    )
+    from cartography_engine.render_diagnostics import scope as diag_scope
+
+    empty = Box(0.0, 0.0, 0.0, 0.0)
+    inset_layout = replace(
+        layout,
+        map_frame=plan.map_box,
+        show_outer_frame=False,
+        show_brand_header=False,
+        title=empty,
+        north_enabled=False,
+        scale_bar_enabled=False,
+        footer=empty,
+        legend=None,
+        strip=None,
+        strip_enabled=False,
+    )
+    draw_focus_reference(c, plan, bounds, layout.map_frame)
+    draw_inset_background(c, plan)
+    with diag_scope("recuadro"):
+        draw_map_page(
+            c,
+            layout=inset_layout,
+            title="",
+            footer="",
+            bounds=plan.bounds,
+            layers=layers,
+            labels=labels,
+            max_labels=max_labels,
+            sip_features=sip_features,
+            cd_features=cd_features,
+            label_engine=label_engine,
+        )
+    draw_inset_chrome(c, plan)
 
 
 def draw_cover_page(
@@ -1028,6 +1162,9 @@ def render_pdf(
     condensado_panel_content: Any = None,
     sip_features: Optional[Sequence[dict]] = None,
     cd_features: Optional[Sequence[dict]] = None,
+    label_engine: str = "v1",
+    inset_focus: Optional[BaseGeometry] = None,
+    inset_options: Optional[dict] = None,
 ) -> bytes:
     buf = BytesIO()
     c = Canvas(buf, pagesize=(layout.page_width, layout.page_height))
@@ -1051,6 +1188,9 @@ def render_pdf(
         condensado_panel_content=condensado_panel_content,
         sip_features=sip_features,
         cd_features=cd_features,
+        label_engine=label_engine,
+        inset_focus=inset_focus,
+        inset_options=inset_options,
     )
     c.showPage()
     c.save()

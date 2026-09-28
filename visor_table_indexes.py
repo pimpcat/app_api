@@ -74,9 +74,16 @@ def _table_has_column(table: str, column: str) -> bool:
             return cur.fetchone() is not None
 
 
-def suggested_index_name(table: str, column: str, gist: bool = False) -> str:
+def suggested_index_name(
+    table: str, column: str, *, gist: bool = False, method: Optional[str] = None
+) -> str:
     slug = re.sub(r"[^a-z0-9_]+", "_", f"{table}_{column}", flags=re.I)[:48]
-    return f"idx_{slug}_gist" if gist else f"idx_{slug}"
+    method_l = (method or ("gist" if gist else "btree")).lower()
+    if method_l == "gist" or gist:
+        return f"idx_{slug}_gist"[:63]
+    if method_l in ("gin_trgm", "gin"):
+        return f"idx_{slug}_trgm"[:63]
+    return f"idx_{slug}"[:63]
 
 
 def _parse_indexdef(index_def: Optional[str]) -> Tuple[str, List[str]]:
@@ -186,7 +193,15 @@ def _find_covering_index(
                 return item
             continue
 
-        if idx_method in ("gist", "spgist"):
+        if method_l in ("gin_trgm", "gin"):
+            if idx_method == "gin" and (
+                "gin_trgm_ops" in index_def.lower()
+                or "trgm" in index_def.lower()
+            ):
+                return item
+            continue
+
+        if idx_method in ("gist", "spgist", "gin"):
             continue
         return item
     return None
@@ -198,18 +213,33 @@ def _build_sql(schema: str, table: str, column: str, index_name: str, method: st
     idx = _validate_ident(index_name)
     col = _validate_ident(column)
     fq = f"{sch}.{tbl}"
-    if method == "gist":
+    method_l = (method or "btree").lower()
+    if method_l == "gist":
         return f"CREATE INDEX IF NOT EXISTS {idx} ON {fq} USING GIST ({col});"
+    if method_l in ("gin_trgm", "gin"):
+        return (
+            f"CREATE EXTENSION IF NOT EXISTS pg_trgm;\n"
+            f"CREATE INDEX IF NOT EXISTS {idx} ON {fq} USING GIN ({col} gin_trgm_ops);"
+        )
     return f"CREATE INDEX IF NOT EXISTS {idx} ON {fq} ({col});"
+
+
+ALLOWED_INDEX_METHODS = frozenset({"gist", "btree", "gin_trgm"})
 
 
 def suggest_indexes(table: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     name = _validate_table(table)
     schema = _schema()
     entries: List[Dict[str, Any]] = []
-    seen: Set[str] = set()
+    seen: Set[Tuple[str, str]] = set()
 
-    def add(column: Optional[str], reason: str, gist: bool = False) -> None:
+    def add(
+        column: Optional[str],
+        reason: str,
+        *,
+        gist: bool = False,
+        method: Optional[str] = None,
+    ) -> None:
         col = (column or "").strip()
         if not col:
             return
@@ -217,23 +247,25 @@ def suggest_indexes(table: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]
             _validate_ident(col)
         except ValueError:
             return
-        key = col.lower()
+        method_l = (method or ("gist" if gist else "btree")).lower()
+        if method_l not in ALLOWED_INDEX_METHODS:
+            return
+        key = (col.lower(), method_l)
         if key in seen:
             return
         seen.add(key)
-        method = "gist" if gist else "btree"
-        idx_name = suggested_index_name(name, col, gist=gist)
+        idx_name = suggested_index_name(name, col, gist=gist, method=method_l)
         entries.append(
             {
                 "column": col,
-                "method": method,
+                "method": method_l,
                 "reason": reason,
                 "index_name": idx_name,
-                "sql": _build_sql(schema, name, col, idx_name, method),
+                "sql": _build_sql(schema, name, col, idx_name, method_l),
             }
         )
 
-    add("the_geom", "Intersección espacial (análisis, identify, exportación)", True)
+    add("the_geom", "Intersección espacial (análisis, identify, exportación)", gist=True)
 
     data = payload.get("data") or {}
     if data.get("mun_filter") is not False:
@@ -248,14 +280,23 @@ def suggest_indexes(table: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]
     if preset in BY_ATTRIBUTE_PRESETS and style.get("field"):
         add(str(style["field"]), "Estilo por atributo")
 
+    # Buscador: btree en id; GIN trigram en columnas de texto (ILIKE '%…%').
+    # Se deriva del bloque search del payload — no hardcodea DENUE ni tablas.
     search = payload.get("search") or {}
     if isinstance(search, dict) and search.get("enabled"):
-        if search.get("name_column"):
-            add(str(search["name_column"]), "Buscador (columna nombre)")
         if search.get("id_column"):
-            add(str(search["id_column"]), "Buscador (columna id)")
+            add(str(search["id_column"]), "Buscador (columna id / lookup)")
+        text_cols: List[str] = []
+        if search.get("name_column"):
+            text_cols.append(str(search["name_column"]))
         for col in search.get("search_columns") or []:
-            add(str(col), "Buscador (columna de texto)")
+            text_cols.append(str(col))
+        for col in text_cols:
+            add(
+                col,
+                "Buscador ILIKE (pg_trgm / gin_trgm_ops)",
+                method="gin_trgm",
+            )
 
     labels = payload.get("labels") or {}
     if isinstance(labels, dict):
@@ -335,7 +376,7 @@ def apply_table_indexes(
         method = str(raw.get("method") or "btree").lower()
         reason = str(raw.get("reason") or "")
         idx_name = (raw.get("index_name") or "").strip() or suggested_index_name(
-            name, col, gist=method == "gist"
+            name, col, method=method
         )
         try:
             _validate_ident(col)
@@ -343,7 +384,7 @@ def apply_table_indexes(
         except ValueError:
             errors.append({"column": col, "message": "Identificador inválido"})
             continue
-        if method not in ("gist", "btree"):
+        if method not in ALLOWED_INDEX_METHODS:
             errors.append({"column": col, "message": f"Método no permitido: {method}"})
             continue
         if not _table_has_column(name, col):
@@ -365,7 +406,17 @@ def apply_table_indexes(
         try:
             with get_geo_db() as conn:
                 with conn.cursor() as cur:
-                    if method == "gist":
+                    if method in ("gin_trgm", "gin"):
+                        cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+                        stmt = sql.SQL(
+                            "CREATE INDEX IF NOT EXISTS {} ON {}.{} USING GIN ({} gin_trgm_ops)"
+                        ).format(
+                            sql.Identifier(idx_name),
+                            sql.Identifier(schema),
+                            sql.Identifier(name),
+                            sql.Identifier(col),
+                        )
+                    elif method == "gist":
                         stmt = sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {}.{} USING GIST ({})").format(
                             sql.Identifier(idx_name),
                             sql.Identifier(schema),
@@ -401,4 +452,166 @@ def apply_table_indexes(
         "created": created,
         "skipped": skipped,
         "errors": errors,
+    }
+
+
+REPAIR_RELATION_MISSING = (
+    "Cargar o importar la tabla en esta instancia AMIGO, "
+    "o desactivar search en la capa del catálogo (Studio → Editar capa)."
+)
+REPAIR_TRGM_MISSING = (
+    "Studio → Editar/Publicar capa → panel Índices PostgreSQL → "
+    "crear índices gin_trgm faltantes (Buscador ILIKE)."
+)
+
+
+def diagnose_search_sources() -> Dict[str, Any]:
+    """Estado analizable de fuentes del buscador (catálogo × geo de la instancia).
+
+    No hardcodea tablas: itera ``search_index_from_catalog()``.
+    Códigos: ``ok`` | ``relation_missing`` | ``trgm_index_missing``.
+    """
+    from amigo.session_instance import get_instance_key
+    from visor_catalog_admin_service import geo_relations_exist
+    from visor_search_loader import search_index_from_catalog
+
+    index = search_index_from_catalog()
+    tables = sorted({str(e.get("table") or "").strip().lower() for e in index if e.get("table")})
+    exists_map = geo_relations_exist(tables)
+
+    # Una sola lectura de cobertura por tabla física (varias capas DENUE → misma tabla).
+    coverage_by_table: Dict[str, List[Dict[str, Any]]] = {}
+    sources: List[Dict[str, Any]] = []
+    summary = {"ok": 0, "relation_missing": 0, "trgm_index_missing": 0}
+
+    for entry in index:
+        layer_id = str(entry.get("layer_id") or "")
+        table = str(entry.get("table") or "").strip().lower()
+        text_cols: List[str] = []
+        for col in entry.get("search_columns") or []:
+            c = str(col).strip()
+            if c and c not in text_cols:
+                text_cols.append(c)
+        name_col = str(entry.get("name_column") or "").strip()
+        if name_col and name_col not in text_cols:
+            text_cols.insert(0, name_col)
+
+        table_ok = bool(exists_map.get(table))
+        missing_trgm: List[str] = []
+        if table_ok and text_cols:
+            if table not in coverage_by_table:
+                try:
+                    coverage_by_table[table] = _index_coverage(table)
+                except Exception:
+                    coverage_by_table[table] = []
+            cov = coverage_by_table[table]
+            for col in text_cols:
+                if not _find_covering_index(cov, col, "gin_trgm"):
+                    missing_trgm.append(col)
+
+        if not table_ok:
+            code = "relation_missing"
+            repair = REPAIR_RELATION_MISSING
+            issue = f'relation "geo.{table}" does not exist'
+        elif missing_trgm:
+            code = "trgm_index_missing"
+            repair = REPAIR_TRGM_MISSING
+            issue = f"Faltan índices gin_trgm en: {', '.join(missing_trgm)}"
+        else:
+            code = "ok"
+            repair = None
+            issue = None
+
+        summary[code] = summary.get(code, 0) + 1
+        sources.append(
+            {
+                "layer_id": layer_id,
+                "table": table,
+                "tipo": entry.get("tipo"),
+                "search_columns": text_cols,
+                "table_exists": table_ok,
+                "missing_trgm_columns": missing_trgm,
+                "code": code,
+                "issue": issue,
+                "repair": repair,
+            }
+        )
+
+    return {
+        "instance_key": (get_instance_key() or "").strip() or None,
+        "schema": _schema(),
+        "sources": sources,
+        "summary": summary,
+        "ok": summary.get("relation_missing", 0) == 0
+        and summary.get("trgm_index_missing", 0) == 0,
+    }
+
+
+def ensure_search_trgm_indexes(*, only_missing: bool = True) -> Dict[str, Any]:
+    """Crea gin_trgm faltantes para todas las fuentes search con tabla presente.
+
+    Deriva columnas de ``diagnose_search_sources()`` (catálogo × instancia).
+    No hardcodea DENUE ni tablas: reparable desde Studio → Buscador.
+    """
+    before = diagnose_search_sources()
+    by_table: Dict[str, List[str]] = {}
+    for src in before.get("sources") or []:
+        if not src.get("table_exists"):
+            continue
+        table = str(src.get("table") or "").strip().lower()
+        if not table:
+            continue
+        for col in src.get("missing_trgm_columns") or []:
+            c = str(col).strip()
+            if not c:
+                continue
+            bucket = by_table.setdefault(table, [])
+            if c not in bucket:
+                bucket.append(c)
+
+    table_results: List[Dict[str, Any]] = []
+    created_total = 0
+    skipped_total = 0
+    error_total = 0
+
+    for table, cols in sorted(by_table.items()):
+        items = [
+            {
+                "column": col,
+                "method": "gin_trgm",
+                "reason": "Buscador ILIKE (ensure search health)",
+                "index_name": suggested_index_name(table, col, method="gin_trgm"),
+            }
+            for col in cols
+        ]
+        try:
+            result = apply_table_indexes(table, items, only_missing=only_missing)
+        except ValueError as exc:
+            table_results.append(
+                {
+                    "table": table,
+                    "created": [],
+                    "skipped": [],
+                    "errors": [{"column": "*", "message": str(exc)}],
+                }
+            )
+            error_total += 1
+            continue
+        created_total += len(result.get("created") or [])
+        skipped_total += len(result.get("skipped") or [])
+        error_total += len(result.get("errors") or [])
+        table_results.append(result)
+
+    after = diagnose_search_sources()
+    return {
+        "instance_key": after.get("instance_key"),
+        "schema": after.get("schema"),
+        "created_total": created_total,
+        "skipped_total": skipped_total,
+        "error_total": error_total,
+        "tables": table_results,
+        "before_summary": before.get("summary"),
+        "after_summary": after.get("summary"),
+        "sources": after.get("sources"),
+        "ok": bool(after.get("ok")) and error_total == 0,
     }

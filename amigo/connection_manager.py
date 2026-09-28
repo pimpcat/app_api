@@ -36,7 +36,7 @@ class ConnectionManager:
         url = (self._settings.get("connection_map") or {}).get(key)
         if url:
             return url
-        db_name = self._database_name_for_key(key)
+        db_name = self.database_name_for_key(key)
         if not db_name:
             raise AmigoConnectionError(
                 f"connection_key desconocido (sin AMIGO_CONN_* ni sistema.instancia): {key}"
@@ -44,6 +44,9 @@ class ConnectionManager:
         from amigo.settings import runtime_dsn_for_database
 
         return runtime_dsn_for_database(db_name)
+
+    def database_name_for_key(self, connection_key: str) -> str:
+        return self._database_name_for_key(connection_key)
 
     def _database_name_for_key(self, connection_key: str) -> str:
         try:

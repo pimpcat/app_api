@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
@@ -20,6 +20,7 @@ from geography_context.services import (
     get_contexto_row,
     health_payload,
     public_catalog_payload,
+    resolve_contexto_ent,
 )
 from http_errors import http_500, http_error, http_write_failed
 from tables import GEO_SCHEMA
@@ -43,9 +44,9 @@ def geography_health():
 
 @router.get("/geography-context/catalog")
 @router.get("/api/geography-context/catalog")
-def geography_catalog_public():
+def geography_catalog_public(cve_ent: Optional[str] = Query(None)):
     try:
-        return public_catalog_payload()
+        return public_catalog_payload(cve_ent=cve_ent)
     except FileNotFoundError as exc:
         raise http_error(503, str(exc), error="CATALOG_MISSING") from exc
     except ConfigJsonSyntaxError as exc:
@@ -56,15 +57,20 @@ def geography_catalog_public():
 
 @router.get("/geography-context/contexto")
 @router.get("/api/geography-context/contexto")
-def geography_contexto(cve_mun: str = Query(...)):
-    row = get_contexto_row(cve_mun)
-    return {"ok": True, "row": row}
+def geography_contexto(
+    cve_mun: str = Query(...),
+    cve_ent: Optional[str] = Query(None),
+):
+    ent = resolve_contexto_ent(cve_ent)
+    row = get_contexto_row(cve_mun, cve_ent)
+    return {"ok": True, "row": row, "cve_ent": ent}
 
 
 @router.get("/geography-context/contexto/all")
 @router.get("/api/geography-context/contexto/all")
-def geography_contexto_all():
-    return {"ok": True, "rows": get_contexto_all()}
+def geography_contexto_all(cve_ent: Optional[str] = Query(None)):
+    ent = resolve_contexto_ent(cve_ent)
+    return {"ok": True, "rows": get_contexto_all(cve_ent), "cve_ent": ent}
 
 
 @router.get("/api/geography-context/admin/meta")

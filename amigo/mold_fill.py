@@ -62,6 +62,8 @@ def _metric_claves_for_template(
 def load_municipal_mold_values(
     template_id: str,
     metrics: Sequence[dict[str, Any]],
+    *,
+    cve_ent: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     by_mun / nacional / estatal keyed by header de columna del molde.
@@ -80,12 +82,11 @@ def load_municipal_mold_values(
 
     if _prefer_amigo_fill():
         try:
-            from amigo.settings import get_amigo_settings
+            from geography_context.services import resolve_contexto_ent
             from amigo.territory_resolver import TerritoryResolver
             from amigo.value_repository import ValueRepository
 
-            settings = get_amigo_settings()
-            ent = (settings.get("default_ent") or "12").strip().zfill(2)[-2:]
+            ent = resolve_contexto_ent(cve_ent)
             resolver = TerritoryResolver()
             ctx = resolver.resolve(ent, None)
             ck = ctx.connection_key
@@ -115,11 +116,22 @@ def load_municipal_mold_values(
         except Exception as exc:
             logger.warning("mold_fill AMIGO falló, fallback atlas: %s", exc)
 
-    # Fallback: tab_municipal en LEGACY atlas (si está disponible)
+    # Fallback: tab_municipal en LEGACY atlas (solo instancia legacy GRO)
     try:
+        from amigo.settings import get_amigo_settings
+        from geography_context.services import resolve_contexto_ent
         from database import get_legacy_atlas_db
         from data_refresh.indicator_refresh import _qident
         from tables import SCHEMA, T_TAB_MUNICIPAL
+
+        ent = resolve_contexto_ent(cve_ent)
+        settings = get_amigo_settings()
+        src = (settings.get("indicators_data_source") or "legacy").strip().lower()
+        default = (settings.get("default_ent") or "").strip().zfill(2)[-2:] if (
+            settings.get("default_ent") or ""
+        ).strip() else ""
+        if src != "legacy" or not default or ent != default:
+            return empty
 
         cols = []
         header_to_resolved: list[tuple[str, str]] = []
@@ -171,6 +183,8 @@ def load_municipal_mold_values(
 def load_nacional_mold_values(
     template_id: str,
     metrics: Sequence[dict[str, Any]],
+    *,
+    cve_ent: Optional[str] = None,
 ) -> dict[str, Any]:
     """by_ent / nacional / estatal para moldes *__nacional."""
     empty = {
@@ -187,12 +201,11 @@ def load_nacional_mold_values(
 
     if _prefer_amigo_fill():
         try:
-            from amigo.settings import get_amigo_settings
+            from geography_context.services import resolve_contexto_ent
             from amigo.territory_resolver import TerritoryResolver
             from amigo.value_repository import ValueRepository
 
-            settings = get_amigo_settings()
-            home = (settings.get("default_ent") or "12").strip().zfill(2)[-2:]
+            home = resolve_contexto_ent(cve_ent)
             resolver = TerritoryResolver()
             ctx = resolver.resolve(home, None)
             ck = ctx.connection_key

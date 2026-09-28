@@ -3,57 +3,50 @@
 from __future__ import annotations
 
 import json
-import os
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
 from tables import T_C_INV, T_ITER, T_LOC_PUNTO
 
 
-def _analysis_catalog_search_paths() -> List[Path]:
-    env = os.getenv("VISOR_ANALYSIS_CATALOG_PATH", "").strip()
-    paths: List[Path] = []
-    if env:
-        paths.append(Path(env))
-    here = Path(__file__).resolve().parent
-    paths.extend(
-        [
-            here.parent / "config" / "visor" / "analysis_catalog.json",
-            Path("/config/visor/analysis_catalog.json"),
-            here / "config" / "visor" / "analysis_catalog.json",
-        ]
-    )
-    return paths
+def _resolve_analysis_catalog_path(cve_ent: Optional[str] = None) -> Path:
+    from catalog_session import resolve_catalog_path
+
+    return resolve_catalog_path("visor_analysis", cve_ent=cve_ent)
 
 
-def _resolve_analysis_catalog_path() -> Path:
-    for path in _analysis_catalog_search_paths():
-        if path.is_file():
-            return path
-    tried = ", ".join(str(p) for p in _analysis_catalog_search_paths())
-    raise FileNotFoundError(f"No se encontró analysis_catalog.json. Rutas probadas: {tried}")
+_analysis_cache: Optional[tuple[tuple[str, int], Dict[str, Any]]] = None
 
 
-@lru_cache
-def load_analysis_catalog_raw() -> Dict[str, Any]:
-    path = _resolve_analysis_catalog_path()
+def load_analysis_catalog_raw(cve_ent: Optional[str] = None) -> Dict[str, Any]:
+    global _analysis_cache
+    path = _resolve_analysis_catalog_path(cve_ent)
+    cache_key = (str(path), cve_ent or "")
+    mtime = path.stat().st_mtime_ns
+    if _analysis_cache is not None and _analysis_cache[0] == (cache_key, mtime):
+        return _analysis_cache[1]
     with path.open(encoding="utf-8") as fh:
         data = json.load(fh)
     if not isinstance(data, dict) or "layers" not in data:
         raise ValueError(f"analysis_catalog inválido en {path}: falta 'layers'")
+    _analysis_cache = ((cache_key, mtime), data)
     return data
 
 
-def analysis_catalog_path() -> str:
-    return str(_resolve_analysis_catalog_path())
+def invalidate_analysis_catalog_cache() -> None:
+    global _analysis_cache
+    _analysis_cache = None
 
 
-def analysis_catalog_for_api() -> Dict[str, Any]:
-    raw = load_analysis_catalog_raw()
+def analysis_catalog_path(cve_ent: Optional[str] = None) -> str:
+    return str(_resolve_analysis_catalog_path(cve_ent))
+
+
+def analysis_catalog_for_api(cve_ent: Optional[str] = None) -> Dict[str, Any]:
+    raw = load_analysis_catalog_raw(cve_ent)
     return {
         "version": raw.get("version", 1),
-        "catalog_path": analysis_catalog_path(),
+        "catalog_path": analysis_catalog_path(cve_ent),
         "layers": raw.get("layers") or {},
     }
 

@@ -62,14 +62,8 @@ def get_settings():
     elif not db_name:
         db_name = database_name_from_url(db_url)
 
+    # Vacía = sin BD atlas (release 2.0); connect_legacy_atlas() lanza RuntimeError.
     legacy_atlas = (os.getenv("LEGACY_ATLAS_DATABASE_URL") or "").strip()
-    if not legacy_atlas:
-        # Solo si DB_NAME explícito atlas y DATABASE_URL aún apunta a atlas en lab viejo
-        user = os.getenv("DB_USER", "postgres")
-        password = os.getenv("DB_PASSWORD", "")
-        host = os.getenv("DB_HOST", "db_mapas")
-        port = os.getenv("DB_PORT", "5432")
-        legacy_atlas = f"postgresql://{user}:{password}@{host}:{port}/atlas"
 
     carto_url = os.getenv("CARTOGRAPHY_DATABASE_URL", "").strip()
     carto_name = os.getenv("CARTOGRAPHY_DB_NAME", "GroSIG_Cartography").strip() or (

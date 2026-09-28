@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Set
 
-MARTIN_CATALOG_URL = os.getenv("MARTIN_CATALOG_URL", "http://martin:3000/catalog").strip()
+MARTIN_CATALOG_URL = os.getenv("MARTIN_CATALOG_URL", "").strip()
 
 # ≥ 2 ciclos de reload_interval (30s) + margen; alinear con nginx proxy_read_timeout ≥ 120s.
 DEFAULT_WAIT_TIMEOUT_S = float(os.getenv("MARTIN_WAIT_TIMEOUT_S", "100") or "100")
@@ -52,9 +52,21 @@ def normalize_martin_source_id(source_id: str) -> str:
     return segs[-1].strip().lower() if segs else token.lower()
 
 
+def _catalog_url() -> str:
+    if MARTIN_CATALOG_URL:
+        return MARTIN_CATALOG_URL
+    try:
+        from amigo.martin.martin_runtime import martin_catalog_url
+
+        return martin_catalog_url()
+    except Exception:
+        return "http://martin_thematic:3000/catalog"
+
+
 def fetch_martin_catalog() -> Any:
+    url = _catalog_url()
     req = urllib.request.Request(
-        MARTIN_CATALOG_URL,
+        url,
         headers={"User-Agent": "AtlasGro/visor-martin-ready"},
     )
     with urllib.request.urlopen(req, timeout=15) as resp:

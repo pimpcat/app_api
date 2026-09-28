@@ -29,22 +29,24 @@ EXPECTED_BASES = [
     "gov_inversion_publica",
     "gov_instituciones_admin_publica",
     "gov_habitantes_por_policia",
+    "home_kpi_viviendas",
+    "home_kpi_pobreza",
 ]
 
 
-def test_mold_to_valor_has_17_bases():
+def test_mold_to_valor_has_home_kpi_bases():
     from amigo.mold_maps import MOLD_TO_VALOR
 
     assert sorted(MOLD_TO_VALOR.keys()) == sorted(EXPECTED_BASES)
-    assert len(MOLD_TO_VALOR) == 17
+    assert len(MOLD_TO_VALOR) == 19
 
 
 def test_supported_refresh_templates_includes_nacional_variants():
     from amigo.mold_maps import supported_refresh_templates
 
     tids = supported_refresh_templates()
-    # ≥34: 17 municipales + 17 nacionales; P5 puede sumar ids con core_indicator_key
-    assert len(tids) >= 34
+    # ≥38: 19 municipales + 19 nacionales; P5 puede sumar ids con core_indicator_key
+    assert len(tids) >= 38
     for base in EXPECTED_BASES:
         assert base in tids
         assert f"{base}__nacional" in tids

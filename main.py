@@ -130,9 +130,20 @@ if settings.get("inv_engine_enabled"):
 else:
     logger.info("GroSIG INV Engine deshabilitado (INV_ENGINE_ENABLED=false).")
 
+# Auth admin: siempre montar (login-instancias no debe depender de data-refresh).
 try:
     from routers.admin_auth import router as admin_auth_router
     from routers.admin_users import router as admin_users_router
+    from routers.admin_package import router as admin_package_router
+
+    app.include_router(admin_auth_router)
+    app.include_router(admin_users_router)
+    app.include_router(admin_package_router)
+    logger.info("Admin auth montado (/api/admin/login, /api/admin/login-instancias).")
+except Exception as exc:
+    logger.error("Admin auth NO disponible (Studios sin login): %s", exc)
+
+try:
     from routers.admin_analytics import router as admin_analytics_router
     from routers.visor_admin import router as visor_admin_router
     from routers.indicators_admin import router as indicators_admin_router
@@ -140,11 +151,8 @@ try:
     from routers.theme_public import router as theme_public_router
     from routers.explorer_admin import router as explorer_admin_router
     from routers.explorer_public import router as explorer_public_router
-    from data_refresh.router import router as data_refresh_router
     from routers.admin_backups import router as admin_backups_router
 
-    app.include_router(admin_auth_router)
-    app.include_router(admin_users_router)
     app.include_router(admin_analytics_router)
     app.include_router(visor_admin_router)
     app.include_router(indicators_admin_router)
@@ -152,19 +160,27 @@ try:
     app.include_router(theme_public_router)
     app.include_router(explorer_admin_router)
     app.include_router(explorer_public_router)
-    app.include_router(data_refresh_router)
     app.include_router(admin_backups_router)
 except Exception as exc:
-    logger.warning("Módulo admin visor/indicadores/tema/data-refresh no disponible: %s", exc)
+    logger.warning("Módulos admin visor/indicadores/tema/backups no disponibles: %s", exc)
+
+try:
+    from data_refresh.router import router as data_refresh_router
+
+    app.include_router(data_refresh_router)
+except Exception as exc:
+    logger.warning("Data Refresh no disponible: %s", exc)
 
 try:
     from amigo.router import router as amigo_router
     from amigo.nodo_router import router as amigo_nodo_router
     from amigo.telemetry_router import router as telemetry_router
+    from routers.grosig_studio_ui import router as grosig_studio_ui_router
 
     app.include_router(amigo_router)
     app.include_router(amigo_nodo_router)
     app.include_router(telemetry_router)
+    app.include_router(grosig_studio_ui_router)
     logger.info(
         "AMIGO Etapa 1 habilitado (/api/amigo/*, /api/amigo/nodo/*, "
         "/api/entidades, /api/telemetry/*)."

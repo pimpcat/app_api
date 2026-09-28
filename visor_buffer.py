@@ -19,10 +19,16 @@ _UTM_SRID = 32615
 
 
 def _row_geom(row: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Texto GeoJSON de la consulta. El alias SQL es `geojson`, no la columna `the_geom`."""
     if not row:
         return None
-    val = row.get("geom")
-    if val is None and row:
+    if not isinstance(row, dict):
+        val = row[0] if row else None
+        return None if val is None else str(val)
+    val = row.get("geojson")
+    if val is None:
+        val = row.get("geom")
+    if val is None:
         val = next(iter(row.values()), None)
     if val is None:
         return None
@@ -150,9 +156,163 @@ def _fetch_identify_properties(
     return props
 
 
-def _geom4326_expr(geom_col: str) -> str:
+def _geom4326_expr(geom_col: str, geom_type: str = "") -> str:
+    """`the_geom` (u otra columna del catálogo) → geometría 2D en EPSG:4326.
+
+    `geom_type` se conserva por compatibilidad con llamadas existentes; no recorta
+    ni extrae colecciones: el visor pide el GeoJSON completo.
+    """
+    del geom_type
     q = quote_ident(geom_col)
-    return f"ST_Force2D(ST_Transform(ST_MakeValid({q}), 4326))"
+    sourced = f"(CASE WHEN ST_SRID({q}) = 0 THEN ST_SetSRID({q}, 4326) ELSE {q} END)"
+    return f"ST_Force2D(ST_Transform(ST_MakeValid({sourced}), 4326))"
+
+
+def _props_get(props: Optional[Dict[str, Any]], *names: str) -> Optional[str]:
+    if not props:
+        return None
+    lower_map = {str(k).lower(): v for k, v in props.items()}
+    for name in names:
+        val = lower_map.get(str(name).lower())
+        if val is not None and str(val).strip() != "":
+            return str(val).strip()
+    return None
+
+
+def _catalog_alt_id_column(layer_id: str) -> Optional[str]:
+    """id de catálogo que no es gid (p. ej. search.id_column = cvegeo)."""
+    from visor_catalog_loader import load_visor_catalog_raw
+
+    raw = load_visor_catalog_raw()
+    layer = (raw.get("layers") or {}).get(layer_id)
+    if not isinstance(layer, dict):
+        layer = (raw.get("layers") or {}).get(str(layer_id).strip().lower())
+    if not isinstance(layer, dict):
+        return None
+    labels = layer.get("labels") or {}
+    search = layer.get("search") or {}
+    for col in (labels.get("id_column"), search.get("id_column")):
+        name = str(col or "").strip()
+        if name and name.lower() not in ("gid", "ogc_fid", "the_geom", "geom"):
+            return name
+    return None
+
+
+def _first_gid_row(rows: List[Any]) -> Optional[str]:
+    found: List[str] = []
+    for row in rows:
+        val = row.get("gid") if isinstance(row, dict) else (row[0] if row else None)
+        if val is not None and str(val).strip():
+            found.append(str(val).strip())
+    uniq = list(dict.fromkeys(found))
+    return uniq[0] if len(uniq) == 1 else None
+
+
+def _gid_by_alt_column(conn, cfg: Dict[str, Any], layer_id: str, properties: Optional[Dict[str, Any]]) -> Optional[str]:
+    alt = _catalog_alt_id_column(layer_id)
+    val = _props_get(properties, alt) if alt else None
+    if not alt or not val:
+        return None
+    table = _table_for_column_resolve(cfg)
+    gid_col = _resolve_gid_column(conn, cfg)
+    if not table or not gid_col:
+        return None
+    resolved = resolve_column(conn, GEO_SCHEMA, table, (alt, alt.upper(), alt.lower()))
+    if not resolved:
+        return None
+    from_part = _layer_from_part(cfg)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT TRIM({quote_ident(gid_col)}::text) AS gid
+              FROM {from_part}
+             WHERE TRIM({quote_ident(resolved)}::text) = TRIM(%(val)s)
+             LIMIT 2
+            """,
+            {"val": val},
+        )
+        rows = cur.fetchall() or []
+    return _first_gid_row(rows)
+
+
+def _gid_by_click_point(
+    conn,
+    cfg: Dict[str, Any],
+    lon: float,
+    lat: float,
+    properties: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Un elemento: el polígono/línea de geo.* que contiene el clic (the_geom)."""
+    gid_col = _resolve_gid_column(conn, cfg)
+    table = _table_for_column_resolve(cfg)
+    if not gid_col or not table:
+        return None
+    geom_col = layer_geom_column(conn, cfg)
+    qg = quote_ident(geom_col)
+    geom4326 = _geom4326_expr(geom_col)
+    pt = "ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326)"
+    hit = f"ST_Intersects({geom4326}, {pt})"
+    where_parts = [f"{qg} IS NOT NULL", hit]
+    params: Dict[str, Any] = {"lon": float(lon), "lat": float(lat)}
+    mun_val = _props_get(properties, "cve_mun", "CVE_MUN")
+    if mun_val:
+        mun_col = resolve_column(conn, GEO_SCHEMA, table, ("cve_mun", "CVE_MUN"))
+        if mun_col:
+            where_parts.append(
+                "RIGHT('000' || TRIM("
+                f"{quote_ident(mun_col)}::text), 3) = RIGHT('000' || TRIM(%(cve_mun)s), 3)"
+            )
+            params["cve_mun"] = mun_val
+    from_part = _layer_from_part(cfg)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT TRIM({quote_ident(gid_col)}::text) AS gid
+              FROM {from_part}
+             WHERE {" AND ".join(where_parts)}
+             ORDER BY ST_Distance(
+               ST_Centroid(ST_Envelope({geom4326})),
+               {pt}
+             )
+             LIMIT 1
+            """,
+            params,
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+    val = row.get("gid") if isinstance(row, dict) else row[0]
+    return str(val).strip() if val is not None and str(val).strip() else None
+
+
+def _resolve_feature_gid(
+    conn,
+    cfg: Dict[str, Any],
+    layer_id: str,
+    source_gid: Optional[str],
+    properties: Optional[Dict[str, Any]] = None,
+    lon: Optional[float] = None,
+    lat: Optional[float] = None,
+) -> str:
+    """gid de tesela, clic sobre the_geom, o id alterno del catálogo (cvegeo, etc.)."""
+    prop_gid = _props_get(properties, "gid", "GID", "ogc_fid", "OGC_FID")
+    if prop_gid:
+        return prop_gid
+
+    if lon is not None and lat is not None:
+        found = _gid_by_click_point(conn, cfg, lon, lat, properties)
+        if found:
+            return found
+
+    found = _gid_by_alt_column(conn, cfg, layer_id, properties)
+    if found:
+        return found
+
+    gid = str(source_gid or "").strip()
+    if gid:
+        return gid
+
+    raise ValueError("GID_NO_DISPONIBLE")
 
 
 def fetch_feature_geometry_geojson(
@@ -160,6 +320,8 @@ def fetch_feature_geometry_geojson(
     layer_id: str,
     source_gid: str,
     properties: Optional[Dict[str, Any]] = None,
+    lon: Optional[float] = None,
+    lat: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Geometría completa desde PostGIS (evita tiles recortados del visor)."""
     cfg = layer_config(layer_id)
@@ -170,19 +332,17 @@ def fetch_feature_geometry_geojson(
     if not gid_col:
         raise ValueError("GID_NO_DISPONIBLE")
 
-    gid = str(source_gid or "").strip()
-    if not gid:
-        raise ValueError("GID_NO_DISPONIBLE")
+    gid = _resolve_feature_gid(conn, cfg, layer_id, source_gid, properties, lon=lon, lat=lat)
 
     geom_col = layer_geom_column(conn, cfg)
     q_gid = quote_ident(gid_col)
-    geom_expr = _geom4326_expr(geom_col)
+    geom_expr = _geom4326_expr(geom_col, str(cfg.get("geom_type") or ""))
     from_part = _layer_from_part(cfg)
 
     with conn.cursor() as cur:
         cur.execute(
             f"""
-            SELECT ST_AsGeoJSON({geom_expr}) AS geom
+            SELECT ST_AsGeoJSON({geom_expr}, 6) AS geojson
               FROM {from_part}
              WHERE TRIM({q_gid}::text) = TRIM(%(gid)s)
                AND {quote_ident(geom_col)} IS NOT NULL
@@ -205,16 +365,16 @@ def fetch_feature_geometry_geojson(
 
 
 def _outline4326_expr(geom_expr: str) -> str:
-    """Contorno fiel al polígono: anillos exteriores sin simplificar (evita esquinas artificiales)."""
+    """Contorno: anillos exteriores. `dump_geom` es el campo de ST_Dump, no una columna de tabla."""
     g = f"ST_MakeValid({geom_expr})"
     u = f"ST_Transform({g}, {_UTM_SRID})"
     polys = f"ST_CollectionExtract({u}, 3)"
     rings = (
-        f"(SELECT ST_Collect(ST_ExteriorRing((d).geom)) "
-        f"FROM ST_Dump({polys}) AS d "
-        f"WHERE ST_GeometryType((d).geom) = 'ST_Polygon')"
+        f"(SELECT ST_Collect(ST_ExteriorRing(dump_geom)) "
+        f"FROM (SELECT (ST_Dump({polys})).geom AS dump_geom) AS dumped "
+        f"WHERE ST_GeometryType(dump_geom) IN ('ST_Polygon', 'POLYGON'))"
     )
-    return f"ST_Transform({rings}, 4326)"
+    return f"ST_CollectionExtract(ST_LineMerge(ST_Transform({rings}, 4326)), 2)"
 
 
 def fetch_feature_outline_geojson(
@@ -240,14 +400,14 @@ def fetch_feature_outline_geojson(
 
     geom_col = layer_geom_column(conn, cfg)
     q_gid = quote_ident(gid_col)
-    geom_expr = _geom4326_expr(geom_col)
+    geom_expr = _geom4326_expr(geom_col, "polygon")
     outline_expr = _outline4326_expr(geom_expr)
     from_part = _layer_from_part(cfg)
 
     with conn.cursor() as cur:
         cur.execute(
             f"""
-            SELECT ST_AsGeoJSON({outline_expr}) AS geom
+            SELECT ST_AsGeoJSON({outline_expr}, 6) AS geojson
               FROM {from_part}
              WHERE TRIM({q_gid}::text) = TRIM(%(gid)s)
                AND {quote_ident(geom_col)} IS NOT NULL
@@ -469,7 +629,7 @@ def buffer_from_layer_gid(
 
     geom_col = layer_geom_column(conn, cfg)
     q_gid = quote_ident(gid_col)
-    geom_expr = _geom4326_expr(geom_col)
+    geom_expr = _geom4326_expr(geom_col, str(cfg.get("geom_type") or ""))
     from_part = _layer_from_part(cfg)
     side = _normalize_line_side(line_side)
     if side and cfg.get("geom_type") not in ("line",):

@@ -140,6 +140,17 @@ def _audit(admin_id: int | None, action: str, cve_ent: str, key: str, detail: di
         logger.warning("nodo_audit: %s", exc)
 
 
+def _reconcile_martin_safe() -> dict[str, Any]:
+    """Regenera YAML (impl+CORE+federadas) y reinicia martin_thematic si cambió estructura."""
+    try:
+        from amigo.martin.control import reconcile_martin_after_provision
+
+        return reconcile_martin_after_provision()
+    except Exception as exc:
+        logger.warning("martin reconcile: %s", exc)
+        return {"ok": False, "error": str(exc)[:200]}
+
+
 def _db_exists(admin_dsn: str, db_name: str) -> bool:
     conn = psycopg.connect(admin_dsn, row_factory=dict_row, autocommit=True)
     try:
@@ -185,7 +196,7 @@ def _apply_bootstrap(dsn: str) -> None:
             runtime = str(settings.get("runtime_user") or "postgres")
             provisioner = str(settings.get("provisioner_user") or "postgres")
             if runtime != provisioner and ROLE_RE.match(runtime):
-                for sch in ("geo", "indicadores", "explorador", "atlas_admin", "atlas_staging", "sistema"):
+                for sch in ("geo", "indicadores", "explorador", "atlas_admin", "atlas_staging", "sistema", "tiles"):
                     cur.execute(
                         sql.SQL("GRANT USAGE, CREATE ON SCHEMA {} TO {}").format(
                             sql.Identifier(sch), sql.Identifier(runtime)
@@ -206,33 +217,10 @@ def _apply_bootstrap(dsn: str) -> None:
 
 
 def _write_package(ident: dict[str, str]) -> str:
-    raw = os.getenv("AMIGO_CATALOG_PACKAGE_ROOT") or ""
-    root = Path(raw) if raw else Path(__file__).resolve().parents[2] / "config" / "packages"
-    dest = root / ident["connection_key"]
-    dest.mkdir(parents=True, exist_ok=True)
-    manifest = {
-        "package_id": ident["connection_key"],
-        "connection_key": ident["connection_key"],
-        "cve_ent": ident["cve_ent"],
-        "instancia_clave": ident["clave"],
-        "version": 1,
-        "contract": "presentation_catalogs_v1",
-        "notes": "Paquete inicial; domains=global. Sin datos de Guerrero.",
-        "domains": {
-            "indicators": "global",
-            "visor": "global",
-            "visor_analysis": "global",
-            "geography": "global",
-            "inv": "global",
-            "explorer": "global",
-        },
-        "theme_scope": "node_global",
-    }
-    (dest / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    return str(dest)
+    from amigo.package_writer import write_instance_package
+
+    out = write_instance_package(ident)
+    return out["package_dir"]
 
 
 def _insert_instancia(ident: dict[str, str]) -> int:
@@ -352,6 +340,13 @@ def provision_instance(body: dict[str, Any], *, admin_id: int | None = None) -> 
 
         _apply_bootstrap(provisioner_dsn_for_database(ident["database_name"]))
         checks["schema"] = True
+        try:
+            from amigo.martin.grants import apply_grants_for_named_database
+
+            checks["martin_grants"] = apply_grants_for_named_database(ident["database_name"])
+        except Exception as gexc:
+            logger.warning("martin grants instancia: %s", gexc)
+            checks["martin_grants_error"] = str(gexc)[:200]
 
         inst_id = _insert_instancia(ident)
         checks["instancia"] = True
@@ -370,6 +365,8 @@ def provision_instance(body: dict[str, Any], *, admin_id: int | None = None) -> 
         smoke = _smoke_resolver(ident["cve_ent"])
         checks["resolver"] = bool(smoke.get("has_instance"))
         checks["resolver_payload"] = smoke
+
+        checks["martin"] = _reconcile_martin_safe()
     except ProvisionError as exc:
         _mark_error(ident["cve_ent"], exc.message)
         _audit(admin_id, "provision_error", ident["cve_ent"], ident["connection_key"], {"error": exc.message})
@@ -408,4 +405,57 @@ def set_instancia_estado(cve_ent: str, estado: str) -> dict[str, Any]:
             row = cur.fetchone()
     if not row:
         raise ProvisionError("NOT_FOUND", "Instancia no encontrada")
-    return dict(row)
+    out = dict(row)
+    out["martin"] = _reconcile_martin_safe()
+    return out
+
+
+def repair_instance_privileges(cve_ent: str) -> dict[str, Any]:
+    """Idempotente: reaplica bootstrap (incl. data_refresh_versions) + GRANT. No borra datos."""
+    ent = _norm_ent(cve_ent)
+    rows = [
+        r
+        for r in list_instancias()
+        if str(r.get("cve_ent") or "").zfill(2)[-2:] == ent
+    ]
+    if not rows:
+        raise ProvisionError("NOT_FOUND", "Instancia no encontrada")
+    db_name = str(rows[0].get("database_name") or "").strip()
+    if not db_name:
+        raise ProvisionError("NO_DB", "La instancia no tiene database_name")
+    settings = get_amigo_settings()
+    runtime_role = str(settings.get("runtime_user") or "postgres")
+    admin_dsn = provisioner_dsn_for_database("postgres")
+    _grant_connect(admin_dsn, db_name, runtime_role)
+    _apply_bootstrap(provisioner_dsn_for_database(db_name))
+    from amigo.martin.grants import apply_grants_for_named_database
+
+    n_grants = apply_grants_for_named_database(db_name)
+    ident = {
+        "connection_key": str(rows[0].get("connection_key") or "").strip(),
+        "cve_ent": ent,
+        "clave": str(rows[0].get("clave") or rows[0].get("instancia_clave") or "").strip(),
+    }
+    package = None
+    if ident["connection_key"]:
+        from amigo.package_writer import package_uses_global_domains, write_instance_package
+
+        package = write_instance_package(
+            {
+                **ident,
+                "database_name": db_name,
+                "nombre": str(rows[0].get("nombre") or ""),
+                "modo": str(rows[0].get("modo") or "FEDERADO"),
+            },
+            overwrite_manifest=True,
+            overwrite_catalogs=package_uses_global_domains(ident["connection_key"]),
+        )
+    return {
+        "ok": True,
+        "cve_ent": ent,
+        "database_name": db_name,
+        "schema": True,
+        "martin_grants": n_grants,
+        "martin": _reconcile_martin_safe(),
+        "package": package,
+    }

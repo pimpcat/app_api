@@ -131,9 +131,9 @@ def build_states_ranking_amigo(
     int_keys = set(spec.get("int_keys") or [])
     include_nat = bool(spec.get("include_nacional_in_states"))
     states_sort = (spec.get("states_sort") or "desc").lower()
-    home_ent = (cve_ent or get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[
-        -2:
-    ]
+    from amigo.territory_resolver import normalize_cve_ent
+
+    home_ent = normalize_cve_ent(cve_ent)
     cve = norm_cve_mun(cve_mun or "")
     nom = (nom_mun or "").strip().lower()
 

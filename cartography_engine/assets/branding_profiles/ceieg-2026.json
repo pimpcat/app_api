@@ -1,0 +1,17 @@
+{
+  "name": "CEIEG 2026",
+  "saved_at": "2026-09-25T15:33:45+00:00",
+  "saved_by": "admin",
+  "branding": {
+    "brand_line": "CESIEG Guerrero",
+    "engine_line": "GroSIG Cartography Engine",
+    "logos": [
+      "cesieg.png"
+    ],
+    "fallback_labels": [
+      "CESIEG"
+    ],
+    "advertencia": "LA INFORMACIÓN CARTOGRÁFICA FUE ELABORADA A PARTIR DEL MARCO GEOSTADÍSTICO NACIONAL ÚNICO, IMPLEMENTADO POR EL INEGI. LOS LÍMITES DE LAS ÁREAS GEOESTADÍSTICAS (AGEE, AGEM Y AGEB) SE BASAN EN RASGOS FÍSICOS DEL TERRENO Y, EN SU CASO, EN LINDEROS POLÍTICO-ADMINISTRATIVOS. NO CONSTITUYEN DEFINICIÓN OFICIAL DE LÍMITES ESTATALES, MUNICIPALES O PROPIEDAD PRIVADA.",
+    "fecha_actualizacion": "DICIEMBRE DEL 2025"
+  }
+}

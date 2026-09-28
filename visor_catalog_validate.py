@@ -65,14 +65,31 @@ def collect_label_field_columns(labels: Any) -> List[str]:
     return cols
 
 
-# Presets avanzados / compuestos — no se ofrecen en Visor Studio (Fase 3).
+# Presets compuestos — no se ofrecen al crear capa nueva en Visor Studio.
+# Siguen siendo válidos al editar/guardar capas del kit (p. ej. RNC).
 ADMIN_PRESET_EXCLUDE = frozenset(
     {
         "rnc_tiered",
-        "polygon_outline_detail",
         "point_symbol_by_attribute",
     }
 )
+
+# Capas legacy / compartidas: paint fijo en mapa (LAYER_PAINT). Válidos al guardar sin style Studio.
+MAP_BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
+    "hidro_corrientes": {"geometry": "line", "type": "line", "map_builtin": True},
+    "hidro_cuerpos": {"geometry": "polygon", "type": "fill", "map_builtin": True},
+    "curvas_nivel": {"geometry": "line", "type": "line", "map_builtin": True},
+    "uso_suelo": {"geometry": "polygon", "type": "fill", "map_builtin": True},
+    "clima": {"geometry": "polygon", "type": "fill", "map_builtin": True},
+}
+
+PRESET_LABELS_BUILTIN = {
+    "hidro_corrientes": "Hidrografía — corrientes (mapa)",
+    "hidro_cuerpos": "Hidrografía — cuerpos (mapa)",
+    "curvas_nivel": "Curvas de nivel (mapa)",
+    "uso_suelo": "Uso de suelo (mapa)",
+    "clima": "Clima (mapa)",
+}
 
 
 def _presets_dir() -> Path:
@@ -146,6 +163,7 @@ def load_preset_meta() -> List[Dict[str, Any]]:
         "line_outline",
         "line_by_attribute",
         "polygon_outline",
+        "polygon_outline_detail",
         "polygon_fill",
         "polygon_by_attribute",
     ]
@@ -161,8 +179,46 @@ def load_preset_meta() -> List[Dict[str, Any]]:
     return out
 
 
+def _preset_meta_from_disk(preset_id: str) -> Optional[Dict[str, Any]]:
+    """Metadatos de un preset aunque esté excluido del selector de Studio."""
+    pid = (preset_id or "").strip()
+    if not pid:
+        return None
+    phase1 = PHASE1_PRESETS.get(pid, {})
+    data = _read_preset_json(_presets_dir() / f"{pid}.json") or {}
+    if not phase1 and not data:
+        return None
+    is_attr = bool((data.get("attribute") or {}).get("paint"))
+    is_symbol = data.get("type") == "symbol"
+    return {
+        "id": pid,
+        "label": data.get("label") or PRESET_LABELS.get(pid, pid),
+        "geometry": data.get("geometry") or phase1.get("geometry"),
+        "by_attribute": is_attr,
+        "needs_icon": bool(phase1.get("needs_icon") or (is_symbol and not is_attr)),
+        "type": data.get("type") or phase1.get("type"),
+    }
+
+
 def preset_meta(preset_id: str) -> Optional[Dict[str, Any]]:
-    return preset_meta_index().get((preset_id or "").strip())
+    pid = (preset_id or "").strip()
+    if not pid:
+        return None
+    got = preset_meta_index().get(pid) or _preset_meta_from_disk(pid)
+    if got:
+        return got
+    builtin = MAP_BUILTIN_PRESETS.get(pid)
+    if not builtin:
+        return None
+    return {
+        "id": pid,
+        "label": PRESET_LABELS_BUILTIN.get(pid, pid),
+        "geometry": builtin.get("geometry"),
+        "by_attribute": False,
+        "needs_icon": False,
+        "type": builtin.get("type"),
+        "map_builtin": True,
+    }
 
 
 def load_icons_meta() -> List[Dict[str, str]]:
@@ -497,12 +553,35 @@ def _normalize_cluster_style(style: Dict[str, Any], *, geometry: str) -> Dict[st
     return out
 
 
+def _normalize_outline_detail_style(
+    style: Dict[str, Any], *, style_preset: str
+) -> Dict[str, Any]:
+    """Si solo viene color, completa halo/fill_hit (parity con GRO / legacy)."""
+    out = dict(style)
+    preset = (style_preset or "").strip()
+    color = str(
+        out.get("color") or out.get("halo_color") or out.get("fill_hit_color") or ""
+    ).strip()
+    if not color:
+        return out
+    out.setdefault("color", color)
+    phase1 = PHASE1_PRESETS.get(preset) or {}
+    if preset in ("polygon_outline_detail", "polygon_outline", "line_outline") or phase1.get(
+        "line_stack"
+    ):
+        out.setdefault("halo_color", color)
+    if preset == "polygon_outline_detail":
+        out.setdefault("fill_hit_color", color)
+    return out
+
+
 def build_layer_entry(payload: Dict[str, Any]) -> Dict[str, Any]:
     layer_id = slug_layer_id(payload.get("layer_id") or "")
     preset = payload.get("style_preset")
     pmeta = preset_meta(str(preset or "")) or PHASE1_PRESETS.get(preset) or {}
     geometry = payload.get("geometry") or pmeta.get("geometry") or "point"
     style = _normalize_cluster_style(dict(payload.get("style") or {}), geometry=str(geometry))
+    style = _normalize_outline_detail_style(style, style_preset=str(preset or ""))
     data = dict(payload.get("data") or {})
     payload_mun = payload.get("mun_filter")
     data_mun = data.get("mun_filter")
@@ -742,6 +821,30 @@ def build_layer_entry(payload: Dict[str, Any]) -> Dict[str, Any]:
     origin = str(payload.get("origin") or "").strip().lower()
     if origin in ("seed", "studio", "marco"):
         entry["origin"] = origin
+
+    # Tile Publication Strategy (Fase A): shared | filtered. Default shared = retrocompatible.
+    from amigo.martin.tile_filter_compiler import normalize_tile_strategy
+
+    pub_in = payload.get("publication") if isinstance(payload.get("publication"), dict) else {}
+    strategy = normalize_tile_strategy(pub_in.get("tile_strategy"))
+    published_id = str(pub_in.get("published_id") or "").strip().lower()
+    if strategy == "filtered":
+        published_id = published_id or layer_id
+        filt = data.get("filter") if isinstance(data.get("filter"), dict) else None
+        if not filt or (
+            filt.get("codigo_act") is None
+            and not (filt.get("field") and (filt.get("values") or filt.get("value") is not None))
+        ):
+            # Sin filtro usable → no forzar filtered (evitar vistas vacías/rotas)
+            strategy = "shared"
+            published_id = table_lower or published_id
+    else:
+        published_id = published_id or table_lower
+    if table_lower:
+        entry["publication"] = {
+            "tile_strategy": strategy,
+            "published_id": published_id or table_lower,
+        }
     return entry
 
 

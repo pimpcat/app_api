@@ -78,50 +78,57 @@ def build_metric_entries(
     return out
 
 
-def municipal_skeleton_rows() -> Tuple[List[dict[str, Any]], List[dict[str, Any]]]:
-    """Filas molde municipal: municipios CORE + Nacional/Estatal."""
+def municipal_skeleton_rows(
+    cve_ent: Optional[str] = None,
+) -> Tuple[List[dict[str, Any]], List[dict[str, Any]]]:
+    """Filas molde municipal: municipios CORE de la instancia + Nacional/Estatal."""
+    from geography_context.services import resolve_contexto_ent
+
+    ent = resolve_contexto_ent(cve_ent)
     mun_rows: List[dict[str, Any]] = []
     try:
-        from amigo.settings import get_amigo_settings
-        from database import get_core_db
+        from amigo.core_repository import CoreRepository
 
-        ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
-        with get_core_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT TRIM(cve_mun::text) AS cve,
-                           TRIM(nomgeo::text) AS nom
-                      FROM c_mun
-                     WHERE TRIM(cve_ent::text) = %s
-                     ORDER BY 1
-                    """,
-                    (ent,),
-                )
-                mun_rows = [
-                    {"cve": r.get("cve"), "nom": r.get("nom")}
-                    for r in (cur.fetchall() or [])
-                ]
+        for r in CoreRepository().list_municipalities(ent):
+            cve = str(r.get("cve_mun") or "").strip()
+            nom = str(r.get("nomgeo") or r.get("nom") or "").strip()
+            if cve:
+                mun_rows.append({"cve": cve, "nom": nom})
     except Exception as exc:
-        logger.warning("skeleton municipal CORE falló: %s", exc)
-        # Legacy atlas tab_municipal
+        logger.warning("skeleton municipal CORE falló (ent=%s): %s", ent, exc)
+
+    if not mun_rows:
+        # Legacy atlas tab_municipal — solo instancia GRO por defecto (.env default_ent)
         try:
+            from amigo.settings import get_amigo_settings
             from database import get_legacy_atlas_db
 
-            with get_legacy_atlas_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        f"""
-                        SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
-                               TRIM(BOTH FROM nom_mun::text) AS nom
-                          FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
-                         WHERE TRIM(BOTH FROM cve_mun::text) ~ '^[0-9]{{3}}$'
-                           AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
-                               NOT IN ('nacional', 'estatal')
-                         ORDER BY 1
-                        """
-                    )
-                    mun_rows = list(cur.fetchall() or [])
+            settings = get_amigo_settings()
+            src = (settings.get("indicators_data_source") or "legacy").strip().lower()
+            default_raw = (settings.get("default_ent") or "").strip()
+            default = default_raw.zfill(2)[-2:] if default_raw else ""
+            if src != "legacy" or not default or ent != default:
+                logger.debug(
+                    "skeleton legacy omitido (ent=%s, default=%s, source=%s)",
+                    ent,
+                    default,
+                    src,
+                )
+            else:
+                with get_legacy_atlas_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"""
+                            SELECT TRIM(BOTH FROM cve_mun::text) AS cve,
+                                   TRIM(BOTH FROM nom_mun::text) AS nom
+                              FROM "{SCHEMA}"."{T_TAB_MUNICIPAL}"
+                             WHERE TRIM(BOTH FROM cve_mun::text) ~ '^[0-9]{{3}}$'
+                               AND LOWER(TRIM(BOTH FROM COALESCE(nom_mun::text, '')))
+                                   NOT IN ('nacional', 'estatal')
+                             ORDER BY 1
+                            """
+                        )
+                        mun_rows = list(cur.fetchall() or [])
         except Exception as exc2:
             logger.warning("skeleton municipal legacy falló: %s", exc2)
 

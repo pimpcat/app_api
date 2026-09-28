@@ -31,7 +31,11 @@ CONFIG_DIRS = [
     Path("/config/explorer"),
     Path("/config/indicators"),
 ]
-MARTIN_YAML = Path(os.getenv("MARTIN_YAML_PATH", "/config/martin.yaml"))
+MARTIN_YAML = Path(
+    os.getenv("MARTIN_THEMATIC_YAML_PATH")
+    or os.getenv("MARTIN_YAML_PATH")
+    or "/config/martin-thematic.yaml"
+)
 MBTILES_CANDIDATES = [
     Path(os.getenv("MBTILES_PATH", "/tiles/vector/mexico.mbtiles")),
     Path("/tiles/vector/mexico.mbtiles"),

@@ -59,3 +59,31 @@ CREATE TABLE IF NOT EXISTS atlas_admin.layer_publications (
   published_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   catalog_snapshot JSONB
 );
+
+-- Fase B — ciclo de vida de capas importadas / publicables
+CREATE TABLE IF NOT EXISTS atlas_admin.geo_layer_lifecycle (
+  table_name      TEXT PRIMARY KEY,
+  state           TEXT NOT NULL
+                  CHECK (state IN (
+                    'INGESTED', 'DETECTED', 'CONFIGURING', 'READY',
+                    'PUBLISHING', 'PUBLISHED', 'INVALID',
+                    'PUBLISH_ERROR', 'DISABLED', 'UNPUBLISHED'
+                  )),
+  layer_id        TEXT,
+  source          TEXT,
+  filename        TEXT,
+  feature_count   INT,
+  geometry_type   TEXT,
+  error_message   TEXT,
+  metadata        JSONB NOT NULL DEFAULT '{}'::jsonb,
+  previous_state  TEXT,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_by      INT REFERENCES atlas_admin.users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_geo_layer_lifecycle_state
+  ON atlas_admin.geo_layer_lifecycle (state);
+CREATE INDEX IF NOT EXISTS idx_geo_layer_lifecycle_layer
+  ON atlas_admin.geo_layer_lifecycle (layer_id)
+  WHERE layer_id IS NOT NULL;

@@ -27,6 +27,7 @@ class PlacedLabel:
     style: str = ""
     angle: float = 0.0
     offset: float = 0.0
+    underline: bool = False
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class _Candidate:
     anchor: str
     angle: float = 0.0
     offset: float = 0.0
+    underline: bool = False
 
 
 def _point_xy(geom: BaseGeometry) -> Optional[tuple[float, float]]:
@@ -386,6 +388,7 @@ def resolve_label_collisions(
                 color=str(item.get("color") or "#1a1a1a"),
                 bold=bool(item.get("bold", False)),
                 italic=bool(item.get("italic", False)),
+                underline=bool(item.get("underline", False)),
                 font_size=fs,
                 style=style,
                 anchor=anchor,
@@ -559,6 +562,7 @@ def resolve_label_collisions(
                         color=cand.color,
                         bold=cand.bold,
                         italic=bool(getattr(cand, "italic", False)),
+                        underline=bool(getattr(cand, "underline", False)),
                         font_size=cand.font_size,
                         style=cand.style,
                         angle=float(getattr(cand, "angle", 0.0) or 0.0),
@@ -594,6 +598,7 @@ def resolve_label_collisions(
                     color=cand.color,
                     bold=cand.bold,
                     italic=bool(getattr(cand, "italic", False)),
+                    underline=bool(getattr(cand, "underline", False)),
                     font_size=cand.font_size,
                     style=cand.style,
                     angle=float(getattr(cand, "angle", 0.0) or 0.0),
@@ -634,6 +639,7 @@ def resolve_label_collisions(
                     color=cand.color,
                     bold=cand.bold,
                     italic=bool(getattr(cand, "italic", False)),
+                    underline=bool(getattr(cand, "underline", False)),
                     font_size=cand.font_size,
                     style=cand.style,
                     angle=float(getattr(cand, "angle", 0.0) or 0.0),
@@ -677,6 +683,7 @@ def resolve_label_collisions(
                     color=cand.color,
                     bold=cand.bold,
                     italic=bool(getattr(cand, "italic", False)),
+                    underline=bool(getattr(cand, "underline", False)),
                     font_size=cand.font_size,
                     style=cand.style,
                     angle=float(getattr(cand, "angle", 0.0) or 0.0),

@@ -51,8 +51,9 @@ def build_servicios_vivienda_amigo(
     *,
     cve_ent: Optional[str] = None,
 ) -> dict[str, Any]:
-    settings = get_amigo_settings()
-    ent = (cve_ent or settings.get("default_ent") or "12").strip().zfill(2)[-2:]
+    from amigo.territory_resolver import normalize_cve_ent
+
+    ent = normalize_cve_ent(cve_ent)
     cve = norm_cve_mun(cve_mun or "")
     nom = (nom_mun or "").strip().lower()
     keys = list(SERVICIOS_KEYS)
@@ -105,8 +106,9 @@ def build_unidades_medicas_amigo(
     *,
     cve_ent: Optional[str] = None,
 ) -> dict[str, Any]:
-    settings = get_amigo_settings()
-    ent = (cve_ent or settings.get("default_ent") or "12").strip().zfill(2)[-2:]
+    from amigo.territory_resolver import normalize_cve_ent
+
+    ent = normalize_cve_ent(cve_ent)
     cve = norm_cve_mun(cve_mun or "")
     nom = (nom_mun or "").strip().lower()
     part_keys = list(UM_PARTS)

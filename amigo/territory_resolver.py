@@ -40,10 +40,36 @@ class TerritoryContext:
             "modo": self.modo,
             "estado": self.estado,
             "has_instance": bool(self.connection_key),
+            "core_only": self.core_only,
+            "capabilities": self.capabilities,
+        }
+
+    @property
+    def instance_db(self) -> Optional[str]:
+        """Nombre de BD AMIGO-NN (None si solo hay marco CORE)."""
+        return self.database_name
+
+    @property
+    def core_only(self) -> bool:
+        """Territorio sin instancia estatal: marco nacional en AMIGO-00-CORE."""
+        return not bool(self.connection_key)
+
+    @property
+    def capabilities(self) -> dict[str, bool]:
+        """Qué plano de datos aplica. CORE siempre; instancia solo si hay AMIGO-NN."""
+        has = bool(self.connection_key)
+        return {
+            "core_marco": True,
+            "instance_geo": has,
+            "instance_indicators": has,
         }
 
     def internal_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["instance_db"] = self.instance_db
+        d["core_only"] = self.core_only
+        d["capabilities"] = self.capabilities
+        return d
 
 
 def _norm_ent(cve_ent: str | None) -> str:
@@ -55,6 +81,33 @@ def _norm_mun(cve_mun: str | None) -> Optional[str]:
     if not raw:
         return None
     return raw.zfill(3)[-3:]
+
+
+def normalize_cve_ent(cve_ent: str | None = None, *, settings: dict | None = None) -> str:
+    """
+    CVE entidad sin tocar BD.
+
+    - Si llega cve_ent → esa.
+    - Modo estatal sin cve_ent → AMIGO_DEFAULT_ENT (obligatorio).
+    - Modo nacional sin cve_ent → error (no hay fallback silencioso a 12).
+    """
+    from amigo.settings import get_amigo_settings
+
+    cfg = settings if settings is not None else get_amigo_settings()
+    ent = _norm_ent(cve_ent)
+    if ent:
+        return ent
+    mode = (cfg.get("deployment_mode") or "estatal").strip().lower()
+    if mode == "estatal":
+        ent = _norm_ent(cfg.get("default_ent"))
+        if ent:
+            return ent
+        raise TerritoryNotFoundError(
+            "AMIGO_DEFAULT_ENT requerido en modo estatal"
+        )
+    raise TerritoryNotFoundError(
+        "cve_ent requerido en modo nacional (no se usa AMIGO_DEFAULT_ENT)"
+    )
 
 
 class TerritoryResolver:
@@ -70,19 +123,25 @@ class TerritoryResolver:
         self._mgr = manager or get_connection_manager()
         self._settings = get_amigo_settings()
 
+    def resolve_strict(
+        self,
+        cve_ent: str,
+        cve_mun: str | None = None,
+    ) -> TerritoryContext:
+        """Como resolve, pero nunca usa AMIGO_DEFAULT_ENT."""
+        ent = _norm_ent(cve_ent)
+        if not ent:
+            raise TerritoryNotFoundError(
+                "cve_ent requerido; no se usa AMIGO_DEFAULT_ENT"
+            )
+        return self.resolve(ent, cve_mun)
+
     def resolve(
         self,
         cve_ent: str | None = None,
         cve_mun: str | None = None,
     ) -> TerritoryContext:
-        mode = self._settings.get("deployment_mode") or "estatal"
-        ent = _norm_ent(cve_ent)
-        if not ent and mode == "estatal":
-            ent = _norm_ent(self._settings.get("default_ent"))
-        if not ent:
-            raise TerritoryNotFoundError(
-                "cve_ent requerido (modo nacional) o configure AMIGO_DEFAULT_ENT"
-            )
+        ent = normalize_cve_ent(cve_ent, settings=self._settings)
 
         mun = _norm_mun(cve_mun)
 
@@ -121,9 +180,7 @@ class TerritoryResolver:
         )
 
     def resolve_instance(self, cve_ent: str | None = None) -> dict[str, Any]:
-        ent = _norm_ent(cve_ent) or _norm_ent(self._settings.get("default_ent"))
-        if not ent:
-            raise TerritoryNotFoundError("cve_ent requerido")
+        ent = normalize_cve_ent(cve_ent, settings=self._settings)
         with self._mgr.core_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(

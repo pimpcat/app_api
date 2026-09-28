@@ -7,7 +7,6 @@ Texto en MAYÚSCULAS salvo nombres de entidad/municipio/localidad (BD).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from typing import Optional, Sequence
@@ -17,8 +16,15 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 from shapely.geometry.base import BaseGeometry
 
-from cartography_engine.branding import get_branding, resolve_logo_paths
+from cartography_engine.branding import get_branding
 from cartography_engine.layouts import Box
+from cartography_engine.logo_processing import primary_logo_path, processed_logo_png
+from cartography_engine.layouts.strip_compose import StripComposeSpec, parse_strip_compose
+from cartography_engine.pdf.strip_symbology import (
+    DEFAULT_STRIP_LIMITS,
+    apply_strip_layer_styles,
+    draw_strip_limits_block,
+)
 from cartography_engine.symbols.legal_texts import (
     ADVERTENCIA_TEXT,
     FECHA_ACTUALIZACION_DEFAULT,
@@ -99,33 +105,12 @@ def _wrap(c: Canvas, text: str, font: str, size: float, max_w: float) -> list[st
 
 
 def _cesieg_logo_path() -> Optional[Path]:
-    for path in resolve_logo_paths():
-        if "cesieg" in path.stem.lower():
-            return path
-    paths = resolve_logo_paths()
-    return paths[0] if paths else None
+    return primary_logo_path()
 
 
-@lru_cache(maxsize=4)
 def _cesieg_logo_png_bytes(path_str: str) -> bytes:
-    """Fondo negro → transparente + crop al contenido (cacheado)."""
-    from PIL import Image
-
-    im = Image.open(path_str).convert("RGBA")
-    pixels = list(im.getdata())
-    cleaned = []
-    for r, g, b, a in pixels:
-        if r < 28 and g < 28 and b < 28:
-            cleaned.append((0, 0, 0, 0))
-        else:
-            cleaned.append((r, g, b, a))
-    im.putdata(cleaned)
-    bbox = im.getbbox()
-    if bbox:
-        im = im.crop(bbox)
-    buf = BytesIO()
-    im.save(buf, format="PNG")
-    return buf.getvalue()
+    """Fondo negro → transparente + crop al contenido (cacheado por mtime)."""
+    return processed_logo_png(Path(path_str), "strip")
 
 
 def _cesieg_logo_reader(path: Path) -> ImageReader:
@@ -432,8 +417,12 @@ def draw_info_strip(
     c: Canvas,
     box: Box,
     content: StripContent,
+    compose: Optional[StripComposeSpec] = None,
+    limits: Optional[dict] = None,
+    layer_symbols: Optional[dict] = None,
 ) -> None:
     t = _strip_type(box)
+    cmp = compose if isinstance(compose, StripComposeSpec) else parse_strip_compose(None)
 
     c.setStrokeColor(black)
     c.setLineWidth(1.0)
@@ -447,10 +436,10 @@ def draw_info_strip(
     usable_w = box.width - 2 * pad_x
     usable_h = box.height - 2 * pad_y
 
-    # Logo CESIEG: alto de tira −4 % (ajuste fino pedido)
-    logo_h = (box.height - 3.0) * 0.96
+    # Logo CESIEG: alto de tira × logo_height_frac (default 0.96)
+    logo_h = (box.height - 3.0) * float(cmp.logo_height_frac)
     logo_y = box.y + (box.height - logo_h) / 2.0
-    logo_w, _logo_path = _measure_cesieg_logo(logo_h, usable_w * 0.28)
+    logo_w, _logo_path = _measure_cesieg_logo(logo_h, usable_w * float(cmp.logo_max_frac))
     _draw_cesieg_logo(c, x0, logo_y, logo_w, logo_h)
 
     rest_x = x0 + logo_w + 10
@@ -460,7 +449,7 @@ def draw_info_strip(
         """Y (baseline del título) para un bloque centrado verticalmente."""
         return y0 + (usable_h - block_h) / 2.0 + block_h
 
-    # ── Col 0: título + georreferencia (ancho al contenido + 2 tabuladores) ──
+    # ── Col 0: título + georreferencia (ancho al contenido + gap_tabs) ──
     title = _up(content.titulo)
     title_fs = t.title * 1.15
     body_fs = t.body * 1.12
@@ -480,20 +469,14 @@ def draw_info_strip(
             text_w, c.stringWidth(f"{label} {value}", "Helvetica", body_fs)
         )
     title_col_w = text_w + 6.0
-    # Dos tabuladores (~4 em cada uno) entre georreferencia y LÍMITES
+    # Tabuladores (~4 em cada uno) entre georreferencia y LÍMITES
     tab_w = body_fs * 4.0
-    gap_after_title = tab_w * 2.0
+    gap_after_title = tab_w * float(cmp.gap_tabs)
     content_x = rest_x + title_col_w + gap_after_title
     content_w = max(80.0, rest_w - title_col_w - gap_after_title)
-    # Empaquetar leyendas/índice/aviso en el resto (sin huecos grandes)
-    col_w = [
-        title_col_w,
-        content_w * 0.17,  # límites
-        content_w * 0.12,  # claves
-        content_w * 0.18,  # servicios
-        content_w * 0.26,  # índice + escala/norte
-        content_w * 0.27,  # advertencia
-    ]
+    # Empaquetar leyendas/índice/aviso en el resto (pesos P7c, default canónico)
+    content_fracs = cmp.content_col_widths(content_w)
+    col_w = [title_col_w, *content_fracs]
     xs = [rest_x, content_x]
     for w in col_w[1:-1]:
         xs.append(xs[-1] + w)
@@ -520,59 +503,18 @@ def draw_info_strip(
     # Hueco tras títulos de leyenda (salto de línea visible)
     title_gap = max(t.row * 1.15, t.section * 1.05)
 
-    # ── Col 1: LÍMITES ──
-    lims = [
-        ("ESTATAL", "#CC0000", "cross", None),
-        ("MUNICIPAL", "#2E7D32", "dash", (6, 2, 1.2, 2)),
-        ("AGEB RURAL COLINDANTE", "#757575", "dash", (6, 2, 1.2, 2)),
-        ("LOCALIDAD URBANA Y/O RURAL", "#C62828", "dash", (5, 2.8)),
-        ("POLÍGONO ENVOLVENTE", "#757575", "solid", None),
-        ("AGEB URBANO", "#C62828", "dash", (7, 2.2, 1.5, 2.2)),
-        ("MANZANA", "#757575", "solid", None),
-        ("CASERÍO DISPERSO", "#757575", "triangle", None),
-    ]
-    lim_block_h = t.section + title_gap + t.row * len(lims)
-    ly = _vcenter_top(lim_block_h) - t.section
-    c.setFont("Helvetica-Bold", t.section)
-    c.setFillColor(black)
-    c.drawString(xs[1], ly, "LÍMITES")
-    ly -= title_gap  # salto de línea antes de ESTATAL
-    for label, color, kind, dash in lims:
-        c.setStrokeColor(HexColor(color))
-        c.setFillColor(HexColor(color))
-        c.setLineWidth(max(1.0, t.body * 0.15))
-        lx0 = xs[1]
-        lx1 = xs[1] + t.line_w
-        mid_y = ly + t.body * 0.2
-        if kind == "triangle":
-            cx = lx0 + t.line_w * 0.35
-            s = max(2.6, t.body * 0.48)
-            path = c.beginPath()
-            path.moveTo(cx, mid_y + s * 0.55)
-            path.lineTo(cx - s * 0.6, mid_y - s * 0.4)
-            path.lineTo(cx + s * 0.6, mid_y - s * 0.4)
-            path.close()
-            c.setFillColor(white)
-            c.setLineWidth(max(0.55, t.body * 0.08))
-            c.drawPath(path, fill=0, stroke=1)
-        elif kind == "cross":
-            tick = max(1.8, t.body * 0.28)
-            n = max(4, int(t.line_w / (tick * 2.8)))
-            for i in range(n):
-                mx = lx0 + (i + 0.5) * (t.line_w / n)
-                c.line(mx - tick, mid_y, mx + tick, mid_y)
-                c.line(mx, mid_y - tick, mx, mid_y + tick)
-        else:
-            if dash:
-                c.setDash(list(dash), 0)
-            else:
-                c.setDash([], 0)
-            c.line(lx0, mid_y, lx1, mid_y)
-            c.setDash([], 0)
-        c.setFillColor(black)
-        c.setFont("Helvetica", t.small)
-        c.drawString(xs[1] + t.line_w + 5, ly, label)
-        ly -= t.row
+    # ── Col 1: LÍMITES (P14: datos en strip_symbology) ──
+    if limits is None:
+        limits = cmp.simbologia if cmp.simbologia is not None else DEFAULT_STRIP_LIMITS
+    limits = apply_strip_layer_styles(limits, layer_symbols)
+    draw_strip_limits_block(
+        c,
+        limits,
+        x=xs[1],
+        t=t,
+        vcenter_top=_vcenter_top,
+        title_gap=title_gap,
+    )
 
     # ── Col 2: CLAVES (celda centrada; más aire entre elementos) ──
     ageb_txt = _up((content.ageb_clave or "000-0").strip()[:12])

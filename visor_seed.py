@@ -21,7 +21,7 @@ MARCO_TABLES: FrozenSet[str] = frozenset(
     }
 )
 
-KIT_BADGE = "Kit Guerrero"
+KIT_BADGE = "Kit Base"
 MARCO_BADGE = "Marco nacional"
 STUDIO_BADGE = "Studio"
 

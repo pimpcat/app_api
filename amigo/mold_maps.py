@@ -172,6 +172,20 @@ MOLD_TO_VALOR: dict[str, dict[str, Any]] = {
             "pol_prev": _m("2022"),
         },
     },
+    # Solo panel Inicio (no hay vista de indicador dedicada).
+    "home_kpi_viviendas": {
+        "core_clave": "viviendas_particulares",
+        "metrics": {
+            "vivpar_hab": _m("2020"),
+            "tvivpar": _m("2020"),
+        },
+    },
+    "home_kpi_pobreza": {
+        "core_clave": "pobreza",
+        "metrics": {
+            "pob_pobre": _m("2020"),
+        },
+    },
 }
 
 

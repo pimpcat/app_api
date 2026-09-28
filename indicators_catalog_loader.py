@@ -37,17 +37,10 @@ def _catalog_search_paths() -> List[Path]:
     return paths
 
 
-def _resolve_catalog_path() -> Path:
-    for path in _catalog_search_paths():
-        try:
-            if path.is_file():
-                return path
-        except OSError:
-            continue
-    tried = ", ".join(str(p) for p in _catalog_search_paths())
-    raise FileNotFoundError(
-        f"No se encontró catalog.json de indicadores. Rutas probadas: {tried}"
-    )
+def _resolve_catalog_path(cve_ent: Optional[str] = None) -> Path:
+    from catalog_session import resolve_catalog_path
+
+    return resolve_catalog_path("indicators", cve_ent=cve_ent)
 
 
 # Fallback si presentation_presets.json no está montado aún.
@@ -165,10 +158,10 @@ def _validate_catalog(data: Dict[str, Any], source: Path) -> None:
 _catalog_cache: Optional[Tuple[float, Dict[str, Any], Path]] = None
 
 
-def load_indicators_catalog_raw() -> Dict[str, Any]:
+def load_indicators_catalog_raw(cve_ent: Optional[str] = None) -> Dict[str, Any]:
     """Lee ``catalog.json`` (con cache por mtime del archivo)."""
     global _catalog_cache
-    path = _resolve_catalog_path()
+    path = _resolve_catalog_path(cve_ent)
     mtime = path.stat().st_mtime_ns
     if _catalog_cache is not None and _catalog_cache[0] == mtime and _catalog_cache[2] == path:
         return _catalog_cache[1]
@@ -188,14 +181,14 @@ def indicators_catalog_path() -> str:
     return str(_resolve_catalog_path())
 
 
-def indicators_catalog_payload() -> Dict[str, Any]:
+def indicators_catalog_payload(cve_ent: Optional[str] = None) -> Dict[str, Any]:
     """Catálogo completo para el frontend del dashboard.
 
     Devuelve el JSON tal cual, tras validación. Los consumidores (Fase 2+)
     pueden derivar payloads más específicos aquí (p. ej. sólo indicadores
     ``enabled``, o filtrados por grupo).
     """
-    return load_indicators_catalog_raw()
+    return load_indicators_catalog_raw(cve_ent)
 
 
 def enabled_indicators() -> List[Dict[str, Any]]:

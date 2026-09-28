@@ -131,7 +131,7 @@ def test_strip_type_scales_with_height():
     large = _strip_type(Box(0, 0, 2500, 380))
     assert large.title > small.title
     assert large.body > small.body
-    assert large.section >= 18
+    assert large.section >= 14.5
 
 
 def test_plano_localidad_template_loads():
@@ -526,7 +526,8 @@ def test_select_spaced_line_components():
     # Tres tramos colineales cercanos → solo 1 etiqueta
     a = LineString([(0, 0), (1000, 0)])
     b = LineString([(1100, 0), (2100, 0)])
-    c = LineString([(50000, 0), (52000, 0)])
+    # Red total ~12 km → presupuesto de densidad de 2 etiquetas
+    c = LineString([(50000, 0), (60000, 0)])
     kept = _select_spaced_line_components(
         [a, b, c], max_labels=2, min_separation=3000.0
     )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from config_io import JsonFileCache, catalog_candidate_paths, resolve_config_path
 from explorer_catalog_validate import (
@@ -23,11 +23,10 @@ def _catalog_search_paths() -> list[Path]:
     )
 
 
-def explorer_catalog_path() -> Path:
-    return resolve_config_path(
-        _catalog_search_paths(),
-        label="catalog.json de Explorer",
-    )
+def explorer_catalog_path(cve_ent: Optional[str] = None) -> Path:
+    from catalog_session import resolve_catalog_path
+
+    return resolve_catalog_path("explorer", cve_ent=cve_ent)
 
 
 def _transform_explorer(raw: Dict[str, Any], _path: Path) -> Dict[str, Any]:

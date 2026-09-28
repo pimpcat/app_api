@@ -23,11 +23,10 @@ def _catalog_search_paths() -> List[Path]:
     )
 
 
-def inv_catalog_path() -> Path:
-    return resolve_config_path(
-        _catalog_search_paths(),
-        label="catalog.json de INV",
-    )
+def inv_catalog_path(cve_ent: Optional[str] = None) -> Path:
+    from catalog_session import resolve_catalog_path
+
+    return resolve_catalog_path("inv", cve_ent=cve_ent)
 
 
 def _transform_inv(raw: Dict[str, Any], _path: Path) -> Dict[str, Any]:

@@ -37,6 +37,12 @@ from tables import (
     qualified_geo,
 )
 from utils import is_mun_cve3, mun_where_sql, norm_cve_mun, quote_ident, row_numeric
+
+
+def _ent_param(cve_ent: Optional[str] = None) -> str:
+    from amigo.territory_resolver import normalize_cve_ent
+
+    return normalize_cve_ent(cve_ent)
 from vistas_educacion import build_analfabetismo_response, build_escolaridad_response
 from vistas_tab_municipal import (
     build_caracteristicas_economicas_response,
@@ -70,8 +76,6 @@ from visor_tabular import (
 )
 from visor_cluster import cluster_error_message, fetch_layer_points_geojson
 from visor_buffer import buffer_geometry_geojson, fetch_feature_geometry_geojson, fetch_feature_outline_geojson
-from geocoder import buscar_lugares, fetch_lugar_geometria
-from visor_search_loader import search_config_for_api
 from visor_polygon_labels import polygon_label_geojson
 from spatial_analysis import (
     detectar_capas_intersectantes,
@@ -207,8 +211,11 @@ def _health_detail_payload() -> Dict[str, Any]:
                 )
                 payload["c_clues"]["sample_cve_mun"] = cur.fetchall()
         try:
+            from amigo.martin.martin_runtime import martin_catalog_url, martin_thematic_base_url
+
+            catalog_url = martin_catalog_url()
             req = urllib.request.Request(
-                "http://martin:3000/catalog",
+                catalog_url,
                 headers={"User-Agent": "AtlasGro/2.0 (health)"},
             )
             with urllib.request.urlopen(req, timeout=5) as resp:
@@ -218,7 +225,7 @@ def _health_detail_payload() -> Dict[str, Any]:
             payload["martin_has_c_clues"] = _martin_catalog_has_layer(catalog, T_CLUES)
             try:
                 tj_req = urllib.request.Request(
-                    f"http://martin:3000/{T_CLUES}",
+                    f"{martin_thematic_base_url()}/{T_CLUES}",
                     headers={"User-Agent": "AtlasGro/2.0 (health)"},
                 )
                 with urllib.request.urlopen(tj_req, timeout=5) as tj_resp:
@@ -271,9 +278,9 @@ def inegi_wmts_tile(
 @router.get("/municipios")
 @router.get("/api/municipios")
 @router.get("/api/municipios.php")
-def municipios():
-    """Marco municipal desde CORE.geo.c_mun (filtrado por AMIGO_DEFAULT_ENT)."""
-    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+def municipios(cve_ent: Optional[str] = Query(None)):
+    """Marco municipal desde CORE.geo.c_mun (filtrado por cve_ent activa)."""
+    ent = _ent_param(cve_ent)
     sql = """
       SELECT TRIM(cve_mun::text) AS cve_mun,
              TRIM(nomgeo::text) AS nomgeo
@@ -306,6 +313,14 @@ def buscar(
         "",
         description="Clave municipal (3 dígitos). Limita resultados al municipio seleccionado.",
     ),
+    cve_ent: Optional[str] = Query(
+        None,
+        description="Entidad (2 dígitos). Instancia AMIGO / TerritoryResolver.",
+    ),
+    timings: Optional[str] = Query(
+        None,
+        description="Si es 1/true, incluye detalle por fuente (también GROSIG_SEARCH_TIMINGS).",
+    ),
     _rl: None = Depends(enforce_public_api_rate_limit),
 ):
     """
@@ -313,17 +328,47 @@ def buscar(
     Con ``cve_mun`` válido aplica filtro municipal según cada fuente.
     Sin ``cve_mun`` incluye fuentes de ámbito estatal (p. ej. municipios).
     """
+    from contextlib import nullcontext
+
+    from amigo.instance_geo import connection_key_for_ent, norm_cve_ent
+    from amigo.session_instance import get_instance_key, instance_scope
+    from geocoder import buscar_lugares_detailed, search_timings_enabled
+
     term = q.strip()
     cve = norm_cve_mun(cve_mun)
     scoped = bool(cve and is_mun_cve3(cve))
-    rows = buscar_lugares(term, cve_mun=cve if scoped else None)
-    return {
+    ent = norm_cve_ent(cve_ent)
+    key = (connection_key_for_ent(ent or None) or get_instance_key() or "").strip()
+    ctx = instance_scope(key) if key else nullcontext()
+    with ctx:
+        payload = buscar_lugares_detailed(
+            term,
+            cve_mun=cve if scoped else None,
+            cve_ent=ent or None,
+        )
+    rows = payload["rows"]
+    out: Dict[str, Any] = {
         "ok": True,
         "query": term,
         "cve_mun": cve if scoped else None,
+        "cve_ent": ent or None,
         "count": len(rows),
         "rows": rows,
+        "sources": payload.get("sources") or 0,
+        "instance_key": payload.get("instance_key"),
+        "performance": payload.get("performance") or {},
     }
+    if payload.get("omitted"):
+        out["omitted"] = payload["omitted"]
+    want_timings = search_timings_enabled() or str(timings or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if want_timings:
+        out["timings"] = payload.get("timings") or []
+    return out
 
 
 @router.get("/buscar/geometria")
@@ -331,11 +376,22 @@ def buscar(
 def buscar_geometria(
     tabla: str = Query(..., min_length=2, max_length=64),
     cvegeo: str = Query(..., min_length=1, max_length=32),
+    cve_ent: Optional[str] = Query(None),
     _rl: None = Depends(enforce_public_api_rate_limit),
 ):
     """Geometría WGS84 del resultado del buscador (colonias, localidades con amanzanamiento, municipios)."""
+    from contextlib import nullcontext
+
+    from amigo.instance_geo import connection_key_for_ent, norm_cve_ent
+    from amigo.session_instance import get_instance_key, instance_scope
+    from geocoder import fetch_lugar_geometria
+
+    ent = norm_cve_ent(cve_ent)
+    key = (connection_key_for_ent(ent or None) or get_instance_key() or "").strip()
+    ctx = instance_scope(key) if key else nullcontext()
     try:
-        feature = fetch_lugar_geometria(tabla, cvegeo)
+        with ctx:
+            feature = fetch_lugar_geometria(tabla, cvegeo)
     except ValueError as exc:
         code = str(exc)
         status = 404 if code == "GEOMETRIA_NO_ENCONTRADA" else 400
@@ -349,12 +405,15 @@ def buscar_geometria(
 @router.get("/municipio/extent")
 @router.get("/api/municipio/extent")
 @router.get("/api/municipio_extent.php")
-def municipio_extent(cve_mun: str = Query(...)):
+def municipio_extent(
+    cve_mun: str = Query(...),
+    cve_ent: Optional[str] = Query(None),
+):
     """BBox WGS84 del polígono municipal (CORE.geo.c_mun) para encuadre del mapa."""
     cve = norm_cve_mun(cve_mun)
     if not is_mun_cve3(cve):
         raise HTTPException(status_code=400, detail="INVALID_CVE")
-    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+    ent = _ent_param(cve_ent)
     sql = """
       SELECT ST_XMin(env) AS west, ST_YMin(env) AS south,
              ST_XMax(env) AS east, ST_YMax(env) AS north
@@ -531,52 +590,87 @@ def visor_polygon_labels(
 _geo_contexto_bulk_cache: Optional[Dict[str, Dict[str, Any]]] = None
 
 
-def _load_geo_contexto_bulk() -> Dict[str, Dict[str, Any]]:
+def _load_geo_contexto_bulk(cve_ent: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    try:
+        from geography_context.services import get_contexto_all
+
+        return get_contexto_all(cve_ent)
+    except Exception:
+        pass
+
     global _geo_contexto_bulk_cache
-    if _geo_contexto_bulk_cache is not None:
+    if _geo_contexto_bulk_cache is not None and cve_ent is None:
         return _geo_contexto_bulk_cache
+
+    ent = "12"
+    if cve_ent:
+        digits = "".join(ch for ch in str(cve_ent) if ch.isdigit())
+        if digits:
+            ent = digits.zfill(2)[-2:]
     sql = f"""
       SELECT TRIM(ent::text) AS ent, TRIM(cve_mun::text) AS cve_mun,
              ubicacion, superficie, relieve, clima, hidrografia, uso_suelo
         FROM {qualified_geo(T_CONTEXTO)}
-       WHERE TRIM(ent::text) = '12'
+       WHERE TRIM(ent::text) = %s
     """
     rows: Dict[str, Dict[str, Any]] = {}
     with get_geo_db() as conn:
         with conn.cursor() as cur:
-            cur.execute(sql)
+            cur.execute(sql, (ent,))
             for row in cur.fetchall():
                 cve = norm_cve_mun(row.get("cve_mun"))
                 if cve:
                     rows[cve] = dict(row)
-    _geo_contexto_bulk_cache = rows
+    if cve_ent is None:
+        _geo_contexto_bulk_cache = rows
     return rows
 
 
 @router.get("/geo/contexto")
 @router.get("/api/geo/contexto")
 @router.get("/api/geo_contexto.php")
-def geo_contexto(cve_mun: str = Query(...)):
+def geo_contexto(
+    cve_mun: str = Query(...),
+    cve_ent: Optional[str] = Query(None),
+):
     cve = norm_cve_mun(cve_mun)
-    rows = _load_geo_contexto_bulk()
+    rows = _load_geo_contexto_bulk(cve_ent)
     row = rows.get(cve)
-    return {"ok": True, "row": row}
+    ent = cve_ent
+    try:
+        from geography_context.services import resolve_contexto_ent
+
+        ent = resolve_contexto_ent(cve_ent)
+    except Exception:
+        pass
+    return {"ok": True, "row": row, "cve_ent": ent}
 
 
 @router.get("/geo/contexto/all")
 @router.get("/api/geo/contexto/all")
 @router.get("/api/geo_contexto_all.php")
-def geo_contexto_all():
-    rows = _load_geo_contexto_bulk()
-    return {"ok": True, "rows": rows}
+def geo_contexto_all(cve_ent: Optional[str] = Query(None)):
+    rows = _load_geo_contexto_bulk(cve_ent)
+    ent = cve_ent
+    try:
+        from geography_context.services import resolve_contexto_ent
+
+        ent = resolve_contexto_ent(cve_ent)
+    except Exception:
+        pass
+    return {"ok": True, "rows": rows, "cve_ent": ent}
 
 
 @router.get("/municipio/at-click")
 @router.get("/api/municipio/at-click")
 @router.get("/api/municipio_at_click.php")
-def municipio_at_click(lon: float = Query(...), lat: float = Query(...)):
+def municipio_at_click(
+    lon: float = Query(...),
+    lat: float = Query(...),
+    cve_ent: Optional[str] = Query(None),
+):
     """Hit-test municipal sobre CORE.geo.c_mun (search_path=geo)."""
-    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+    ent = _ent_param(cve_ent)
     sql = """
       WITH pt AS (SELECT ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326) AS g),
       cand AS (
@@ -701,10 +795,14 @@ def edad_mediana(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
 @router.get("/comparativas/superficie")
 @router.get("/api/comparativas/superficie")
 @router.get("/api/superficie_comparativa.php")
-def superficie_comparativa(cve_mun: Optional[str] = None, nom_mun: Optional[str] = None):
-    """Top/bottom por % superficie: explorador.municipio_resumen (GRO) + nombres CORE."""
+def superficie_comparativa(
+    cve_mun: Optional[str] = None,
+    nom_mun: Optional[str] = None,
+    cve_ent: Optional[str] = Query(None),
+):
+    """Top/bottom por % superficie: explorador.municipio_resumen + nombres CORE."""
     cve, nom = _sel_params(cve_mun, nom_mun)
-    ent = (get_amigo_settings().get("default_ent") or "12").strip().zfill(2)[-2:]
+    ent = _ent_param(cve_ent)
 
     names: Dict[str, str] = {}
     with get_core_db() as conn:
@@ -1198,7 +1296,7 @@ _BUFFER_ERRORS = {
     "DISTANCIA_INVALIDA": "Indica una distancia válida en metros (mayor que 0).",
     "BUFFER_FALLIDO": "PostGIS no pudo generar el área de influencia.",
     "CAPA_INVALIDA": "Capa no reconocida para buffer.",
-    "GID_NO_DISPONIBLE": "El elemento no tiene identificador en la base de datos.",
+    "GID_NO_DISPONIBLE": "No se pudo identificar el elemento en PostGIS (clic / gid).",
     "ELEMENTO_NO_ENCONTRADO": "No se encontró el elemento en PostGIS.",
     "POSTGIS_ERROR": "PostGIS no pudo procesar la geometría.",
     "LADO_INVALIDO": "Lado de inundación no válido (left, right o both).",
@@ -1269,12 +1367,33 @@ def visor_buffer(
 @router.get("/api/visor/feature-geometry")
 def visor_feature_geometry(
     layer_id: str = Query(..., min_length=1),
-    gid: str = Query(..., min_length=1),
+    gid: str = Query(""),
+    attrs: str = Query(""),
+    lon: Optional[float] = Query(None),
+    lat: Optional[float] = Query(None),
 ):
     """Geometría completa de un elemento (resaltado en mapa sin depender de tiles)."""
+    props = None
+    if attrs and str(attrs).strip():
+        try:
+            parsed = json.loads(attrs)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                400,
+                detail={"ok": False, "error": "GEOMETRIA_INVALIDA", "message": "attrs no es JSON."},
+            ) from exc
+        if isinstance(parsed, dict):
+            props = parsed
     try:
         with get_geo_db() as conn:
-            feature = fetch_feature_geometry_geojson(conn, layer_id.strip().lower(), gid.strip())
+            feature = fetch_feature_geometry_geojson(
+                conn,
+                layer_id.strip().lower(),
+                (gid or "").strip(),
+                properties=props,
+                lon=lon,
+                lat=lat,
+            )
     except HTTPException:
         raise
     except Exception as exc:
@@ -1310,10 +1429,10 @@ def visor_layers_list():
 
 @router.get("/visor/catalog")
 @router.get("/api/visor/catalog")
-def visor_catalog():
+def visor_catalog(cve_ent: Optional[str] = Query(None)):
     """Catálogo data-driven del visor geográfico (panel, identify, metadatos)."""
     try:
-        payload = visor_catalog_payload()
+        payload = visor_catalog_payload(cve_ent=cve_ent)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(
             status_code=500,
@@ -1324,13 +1443,13 @@ def visor_catalog():
 
 @router.get("/indicators/catalog")
 @router.get("/api/indicators/catalog")
-def indicators_catalog():
+def indicators_catalog(cve_ent: Optional[str] = Query(None)):
     """Catálogo data-driven de indicadores del dashboard (sociodemografía, vivienda, economía, gobierno).
 
     Fase 1: sirve el JSON validado. El menú y las vistas siguen usando el flujo legacy.
     """
     try:
-        payload = indicators_catalog_payload()
+        payload = indicators_catalog_payload(cve_ent)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(
             status_code=500,
@@ -1420,11 +1539,10 @@ def indicators_by_id(
             detail={"ok": False, "error": "QUERY_FAILED", "message": str(exc)},
         ) from exc
     try:
-        from amigo.settings import get_amigo_settings
         from amigo.telemetry_service import track_event
+        from amigo.territory_resolver import normalize_cve_ent
 
-        settings = get_amigo_settings()
-        ent = (cve_ent or "").strip() or str(settings.get("default_ent") or "12")
+        ent = normalize_cve_ent(cve_ent)
         track_event(
             "INDICADOR_ABIERTO",
             cve_ent=ent,
@@ -1474,11 +1592,10 @@ def indicators_export(
         ) from exc
 
     try:
-        from amigo.settings import get_amigo_settings
         from amigo.telemetry_service import track_event
+        from amigo.territory_resolver import normalize_cve_ent
 
-        settings = get_amigo_settings()
-        ent = (cve_ent or "").strip() or str(settings.get("default_ent") or "12")
+        ent = normalize_cve_ent(cve_ent)
         fmt = (format or "xlsx").strip().lower() or "xlsx"
         track_event(
             "EXPORTACION",
@@ -1683,6 +1800,8 @@ def indicators_compare_export(
 @router.get("/api/visor/search")
 def visor_search_config():
     """Fuentes del buscador geográfico (derivadas del catálogo)."""
+    from visor_search_loader import search_config_for_api
+
     try:
         cfg = search_config_for_api()
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:

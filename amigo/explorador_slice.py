@@ -23,15 +23,22 @@ VALOR_METRICAS = (
     "vivpar_hab",
     "tvivpar",
     "pob_pobre",
+    "ue_den",
 )
 
 _cache_by_ent: dict[str, dict[str, Any]] = {}
 
 
 def _norm_ent(cve_ent: Optional[str]) -> str:
+    """Normaliza cve_ent. No usa AMIGO_DEFAULT_ENT si el caller ya pasó territorio."""
+    raw = (cve_ent or "").strip()
+    if raw:
+        return raw.zfill(2)[-2:]
     settings = get_amigo_settings()
-    raw = (cve_ent or settings.get("default_ent") or "12").strip()
-    return raw.zfill(2)[-2:]
+    fallback = (settings.get("default_ent") or "").strip()
+    if fallback:
+        return fallback.zfill(2)[-2:]
+    raise LookupError("cve_ent requerido para KPIs del explorador")
 
 
 def _norm_grad(val: Any) -> str:
@@ -64,91 +71,73 @@ def _pick(row: dict[str, Any], *keys: str) -> Any:
 
 def _load_resumen_map(conn, cve_ent: str) -> dict[str, dict[str, Any]]:
     """
-    Columnas reales GRO (usuario):
-      sup_km2, region, grado_rezago_social
-    Marginación: grado_marginacion | grad_marg (alias).
+    Solo filas de la entidad. Sin fallback SELECT * (evita mezclar cve_mun entre territorios).
     """
-    queries = [
-        ("WHERE", "SELECT * FROM explorador.municipio_resumen WHERE TRIM(cve_ent::text) = %s"),
-        ("ALL", "SELECT * FROM explorador.municipio_resumen"),
-    ]
     out: dict[str, dict[str, Any]] = {}
-    for kind, sql in queries:
-        try:
-            with conn.cursor() as cur:
-                if kind == "WHERE":
-                    cur.execute(sql, (cve_ent,))
-                else:
-                    cur.execute(sql)
-                rows = cur.fetchall() or []
-            for r in rows:
-                row = dict(r)
-                mun = norm_cve_mun(_pick(row, "cve_mun", "CVE_MUN") or "")
-                if not mun:
-                    continue
-                out[mun] = {
-                    "sup_km2": _f(_pick(row, "sup_km2", "SUP_KM2")),
-                    "region": _norm_grad(_pick(row, "region", "REGION") or ""),
-                    "grad_marg": _norm_grad(
-                        _pick(
-                            row,
-                            "grado_marginacion",
-                            "grad_marg",
-                            "grado_marg",
-                            "GRAD_MARG",
-                        )
-                        or ""
-                    ),
-                    "grad_rezsoc": _norm_grad(
-                        _pick(
-                            row,
-                            "grado_rezago_social",
-                            "grad_rezsoc",
-                            "grado_rezsoc",
-                            "GRAD_REZSOC",
-                        )
-                        or ""
-                    ),
-                }
-            if out:
-                return out
-        except Exception:
-            out = {}
-            continue
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM explorador.municipio_resumen WHERE TRIM(cve_ent::text) = %s",
+                (cve_ent,),
+            )
+            rows = cur.fetchall() or []
+        for r in rows:
+            row = dict(r)
+            mun = norm_cve_mun(_pick(row, "cve_mun", "CVE_MUN") or "")
+            if not mun:
+                continue
+            out[mun] = {
+                "sup_km2": _f(_pick(row, "sup_km2", "SUP_KM2")),
+                "region": _norm_grad(_pick(row, "region", "REGION") or ""),
+                "grad_marg": _norm_grad(
+                    _pick(
+                        row,
+                        "grado_marginacion",
+                        "grad_marg",
+                        "grado_marg",
+                        "GRAD_MARG",
+                    )
+                    or ""
+                ),
+                "grad_rezsoc": _norm_grad(
+                    _pick(
+                        row,
+                        "grado_rezago_social",
+                        "grad_rezsoc",
+                        "grado_rezsoc",
+                        "GRAD_REZSOC",
+                    )
+                    or ""
+                ),
+            }
+    except Exception:
+        return {}
     return out
 
 
 def _load_conteos_map(conn, cve_ent: str) -> dict[str, tuple[Optional[int], Optional[int]]]:
-    """n_localidades, n_denue desde explorador.municipio_conteos."""
-    queries = [
-        ("WHERE", "SELECT * FROM explorador.municipio_conteos WHERE TRIM(cve_ent::text) = %s"),
-        ("ALL", "SELECT * FROM explorador.municipio_conteos"),
-    ]
+    """n_localidades, n_denue desde explorador.municipio_conteos (solo cve_ent)."""
     out: dict[str, tuple[Optional[int], Optional[int]]] = {}
-    for kind, sql in queries:
-        try:
-            with conn.cursor() as cur:
-                if kind == "WHERE":
-                    cur.execute(sql, (cve_ent,))
-                else:
-                    cur.execute(sql)
-                rows = cur.fetchall() or []
-            for r in rows:
-                row = dict(r)
-                mun = norm_cve_mun(_pick(row, "cve_mun", "CVE_MUN") or "")
-                if not mun:
-                    continue
-                loc = _pick(row, "n_localidades", "N_LOCALIDADES")
-                den = _pick(row, "n_denue", "N_DENUE")
-                out[mun] = (
-                    int(loc) if loc is not None else None,
-                    int(den) if den is not None else None,
-                )
-            if out:
-                return out
-        except Exception:
-            out = {}
-            continue
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM explorador.municipio_conteos WHERE TRIM(cve_ent::text) = %s",
+                (cve_ent,),
+            )
+            rows = cur.fetchall() or []
+        for r in rows:
+            row = dict(r)
+            mun = norm_cve_mun(_pick(row, "cve_mun", "CVE_MUN") or "")
+            if not mun:
+                continue
+            loc = _pick(row, "n_localidades", "N_LOCALIDADES")
+            den = _pick(row, "n_denue", "N_DENUE")
+            out[mun] = (
+                int(loc) if loc is not None else None,
+                int(den) if den is not None else None,
+            )
+    except Exception:
+        return {}
     return out
 
 
@@ -179,6 +168,10 @@ def _build_municipio_rows(
         sup = _f(res.get("sup_km2"))
         dens = (pop / sup) if (pop is not None and sup is not None and sup > 0) else None
         loc_n, den_n = conteos.get(cve, (None, None))
+        # Fallback: molde eco_unidades_economicas → ue_den si aún no hay conteos DENUE.
+        if den_n is None:
+            ue = _f(vals.get("ue_den"))
+            den_n = int(ue) if ue is not None else None
         rows.append(
             {
                 "cve_mun": cve,
@@ -256,6 +249,7 @@ def _no_instance_payload(cve_ent: str, cve_mun: str = "") -> dict[str, Any]:
         "ok": True,
         "source": "AMIGO",
         "amigo_status": "NO_INSTANCE",
+        "cve_ent": cve_ent,
         "message": (
             f"La entidad {cve_ent} ({ctx.get('nom_ent') or '—'}) no tiene "
             "instancia AMIGO registrada. Solo catálogo territorial (CORE)."
@@ -271,7 +265,7 @@ def _load_ent_bundle(cve_ent: str) -> dict[str, Any]:
         return _cache_by_ent[cve_ent]
 
     try:
-        ctx = TerritoryResolver().resolve(cve_ent, None)
+        ctx = TerritoryResolver().resolve_strict(cve_ent, None)
     except TerritoryNotFoundError:
         bundle = {"status": "NO_INSTANCE", "context": _context_core(cve_ent)}
         _cache_by_ent[cve_ent] = bundle
@@ -332,6 +326,7 @@ def build_explorador_amigo_response(
         "ok": True,
         "source": "AMIGO",
         "amigo_status": "OK",
+        "cve_ent": ent,
         "context": bundle["context"],
         "selected": None,
     }
@@ -366,6 +361,7 @@ def build_explorador_amigo_all_response(
         "ok": True,
         "source": "AMIGO",
         "amigo_status": "OK",
+        "cve_ent": ent,
         "context": bundle["context"],
         "selected": bundle["selected_by_cve"],
     }

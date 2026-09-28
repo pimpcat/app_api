@@ -41,28 +41,29 @@ def _catalog_search_paths() -> List[Path]:
     return paths
 
 
-def _resolve_catalog_path() -> Path:
-    for path in _catalog_search_paths():
-        if path.is_file():
-            return path
-    tried = ", ".join(str(p) for p in _catalog_search_paths())
-    raise FileNotFoundError(f"No se encontró catalog.json del visor. Rutas probadas: {tried}")
+def _resolve_catalog_path(cve_ent: Optional[str] = None) -> Path:
+    from catalog_session import resolve_catalog_path
+
+    return resolve_catalog_path("visor", cve_ent=cve_ent)
 
 
-_catalog_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+_catalog_cache: Optional[
+    Tuple[Tuple[Tuple[str, str], int], Dict[str, Any]]
+] = None
 
 
-def load_visor_catalog_raw() -> Dict[str, Any]:
+def load_visor_catalog_raw(cve_ent: Optional[str] = None) -> Dict[str, Any]:
     """Lee catalog.json; invalida automáticamente si cambia mtime (varios workers Gunicorn)."""
     global _catalog_cache
-    path = _resolve_catalog_path()
+    path = _resolve_catalog_path(cve_ent)
+    cache_key = (str(path), cve_ent or "")
     mtime = path.stat().st_mtime_ns
-    if _catalog_cache is not None and _catalog_cache[0] == mtime:
+    if _catalog_cache is not None and _catalog_cache[0] == (cache_key, mtime):
         return _catalog_cache[1]
     data = load_json_object(path)
     if not isinstance(data, dict) or "layers" not in data:
         raise ValueError(f"Catálogo inválido en {path}: falta objeto 'layers'")
-    _catalog_cache = (mtime, data)
+    _catalog_cache = ((cache_key, mtime), data)
     return data
 
 
@@ -72,8 +73,8 @@ def invalidate_visor_catalog_cache() -> None:
     _catalog_cache = None
 
 
-def catalog_path() -> str:
-    return str(_resolve_catalog_path())
+def catalog_path(cve_ent: Optional[str] = None) -> str:
+    return str(_resolve_catalog_path(cve_ent))
 
 
 def _codigo_act_predicate(codigos: Sequence[int]) -> str:
@@ -131,6 +132,7 @@ def _layer_data_to_backend(layer_id: str, layer: Dict[str, Any]) -> Dict[str, An
     out: Dict[str, Any] = {
         "label": layer.get("label") or layer_id,
         "geom_type": layer.get("geometry") or "polygon",
+        "geom_column": str(data.get("geom_column") or "the_geom").strip() or "the_geom",
     }
 
     if data.get("mun_filter_cvegeo") is False:
@@ -435,9 +437,11 @@ def merge_capas_analisis() -> Dict[str, Dict[str, Any]]:
     return capas
 
 
-def catalog_for_api() -> Dict[str, Any]:
+def catalog_for_api(cve_ent: Optional[str] = None) -> Dict[str, Any]:
     """Respuesta completa para GET /api/visor/catalog (panel + metadatos)."""
-    raw = load_visor_catalog_raw()
+    from catalog_session import package_meta_for_request
+
+    raw = load_visor_catalog_raw(cve_ent)
     layers = raw.get("layers") or {}
     groups = raw.get("groups") or []
     ordered_ids = ordered_layer_ids_from_raw(raw)
@@ -459,13 +463,23 @@ def catalog_for_api() -> Dict[str, Any]:
         )
 
     try:
-        analysis_catalog = analysis_catalog_for_api()
+        analysis_catalog = analysis_catalog_for_api(cve_ent=cve_ent)
     except (FileNotFoundError, ValueError, json.JSONDecodeError):
         analysis_catalog = {"version": 1, "layers": {}}
 
+    pkg = package_meta_for_request(cve_ent=cve_ent) or {}
+    empty = not layers
     return {
         "version": raw.get("version", 1),
-        "catalog_path": catalog_path(),
+        "catalog_path": catalog_path(cve_ent),
+        "package": pkg,
+        "instance_empty": empty,
+        "empty_message": (
+            f"Instancia {pkg.get('instancia_clave') or 'activa'} sin capas publicadas. "
+            "Use Visor Studio (+) o Data Refresh para cargar geometrías."
+            if empty and pkg
+            else None
+        ),
         "groups": groups,
         "layers": layer_list,
         "layer_by_id": layers,

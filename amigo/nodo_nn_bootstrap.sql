@@ -6,6 +6,7 @@ CREATE SCHEMA IF NOT EXISTS explorador;
 CREATE SCHEMA IF NOT EXISTS atlas_admin;
 CREATE SCHEMA IF NOT EXISTS atlas_staging;
 CREATE SCHEMA IF NOT EXISTS sistema;
+CREATE SCHEMA IF NOT EXISTS tiles;
 
 CREATE TABLE IF NOT EXISTS atlas_admin.users (
   id            SERIAL PRIMARY KEY,
@@ -28,6 +29,45 @@ CREATE TABLE IF NOT EXISTS atlas_admin.catalog_audit (
   after_json  JSONB,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS atlas_admin.geo_layer_lifecycle (
+  table_name      TEXT PRIMARY KEY,
+  state           TEXT NOT NULL
+                  CHECK (state IN (
+                    'INGESTED', 'DETECTED', 'CONFIGURING', 'READY',
+                    'PUBLISHING', 'PUBLISHED', 'INVALID',
+                    'PUBLISH_ERROR', 'DISABLED', 'UNPUBLISHED'
+                  )),
+  layer_id        TEXT,
+  source          TEXT,
+  filename        TEXT,
+  feature_count   INT,
+  geometry_type   TEXT,
+  error_message   TEXT,
+  metadata        JSONB NOT NULL DEFAULT '{}'::jsonb,
+  previous_state  TEXT,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_by      INT REFERENCES atlas_admin.users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_geo_layer_lifecycle_state
+  ON atlas_admin.geo_layer_lifecycle (state);
+
+-- Versiones Data Refresh (espacial + indicadores.valor). Por instancia; no hereda Guerrero.
+CREATE TABLE IF NOT EXISTS atlas_admin.data_refresh_versions (
+  id            BIGSERIAL PRIMARY KEY,
+  table_name    TEXT NOT NULL,
+  backup_table  TEXT NOT NULL UNIQUE,
+  job_id        TEXT,
+  kind          TEXT NOT NULL DEFAULT 'spatial',
+  schema_name   TEXT NOT NULL DEFAULT 'atlas',
+  row_count     BIGINT,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_dr_versions_table_created
+  ON atlas_admin.data_refresh_versions (table_name, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS indicadores.valor (
   valor_id       BIGSERIAL PRIMARY KEY,

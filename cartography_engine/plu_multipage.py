@@ -26,6 +26,34 @@ PLU_DETAIL_VIAL_MAX = 2500         # por hoja
 PLU_DETAIL_VIAL_LEN_2 = 280.0
 PLU_DETAIL_VIAL_LEN_3 = 520.0
 
+PLU_INDEX_PAPER = "plotter_90x120"
+PLU_INDEX_PAPERS = ("plotter_90x120", "plotter_90x70", "plotter_90x60", "dcarta_42x28")
+
+
+def detail_label_sizes(template: Optional[dict[str, Any]]) -> dict[str, float]:
+    """Tamaños de letra de las cartas (manzana, ageb, vialidad) con defaults del motor."""
+    out = {
+        "manzana": PLU_DETAIL_MZA_SIZE,
+        "ageb": PLU_DETAIL_AGEB_SIZE,
+        "vialidad": PLU_DETAIL_VIAL_SIZE,
+    }
+    raw = (template or {}).get("detail_label_sizes")
+    if isinstance(raw, dict):
+        for key in out:
+            try:
+                v = float(raw.get(key))
+            except (TypeError, ValueError):
+                continue
+            if 1.0 <= v <= 24.0:
+                out[key] = v
+    return out
+
+
+def index_paper(template: Optional[dict[str, Any]]) -> str:
+    """Papel de la hoja índice del paquete (default plotter 90×120)."""
+    raw = str((template or {}).get("index_paper") or "").strip().lower()
+    return raw if raw in PLU_INDEX_PAPERS else PLU_INDEX_PAPER
+
 
 def multipage_enabled_for_template(template: dict[str, Any]) -> bool:
     return bool(template.get("multipage", False))
@@ -427,6 +455,7 @@ def vialidad_labels_in_bounds(
 
 def style_plu_detail_page_labels(
     labels: Sequence[dict[str, Any]] | None,
+    sizes: Optional[dict[str, float]] = None,
 ) -> list[dict[str, Any]]:
     """
     Escalas tipográficas solo para cartas multipágina.
@@ -434,20 +463,21 @@ def style_plu_detail_page_labels(
     """
     if not labels:
         return []
+    sz = sizes or detail_label_sizes(None)
     out: list[dict[str, Any]] = []
     for lab in labels:
         item = dict(lab)
         lid = str(item.get("layer_id") or "")
         style = str(item.get("style") or "")
         if lid in ("manzanas", "manzana"):
-            item["size"] = PLU_DETAIL_MZA_SIZE
+            item["size"] = sz["manzana"]
             item["bold"] = False
         elif lid == "ageb" or (style == "ageb_oval" and lid != "colindantes"):
-            item["size"] = PLU_DETAIL_AGEB_SIZE
+            item["size"] = sz["ageb"]
             item["bold"] = False
             item["style"] = "ageb_oval"
         elif lid == "ejes":
-            item["size"] = PLU_DETAIL_VIAL_SIZE
+            item["size"] = sz["vialidad"]
             item["bold"] = False
         # colindantes / SIL / resto: se dejan como vienen del overview filtrado
         out.append(item)

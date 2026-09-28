@@ -12,7 +12,7 @@ from config_json_errors import load_json_object
 GEOGRAPHY_CATALOG_ENV = "GEOGRAPHY_CATALOG_PATH"
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-_cache: Dict[str, Any] = {"path": None, "mtime": None, "data": None}
+_cache_by_path: Dict[str, Dict[str, Any]] = {}
 
 
 def _catalog_search_paths() -> List[Path]:
@@ -31,23 +31,14 @@ def _catalog_search_paths() -> List[Path]:
     return paths
 
 
-def geography_catalog_path() -> Path:
-    for path in _catalog_search_paths():
-        try:
-            if path.is_file():
-                return path
-        except OSError:
-            continue
-    tried = ", ".join(str(p) for p in _catalog_search_paths())
-    raise FileNotFoundError(
-        f"No se encontró catalog.json de Geography Context. Rutas: {tried}"
-    )
+def geography_catalog_path(cve_ent: Optional[str] = None) -> Path:
+    from catalog_session import resolve_catalog_path
+
+    return resolve_catalog_path("geography", cve_ent=cve_ent)
 
 
 def invalidate_geography_catalog_cache() -> None:
-    _cache["path"] = None
-    _cache["mtime"] = None
-    _cache["data"] = None
+    _cache_by_path.clear()
 
 
 def assert_sql_ident(name: str, *, label: str = "identificador") -> str:
@@ -130,7 +121,7 @@ def validate_geography_catalog(data: Dict[str, Any]) -> Dict[str, Any]:
             str(defaults_in.get("ent_column") or "ent").strip(),
             label="defaults.ent_column",
         ),
-        "ent_value": str(defaults_in.get("ent_value") or "12").strip() or "12",
+        "ent_value": str(defaults_in.get("ent_value") or "").strip(),
     }
 
     tabs_in = data.get("tabs")
@@ -162,23 +153,19 @@ def validate_geography_catalog(data: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def load_geography_catalog_raw() -> Dict[str, Any]:
-    path = geography_catalog_path()
+def load_geography_catalog_raw(cve_ent: Optional[str] = None) -> Dict[str, Any]:
+    path = geography_catalog_path(cve_ent=cve_ent)
+    path_str = str(path)
     try:
         mtime = path.stat().st_mtime
     except OSError:
         mtime = None
-    if (
-        _cache["data"] is not None
-        and _cache["path"] == str(path)
-        and _cache["mtime"] == mtime
-    ):
-        return _cache["data"]
+    cached = _cache_by_path.get(path_str)
+    if cached and cached.get("mtime") == mtime and cached.get("data") is not None:
+        return cached["data"]
     data = load_json_object(path)
     validated = validate_geography_catalog(data)
-    _cache["path"] = str(path)
-    _cache["mtime"] = mtime
-    _cache["data"] = validated
+    _cache_by_path[path_str] = {"mtime": mtime, "data": validated}
     return validated
 
 
@@ -187,10 +174,10 @@ def enabled_tabs(catalog: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any
     return [t for t in (cat.get("tabs") or []) if t.get("enabled", True) is not False]
 
 
-def catalog_status() -> Dict[str, Any]:
+def catalog_status(cve_ent: Optional[str] = None) -> Dict[str, Any]:
     try:
-        path = geography_catalog_path()
-        cat = load_geography_catalog_raw()
+        path = geography_catalog_path(cve_ent=cve_ent)
+        cat = load_geography_catalog_raw(cve_ent=cve_ent)
         tabs = enabled_tabs(cat)
         return {
             "ok": True,

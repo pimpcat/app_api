@@ -3,6 +3,7 @@
   "product": "plano_localidad",
   "profile": "PLR",
   "multipage": false,
+  "label_placement": { "engine": "v2" },
   "title": "PLANO DE LOCALIDAD {ambito}",
   "footer": "GroSIG Cartography · Marco geoestadístico · {cve_mun}-{cve_loc}",
   "layout": {
@@ -10,6 +11,7 @@
     "paper": "dcarta_42x28",
     "orientation": "landscape",
     "strip": { "enabled": true, "ratio": 0.10 },
+    "inset": { "enabled": true },
     "legend": { "enabled": false },
     "north": { "enabled": false },
     "scale_bar": { "enabled": false },

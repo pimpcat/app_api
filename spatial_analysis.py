@@ -20,7 +20,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
-from tables import GEO_SCHEMA, T_C_INV, T_DENUE, T_ITER, T_LOC_PUNTO, qualified_geo
+from tables import GEO_SCHEMA, T_C_INV, T_DENUE, T_ENT, T_ITER, T_LOC_PUNTO, T_MUN, qualified_geo
+from column_resolver import resolve_column
 from utils import mun_where_sql, norm_cve_mun, quote_ident
 from visor_analysis_loader import inv_campos_analisis, iter_campos_analisis, _flat_fields_from_sections
 from visor_attribute_filter import attribute_filter_where_sql
@@ -587,6 +588,20 @@ def _listar_localidades_iter_poligono(
     q_geom = quote_ident("the_geom")
     q_join = quote_ident("cvegeo")
     intersect = " AND ".join(_sql_filtro_interseccion_poligono("loc"))
+    name_col = resolve_column(
+        conn, GEO_SCHEMA, T_LOC_PUNTO, ("nomgeo", "nom_loc", "NOMGEO", "NOM_LOC")
+    )
+    mun_col = resolve_column(conn, GEO_SCHEMA, T_LOC_PUNTO, ("nom_mun", "NOM_MUN"))
+    name_sql = (
+        f"NULLIF(TRIM(loc.{quote_ident(name_col)}::text), '')"
+        if name_col
+        else "NULL::text"
+    )
+    mun_sql = (
+        f"NULLIF(TRIM(loc.{quote_ident(mun_col)}::text), '')"
+        if mun_col
+        else "NULL::text"
+    )
 
     sql = f"""
         WITH poly AS (
@@ -595,8 +610,8 @@ def _listar_localidades_iter_poligono(
         geo_hits AS (
             SELECT DISTINCT
                    TRIM(loc.{q_join}::text) AS cvegeo,
-                   NULLIF(TRIM(loc.nom_loc::text), '') AS nom_loc,
-                   NULLIF(TRIM(loc.nom_mun::text), '') AS nom_mun
+                   {name_sql} AS nom_loc,
+                   {mun_sql} AS nom_mun
               FROM {q_geom_tbl} loc
              CROSS JOIN poly
              WHERE {intersect}
@@ -641,6 +656,148 @@ def _listar_localidades_iter_poligono(
             sin_datos.append(item)
 
     return con_datos, sin_datos
+
+
+def _listar_detalle_iter_poligono(
+    conn,
+    poly_sql: str,
+    params: Dict[str, Any],
+    columnas_meta: Sequence[Dict[str, str]],
+) -> Dict[str, Any]:
+    """
+    Detalle por localidad con ITER en el polígono:
+    cve_ent, nom_ent, cve_mun, nom_mun, cve_loc, nom_loc, ambito + indicadores elegidos.
+    """
+    from visor_tabular import MAX_TABULAR_ROWS
+
+    q_geom_tbl = qualified_geo(T_LOC_PUNTO)
+    q_iter = qualified_geo(T_ITER)
+    q_join = quote_ident("cvegeo")
+    intersect = " AND ".join(_sql_filtro_interseccion_poligono("loc"))
+    cvegeo_sql = f"TRIM(loc.{q_join}::text)"
+
+    def _loc_col(*candidates: str) -> Optional[str]:
+        return resolve_column(conn, GEO_SCHEMA, T_LOC_PUNTO, candidates)
+
+    def _loc_txt(col: Optional[str], fallback: str = "NULL::text") -> str:
+        if not col:
+            return fallback
+        return f"NULLIF(TRIM(loc.{quote_ident(col)}::text), '')"
+
+    cve_ent_c = _loc_col("cve_ent", "CVE_ENT")
+    cve_mun_c = _loc_col("cve_mun", "CVE_MUN")
+    cve_loc_c = _loc_col("cve_loc", "CVE_LOC")
+    nom_loc_c = _loc_col("nomgeo", "nom_loc", "NOMGEO", "NOM_LOC")
+    nom_mun_c = _loc_col("nom_mun", "NOM_MUN")
+    ambito_c = _loc_col("ambito", "AMBITO")
+    nom_ent_c = _loc_col("nom_ent", "NOM_ENT", "entidad")
+
+    cve_ent_sql = _loc_txt(cve_ent_c, f"NULLIF(SUBSTRING({cvegeo_sql} FROM 1 FOR 2), '')")
+    cve_mun_sql = _loc_txt(cve_mun_c, f"NULLIF(SUBSTRING({cvegeo_sql} FROM 3 FOR 3), '')")
+    cve_loc_sql = _loc_txt(cve_loc_c, f"NULLIF(SUBSTRING({cvegeo_sql} FROM 6 FOR 4), '')")
+    nom_loc_sql = _loc_txt(nom_loc_c)
+    ambito_sql = _loc_txt(ambito_c)
+    nom_mun_sql = _loc_txt(nom_mun_c)
+
+    joins: List[str] = []
+    if nom_ent_c:
+        nom_ent_sql = _loc_txt(nom_ent_c)
+    else:
+        ent_name = resolve_column(conn, GEO_SCHEMA, T_ENT, ("nomgeo", "nom_ent", "nombre"))
+        ent_key = resolve_column(conn, GEO_SCHEMA, T_ENT, ("cve_ent", "cvegeo"))
+        if ent_name and ent_key:
+            joins.append(
+                f"LEFT JOIN {qualified_geo(T_ENT)} ent ON "
+                f"TRIM(ent.{quote_ident(ent_key)}::text) = ({cve_ent_sql})"
+            )
+            nom_ent_sql = f"NULLIF(TRIM(ent.{quote_ident(ent_name)}::text), '')"
+        else:
+            nom_ent_sql = "NULL::text"
+
+    if not nom_mun_c:
+        mun_name = resolve_column(conn, GEO_SCHEMA, T_MUN, ("nomgeo", "nom_mun", "nombre"))
+        mun_ent = resolve_column(conn, GEO_SCHEMA, T_MUN, ("cve_ent",))
+        mun_mun = resolve_column(conn, GEO_SCHEMA, T_MUN, ("cve_mun",))
+        if mun_name and mun_ent and mun_mun:
+            joins.append(
+                f"LEFT JOIN {qualified_geo(T_MUN)} mun ON "
+                f"TRIM(mun.{quote_ident(mun_ent)}::text) = ({cve_ent_sql}) AND "
+                f"TRIM(mun.{quote_ident(mun_mun)}::text) = ({cve_mun_sql})"
+            )
+            nom_mun_sql = f"NULLIF(TRIM(mun.{quote_ident(mun_name)}::text), '')"
+
+    select_parts = [
+        f"{cve_ent_sql} AS cve_ent",
+        f"{nom_ent_sql} AS nom_ent",
+        f"{cve_mun_sql} AS cve_mun",
+        f"{nom_mun_sql} AS nom_mun",
+        f"{cve_loc_sql} AS cve_loc",
+        f"{nom_loc_sql} AS nom_loc",
+        f"{ambito_sql} AS ambito",
+    ]
+    columns_out: List[Dict[str, str]] = [
+        {"field": "cve_ent", "label": "Clave entidad"},
+        {"field": "nom_ent", "label": "Nombre entidad"},
+        {"field": "cve_mun", "label": "Clave municipio"},
+        {"field": "nom_mun", "label": "Nombre municipio"},
+        {"field": "cve_loc", "label": "Clave localidad"},
+        {"field": "nom_loc", "label": "Nombre localidad"},
+        {"field": "ambito", "label": "Ámbito"},
+    ]
+    for col in columnas_meta:
+        nombre = col["columna"]
+        expr = _sql_expr_columna(col, "dat")
+        select_parts.append(f"{expr} AS {quote_ident(nombre)}")
+        columns_out.append(
+            {"field": nombre, "label": col.get("etiqueta") or nombre}
+        )
+
+    join_sql = ("\n         " + "\n         ".join(joins)) if joins else ""
+    sql = f"""
+        WITH poly AS (
+            {poly_sql}
+        )
+        SELECT {", ".join(select_parts)}
+          FROM {q_geom_tbl} loc
+         INNER JOIN {q_iter} dat
+            ON TRIM(loc.{q_join}::text) = TRIM(dat.{q_join}::text)
+         CROSS JOIN poly
+         {join_sql}
+         WHERE {intersect}
+         ORDER BY {nom_loc_sql} NULLS LAST, {cvegeo_sql}
+         LIMIT {MAX_TABULAR_ROWS + 1}
+    """
+
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        raw_rows = cur.fetchall() or []
+
+    truncated = len(raw_rows) > MAX_TABULAR_ROWS
+    if truncated:
+        raw_rows = raw_rows[:MAX_TABULAR_ROWS]
+
+    rows_out: List[Dict[str, Any]] = []
+    for i, row in enumerate(raw_rows, start=1):
+        item: Dict[str, Any] = {"num": i}
+        for col in columns_out:
+            field = col["field"]
+            val = row.get(field)
+            if val is not None and hasattr(val, "__float__") and not isinstance(val, bool):
+                try:
+                    val = float(val)
+                    if val == int(val):
+                        val = int(val)
+                except (TypeError, ValueError):
+                    pass
+            item[field] = val
+        rows_out.append(item)
+
+    columns_with_num = [{"field": "num", "label": "No."}, *columns_out]
+    return {
+        "columns": columns_with_num,
+        "rows": rows_out,
+        "filas_truncadas": truncated,
+    }
 
 
 def _ejecutar_conteo_puntos(
@@ -1013,9 +1170,24 @@ def ejecutar_analisis_espacial(
         con_datos, sin_datos = _listar_localidades_iter_poligono(conn, poly_sql, params)
         resultado["localidades_con_datos"] = con_datos
         resultado["localidades_sin_datos"] = sin_datos
+        if con_datos and columnas_meta:
+            try:
+                detail = _listar_detalle_iter_poligono(
+                    conn, poly_sql, params, columnas_meta
+                )
+                resultado["columns"] = detail.get("columns") or []
+                resultado["rows"] = detail.get("rows") or []
+                resultado["filas_truncadas"] = bool(detail.get("filas_truncadas"))
+            except Exception:
+                logger.exception("Detalle ITER por localidad falló; se omite la tabla")
 
     n = int(row.get("registros_intersectados") or 0)
-    if meta.get("detail_table") and meta.get("detail_columns") and n > 0:
+    if (
+        meta.get("detail_table")
+        and meta.get("detail_columns")
+        and n > 0
+        and not resultado.get("rows")
+    ):
         from_sql_capa, geom_alias_d, data_alias_d = _from_sql_capa(meta)
         where_detail = " AND ".join(
             _sql_filtros_capa_meta(meta, geom_alias_d, cve_norm, params)

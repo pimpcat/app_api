@@ -14,6 +14,7 @@ from amigo.nodo_provision import (
     list_entidades_wizard,
     list_instancias,
     provision_instance,
+    repair_instance_privileges,
     set_instancia_estado,
 )
 from auth.jwt_tokens import create_access_token
@@ -153,6 +154,170 @@ def nodo_estado(
     except ProvisionError as exc:
         raise _http_provision(exc) from exc
     return {"ok": True, "instancia": row}
+
+
+@router.post("/api/amigo/nodo/instancias/{cve_ent}/repair")
+def nodo_repair(
+    cve_ent: str,
+    _user: dict[str, Any] = Depends(require_superadmin),
+) -> dict[str, Any]:
+    """Reaplica schema tiles + GRANT grosig_martin, regen YAML federado y restart temático. No DROP."""
+    try:
+        return repair_instance_privileges(cve_ent)
+    except ProvisionError as exc:
+        raise _http_provision(exc) from exc
+
+
+def _nodo_ident_for_ent(cve_ent: str) -> dict[str, str]:
+    from amigo.login_instancias import resolve_login_instance
+
+    ent = str(cve_ent or "").strip().zfill(2)[-2:]
+    try:
+        inst = resolve_login_instance(ent)
+    except ProvisionError as exc:
+        raise _http_provision(exc) from exc
+    if inst["connection_key"] in ("amigo_12_gro", ""):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "ok": False,
+                "error": "IS_GRO",
+                "message": "Guerrero ya usa catálogos globales del nodo.",
+            },
+        )
+    return {
+        "connection_key": inst["connection_key"],
+        "cve_ent": inst["cve_ent"],
+        "clave": inst.get("instancia_clave") or "",
+        "instancia_clave": inst.get("instancia_clave") or "",
+    }
+
+
+class GroKitDomainsBody(BaseModel):
+    domains: list[str] | None = Field(
+        default=None,
+        description="Dominios a sembrar o restaurar; omitir = todos",
+    )
+
+
+@router.get("/api/amigo/nodo/instancias/{cve_ent}/package/kit-status")
+def nodo_package_kit_status(
+    cve_ent: str,
+    _user: dict[str, Any] = Depends(require_superadmin),
+) -> dict[str, Any]:
+    from amigo.kit_upload_guide import upload_guide_status
+    from amigo.package_seed_gro import package_kit_status
+
+    ident = _nodo_ident_for_ent(cve_ent)
+    return {
+        "ok": True,
+        **package_kit_status(ident),
+        "upload_guide": upload_guide_status(ident),
+    }
+
+
+@router.post("/api/amigo/nodo/instancias/{cve_ent}/package/seed-gro")
+def nodo_seed_package_gro(
+    cve_ent: str,
+    body: GroKitDomainsBody = GroKitDomainsBody(),
+    _user: dict[str, Any] = Depends(require_superadmin),
+) -> dict[str, Any]:
+    """SuperAdmin: copia catálogos globales (kit GRO) al paquete P4 de la instancia."""
+    from amigo.package_seed_gro import SEED_DOMAINS, seed_package_from_gro
+
+    if body.domains:
+        bad = [d for d in body.domains if str(d).strip().lower() not in SEED_DOMAINS]
+        if bad:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "ok": False,
+                    "error": "INVALID_DOMAINS",
+                    "message": f"Dominios no válidos: {', '.join(bad)}",
+                },
+            )
+    ident = _nodo_ident_for_ent(cve_ent)
+    out = seed_package_from_gro(ident, domains=body.domains, overwrite=True)
+    if not out.get("written_domains"):
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "ok": False,
+                "error": "SEED_FAILED",
+                "message": "No se pudo copiar catálogos",
+                "errors": out.get("errors"),
+            },
+        )
+    return {"ok": True, **out}
+
+
+@router.post("/api/amigo/nodo/instancias/{cve_ent}/package/clear-gro-kit")
+def nodo_clear_gro_kit(
+    cve_ent: str,
+    body: GroKitDomainsBody = GroKitDomainsBody(),
+    _user: dict[str, Any] = Depends(require_superadmin),
+) -> dict[str, Any]:
+    from amigo.package_seed_gro import SEED_DOMAINS, clear_gro_kit
+
+    if body.domains:
+        bad = [d for d in body.domains if str(d).strip().lower() not in SEED_DOMAINS]
+        if bad:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "ok": False,
+                    "error": "INVALID_DOMAINS",
+                    "message": f"Dominios no válidos: {', '.join(bad)}",
+                },
+            )
+    ident = _nodo_ident_for_ent(cve_ent)
+    out = clear_gro_kit(ident, domains=body.domains)
+    if not out.get("cleared_domains"):
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "ok": False,
+                "error": "CLEAR_FAILED",
+                "message": "No se pudo restaurar catálogos",
+                "errors": out.get("errors"),
+            },
+        )
+    return {"ok": True, **out}
+
+
+@router.get("/api/amigo/nodo/instancias/{cve_ent}/package/kit-upload-guide")
+def nodo_download_kit_upload_guide(
+    cve_ent: str,
+    _user: dict[str, Any] = Depends(require_superadmin),
+) -> Response:
+    """Excel: capas del kit visor, geometría del shape y nombre de tabla para Visor Studio."""
+    from amigo.kit_upload_guide import build_visor_upload_guide_xlsx
+
+    ident = _nodo_ident_for_ent(cve_ent)
+    try:
+        filename, body = build_visor_upload_guide_xlsx(ident)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "ok": False,
+                "error": "NO_VISOR_CATALOG",
+                "message": "No hay catálogo visor en el paquete de la instancia.",
+            },
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"ok": False, "error": "GUIDE_FAILED", "message": str(exc)},
+        ) from exc
+    return Response(
+        content=body,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/api/amigo/nodo/instancias/{cve_ent}/kit-xlsx")

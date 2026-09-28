@@ -7,7 +7,6 @@ from visor_catalog_loader import (
     denue_codigos_from_config,
     layer_catalog_from_config,
 )
-from visor_search_loader import search_config_for_api
 
 
 def layer_catalog() -> Dict[str, Dict[str, Any]]:
@@ -27,8 +26,13 @@ def denue_codigos_for_layer(layer_id: str) -> Optional[Sequence[int]]:
     return denue_codigos_from_config(key)
 
 
-def visor_catalog_payload() -> Dict[str, Any]:
+def visor_catalog_payload(cve_ent: Optional[str] = None) -> Dict[str, Any]:
     """Catálogo completo para el frontend del visor geográfico."""
-    payload = catalog_for_api()
-    payload["search"] = search_config_for_api()
+    payload = catalog_for_api(cve_ent)
+    try:
+        from visor_search_loader import search_config_for_api
+
+        payload["search"] = search_config_for_api()
+    except Exception:
+        payload["search"] = {"limit_per_source": 5, "sources": []}
     return payload
