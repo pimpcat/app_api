@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -63,6 +64,27 @@ def test_validate_explorer_defaults_roundtrip():
     out = validate_explorer_catalog(DEFAULT_EXPLORER_CATALOG)
     assert out["estado"]["line_color"].startswith("#")
     assert 0.5 <= out["municipios"]["line_width"] <= 12
+    assert out["home_view"]["mode"] == "auto"
+
+
+def test_validate_explorer_home_view():
+    import pytest
+
+    from explorer_catalog_validate import DEFAULT_EXPLORER_CATALOG, validate_explorer_catalog
+
+    box = [-102.184351, 16.315953, -98.007276, 18.887847]
+    out = validate_explorer_catalog(
+        {**DEFAULT_EXPLORER_CATALOG, "home_view": {"mode": "fixed", "entidad": box, "entidad_cve": "12"}}
+    )
+    assert out["home_view"] == {"mode": "fixed", "entidad": box, "pais": None, "entidad_cve": "12"}
+    empty = validate_explorer_catalog({**DEFAULT_EXPLORER_CATALOG, "home_view": {"mode": "fixed"}})
+    assert empty["home_view"]["mode"] == "auto"
+    with pytest.raises(ValueError, match="fuera de rango"):
+        validate_explorer_catalog(
+            {**DEFAULT_EXPLORER_CATALOG, "home_view": {"mode": "fixed", "pais": [10, 0, 5, 1]}}
+        )
+    with pytest.raises(ValueError, match="auto o fixed"):
+        validate_explorer_catalog({**DEFAULT_EXPLORER_CATALOG, "home_view": {"mode": "bloqueado"}})
 
 
 def test_cartography_health_payload_shape():
@@ -95,6 +117,9 @@ def test_json_file_cache_invalidates_on_mtime(tmp_path: Path):
     assert cache.load()["n"] == 1  # hit
 
     save_json_atomic(target, {"n": 2})
+    # El mtime del kernel es grueso (ms); dos escrituras seguidas pueden empatar.
+    st = target.stat()
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
     assert cache.load()["n"] == 2
 
 

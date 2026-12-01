@@ -13,9 +13,14 @@ from indicators_admin_service import (
     admin_meta,
     delete_indicator,
     get_admin_catalog,
+    indicators_status,
+    list_catalog_versions,
     list_indicators_audit,
     list_table_columns,
+    preview_draft_indicator,
+    restore_catalog_version,
     save_admin_catalog,
+    update_indicator_metadata,
     upsert_indicator,
 )
 from indicators_service import IndicatorError, build_indicator_payload
@@ -38,14 +43,28 @@ class PreviewBody(BaseModel):
     nom_mun: Optional[str] = None
 
 
+class MetadataBody(BaseModel):
+    metadata: Dict[str, Any]
+
+
+class RestoreBody(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+
+
 def _user_id(user: Dict[str, Any]) -> int:
     return int(user["id"])
 
 
+def _session_ent(user: Dict[str, Any]) -> Optional[str]:
+    """Entidad de la sesión admin (JWT); en modo nacional AMIGO no usa default_ent."""
+    digits = "".join(ch for ch in str(user.get("cve_ent") or "") if ch.isdigit())
+    return digits.zfill(2)[-2:] if digits else None
+
+
 @router.get("/meta")
-def indicators_admin_meta(_user=Depends(require_admin_user)):
+def indicators_admin_meta(user: Dict[str, Any] = Depends(require_admin_user)):
     try:
-        return admin_meta()
+        return {**admin_meta(), "cve_ent": _session_ent(user)}
     except ConfigJsonSyntaxError as exc:
         raise http_error(
             503, str(exc), error="CONFIG_JSON_SYNTAX"
@@ -80,6 +99,22 @@ def indicators_admin_upsert(
 ):
     try:
         return upsert_indicator(body.indicator, user_id=_user_id(user))
+    except ValueError as exc:
+        raise http_error(400, str(exc), error="VALIDATION") from exc
+    except OSError as exc:
+        raise http_write_failed(exc) from exc
+
+
+@router.patch("/indicators/{indicator_id}/metadata")
+def indicators_admin_metadata(
+    indicator_id: str,
+    body: MetadataBody,
+    user: Dict[str, Any] = Depends(require_admin_user),
+):
+    try:
+        return update_indicator_metadata(indicator_id, body.metadata, user_id=_user_id(user))
+    except LookupError as exc:
+        raise http_error(404, str(exc), error="NOT_FOUND") from exc
     except ValueError as exc:
         raise http_error(400, str(exc), error="VALIDATION") from exc
     except OSError as exc:
@@ -131,8 +166,22 @@ def indicators_admin_columns(table_key: str, _user=Depends(require_admin_user)):
 
 
 @router.post("/preview")
-def indicators_admin_preview(body: PreviewBody, _user=Depends(require_admin_user)):
-    """Vista previa de datos: usa indicador ya publicado por id."""
+def indicators_admin_preview(
+    body: PreviewBody, user: Dict[str, Any] = Depends(require_admin_user)
+):
+    """Vista previa de datos: borrador completo (``indicator``) o indicador publicado por id."""
+    ent = _session_ent(user)
+    if body.indicator is not None:
+        try:
+            return preview_draft_indicator(
+                body.indicator, body.cve_mun, body.nom_mun, cve_ent=ent
+            )
+        except ValueError as exc:
+            raise http_error(400, str(exc), error="VALIDATION") from exc
+        except IndicatorError as exc:
+            raise http_error(exc.status, exc.message, error=exc.code) from exc
+        except Exception as exc:
+            raise http_500(error="INDICATORS_PREVIEW_FAILED", log_exc=exc) from exc
     iid = (body.indicator_id or "").strip()
     if not iid:
         raise http_error(
@@ -141,7 +190,9 @@ def indicators_admin_preview(body: PreviewBody, _user=Depends(require_admin_user
             error="VALIDATION",
         )
     try:
-        return build_indicator_payload(iid, body.cve_mun, body.nom_mun, allow_disabled=True)
+        return build_indicator_payload(
+            iid, body.cve_mun, body.nom_mun, cve_ent=ent, allow_disabled=True
+        )
     except IndicatorError as exc:
         raise http_error(
             exc.status, exc.message, error=exc.code
@@ -150,3 +201,33 @@ def indicators_admin_preview(body: PreviewBody, _user=Depends(require_admin_user
         raise http_error(
             exc.status, exc.message, error=exc.code
         ) from exc
+
+
+@router.get("/status")
+def indicators_admin_status(
+    cve_mun: str = "001", user: Dict[str, Any] = Depends(require_admin_user)
+):
+    try:
+        return indicators_status(cve_mun, cve_ent=_session_ent(user))
+    except Exception as exc:
+        raise http_500(error="INDICATORS_STATUS_FAILED", log_exc=exc) from exc
+
+
+@router.get("/versions")
+def indicators_admin_versions(_user=Depends(require_admin_user)):
+    try:
+        return list_catalog_versions()
+    except Exception as exc:
+        raise http_500(error="INDICATORS_VERSIONS_FAILED", log_exc=exc) from exc
+
+
+@router.post("/versions/restore")
+def indicators_admin_restore(
+    body: RestoreBody, user: Dict[str, Any] = Depends(require_admin_user)
+):
+    try:
+        return restore_catalog_version(body.name, user_id=_user_id(user))
+    except ValueError as exc:
+        raise http_error(400, str(exc), error="VALIDATION") from exc
+    except OSError as exc:
+        raise http_write_failed(exc) from exc

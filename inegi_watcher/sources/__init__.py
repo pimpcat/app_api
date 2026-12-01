@@ -1,0 +1,163 @@
+"""Registry de fuentes Vigilancia INEGI (MGN, DCAH, …)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+from inegi_watcher.sources import (
+    agua_saneamiento,
+    clues,
+    colonias_dcah,
+    denue,
+    indicadores_crecimiento,
+    indicadores_edad_mediana,
+    indicadores_poblacion,
+    localidades_ageeml,
+    marco_geoestadistico,
+    red_nacional_caminos,
+    residuos_solidos,
+)
+
+DEFAULT_SOURCE_ID = marco_geoestadistico.SOURCE_ID
+
+_SOURCES: Dict[str, Any] = {
+    marco_geoestadistico.SOURCE_ID: marco_geoestadistico,
+    colonias_dcah.SOURCE_ID: colonias_dcah,
+    localidades_ageeml.SOURCE_ID: localidades_ageeml,
+    denue.SOURCE_ID: denue,
+    agua_saneamiento.SOURCE_ID: agua_saneamiento,
+    residuos_solidos.SOURCE_ID: residuos_solidos,
+    clues.SOURCE_ID: clues,
+    red_nacional_caminos.SOURCE_ID: red_nacional_caminos,
+    indicadores_poblacion.SOURCE_ID: indicadores_poblacion,
+    indicadores_crecimiento.SOURCE_ID: indicadores_crecimiento,
+    indicadores_edad_mediana.SOURCE_ID: indicadores_edad_mediana,
+}
+
+
+def normalize_source_id(source_id: str | None) -> str:
+    sid = str(source_id or "").strip().lower() or DEFAULT_SOURCE_ID
+    # aliases
+    if sid in ("mgn", "marco", "mg", "inegi_watcher"):
+        return marco_geoestadistico.SOURCE_ID
+    if sid in ("dcah", "colonias", "colonia", "c_col_ase"):
+        return colonias_dcah.SOURCE_ID
+    if sid in ("ageeml", "localidades", "loc_punto", "c_loc_punto", "locs"):
+        return localidades_ageeml.SOURCE_ID
+    if sid in ("denue", "c_denue", "directorio", "ue"):
+        return denue.SOURCE_ID
+    if sid in (
+        "aps",
+        "agua",
+        "agua_sanea",
+        "c_agua_sanea",
+        "saneamiento",
+        "agua_saneamiento",
+    ):
+        return agua_saneamiento.SOURCE_ID
+    if sid in (
+        "rsu",
+        "residuos",
+        "residuo_solido",
+        "c_residuo_solido",
+        "residuos_solidos",
+    ):
+        return residuos_solidos.SOURCE_ID
+    if sid in (
+        "clues",
+        "c_clues",
+        "salud",
+        "establecimientos_salud",
+        "dgis",
+    ):
+        return clues.SOURCE_ID
+    if sid in (
+        "rnc",
+        "c_rnc",
+        "caminos",
+        "red_vial",
+        "red_nacional_caminos",
+        "red_nacional_de_caminos",
+    ):
+        return red_nacional_caminos.SOURCE_ID
+    if sid in (
+        "indicadores_poblacion",
+        "poblacion",
+        "socio_poblacion",
+        "cpv_poblacion",
+        "indicator_poblacion",
+    ):
+        return indicadores_poblacion.SOURCE_ID
+    if sid in (
+        "indicadores_crecimiento",
+        "crecimiento",
+        "socio_crecimiento",
+        "cpv_crecimiento",
+        "indicator_crecimiento",
+    ):
+        return indicadores_crecimiento.SOURCE_ID
+    if sid in (
+        "indicadores_edad_mediana",
+        "edad_mediana",
+        "socio_edad_mediana",
+        "cpv_edad_mediana",
+        "indicator_edad_mediana",
+    ):
+        return indicadores_edad_mediana.SOURCE_ID
+    if sid not in _SOURCES:
+        return DEFAULT_SOURCE_ID
+    return sid
+
+
+def list_source_ids() -> List[str]:
+    return list(_SOURCES.keys())
+
+
+def list_sources() -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for sid, mod in _SOURCES.items():
+        out.append(
+            {
+                "source_id": sid,
+                "label": getattr(mod, "LABEL", sid),
+                "short_label": getattr(mod, "SHORT_LABEL", sid),
+                "package_prefix": getattr(mod, "PACKAGE_PREFIX", "pkg"),
+                "amigo_keys": list(getattr(mod, "VISOR_AMIGO_KEYS", [])),
+                "pipeline_kind": getattr(mod, "PIPELINE_KIND", "marco"),
+                "family": getattr(mod, "FAMILY", "visor"),
+            }
+        )
+    return out
+
+
+def get_source_module(source_id: str | None = None):
+    sid = normalize_source_id(source_id)
+    return _SOURCES[sid]
+
+
+def pipeline_kind(source_id: str | None = None) -> str:
+    mod = get_source_module(source_id)
+    return str(getattr(mod, "PIPELINE_KIND", "marco") or "marco")
+
+
+def layer_map(source_id: str | None = None) -> Dict[str, Dict[str, Any]]:
+    mod = get_source_module(source_id)
+    return dict(getattr(mod, "SHP_LAYER_MAP", {}) or {})
+
+
+def package_prefix(source_id: str | None = None) -> str:
+    mod = get_source_module(source_id)
+    return str(getattr(mod, "PACKAGE_PREFIX", "pkg") or "pkg")
+
+
+def default_profile_for(source_id: str | None = None) -> Dict[str, Any]:
+    mod = get_source_module(source_id)
+    fn = getattr(mod, "default_profile", None)
+    if callable(fn):
+        return dict(fn())
+    return {}
+
+
+def source_label(source_id: str | None = None) -> str:
+    mod = get_source_module(source_id)
+    return str(getattr(mod, "LABEL", normalize_source_id(source_id)))

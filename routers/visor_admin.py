@@ -255,6 +255,11 @@ class CreateLayerBody(BaseModel):
     overlay_key: Optional[str] = None
     checkbox_id: Optional[str] = None
     publication: Optional[PublicationBody] = None
+    vigencia_source_key: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Fuente SVTI (denue, marco_geoestadistico, …). Opcional; si la tabla ya tiene fuente, se hereda.",
+    )
 
 
 def _http_from_value_error(exc: ValueError) -> HTTPException:
@@ -613,6 +618,9 @@ def _body_to_payload(body: CreateLayerBody) -> Dict[str, Any]:
         }
         if pub:
             payload["publication"] = pub
+    vsk = (body.vigencia_source_key or "").strip()
+    if vsk:
+        payload["vigencia_source_key"] = vsk
     return payload
 
 
@@ -830,7 +838,7 @@ def visor_admin_martin_reconcile(
     body: Optional[MartinReconcileBody] = None,
     user: Dict[str, Any] = Depends(require_admin_user),
 ) -> Dict[str, Any]:
-    """Reconcile Martin confirmado desde Studio (SHP / Data Refresh / manual).
+    """Reconcile Martin confirmado desde Studio (SHP / Data Refresh / bandeja / manual).
 
     Regenera vistas tiles.* shared + filtered (catálogo) y federadas.
     """

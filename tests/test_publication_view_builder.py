@@ -97,9 +97,9 @@ def test_render_view_sql_alias_cvegeo():
         },
     )
     sql = render_view_sql(spec)
-    assert "CREATE VIEW tiles.c_agua_sanea AS" in sql
+    assert 'CREATE VIEW "tiles"."c_agua_sanea" AS' in sql
     assert '"cve_geo" AS "cvegeo"' in sql
-    assert "FROM geo.c_agua_sanea" in sql
+    assert 'FROM "geo"."c_agua_sanea"' in sql
 
 
 def test_build_martin_tiles_autopublish(monkeypatch):

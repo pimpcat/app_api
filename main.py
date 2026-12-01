@@ -146,6 +146,8 @@ except Exception as exc:
 try:
     from routers.admin_analytics import router as admin_analytics_router
     from routers.visor_admin import router as visor_admin_router
+    from routers.visor_analysis_admin import router as visor_analysis_admin_router
+    from routers.visor_basemaps import router as visor_basemaps_router
     from routers.indicators_admin import router as indicators_admin_router
     from routers.theme_admin import router as theme_admin_router
     from routers.theme_public import router as theme_public_router
@@ -155,6 +157,8 @@ try:
 
     app.include_router(admin_analytics_router)
     app.include_router(visor_admin_router)
+    app.include_router(visor_analysis_admin_router)
+    app.include_router(visor_basemaps_router)
     app.include_router(indicators_admin_router)
     app.include_router(theme_admin_router)
     app.include_router(theme_public_router)
@@ -170,6 +174,52 @@ try:
     app.include_router(data_refresh_router)
 except Exception as exc:
     logger.warning("Data Refresh no disponible: %s", exc)
+
+try:
+    from vigencia.flags import vigencia_enabled
+
+    if vigencia_enabled():
+        from vigencia.router import router as vigencia_router
+
+        app.include_router(vigencia_router)
+        logger.info("SVTI vigencia habilitado (/api/vigencia/*, /api/admin/vigencia/*).")
+    else:
+        logger.info(
+            "SVTI vigencia apagado (VIGENCIA_ENABLED=false). "
+            "No se montan rutas /api/vigencia/*."
+        )
+except Exception as exc:
+    logger.warning("Módulo vigencia (SVTI) no disponible: %s", exc)
+
+try:
+    from amigo_inbox.router import router as amigo_inbox_router
+
+    app.include_router(amigo_inbox_router)
+    logger.info("Bandeja AMIGO habilitada (/api/admin/amigo-inbox/*).")
+    try:
+        from amigo_inbox.worker import start_inbox_worker
+
+        start_inbox_worker()
+    except Exception as worker_exc:
+        logger.warning("Worker bandeja AMIGO no iniciado: %s", worker_exc)
+except Exception as exc:
+    logger.warning("Módulo amigo_inbox no disponible: %s", exc)
+
+try:
+    from inegi_watcher.router import router as inegi_watcher_router
+
+    app.include_router(inegi_watcher_router)
+    logger.info(
+        "Vigilancia INEGI habilitada (/api/inegi-watcher/health, /api/admin/inegi-watcher/*)."
+    )
+    try:
+        from inegi_watcher.worker import start_inegi_watcher_scheduler
+
+        start_inegi_watcher_scheduler()
+    except Exception as sched_exc:
+        logger.warning("Scheduler Vigilancia INEGI no iniciado: %s", sched_exc)
+except Exception as exc:
+    logger.warning("Módulo inegi_watcher no disponible: %s", exc)
 
 try:
     from amigo.router import router as amigo_router

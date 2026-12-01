@@ -61,7 +61,7 @@ def test_resolve_catalog_path_by_cve_ent(mor_package, monkeypatch):
     monkeypatch.setattr(
         TerritoryResolver,
         "resolve",
-        lambda self, cve_ent=None, **kw: Ctx(),
+        lambda self, cve_ent=None, *args, **kw: Ctx(),
     )
     from catalog_session import resolve_catalog_path
 
@@ -81,7 +81,7 @@ def test_seed_and_clear_selective_domains(mor_package, monkeypatch):
     monkeypatch.setattr(
         TerritoryResolver,
         "resolve",
-        lambda self, cve_ent=None, **kw: Ctx(),
+        lambda self, cve_ent=None, *args, **kw: Ctx(),
     )
     ident = {
         "connection_key": "amigo_17_mor",

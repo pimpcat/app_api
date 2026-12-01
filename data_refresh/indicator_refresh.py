@@ -1005,6 +1005,7 @@ def apply_indicator_job(
     *,
     user_id: Optional[int] = None,
     user: Optional[Dict[str, Any]] = None,
+    temporality: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     import time
     from contextlib import nullcontext
@@ -1041,6 +1042,23 @@ def apply_indicator_job(
     home_ck = home["connection_key"]
 
     template_id = str(report.get("template_id") or "").strip()
+    vigencia_payload = None
+    vigencia_source = None
+    try:
+        from vigencia.service import (
+            resolve_temporality_requirement,
+            validate_temporality_payload,
+        )
+
+        vigencia_source = resolve_temporality_requirement(template_id=template_id)
+        if vigencia_source:
+            vigencia_payload = validate_temporality_payload(
+                temporality, source=vigencia_source
+            )
+    except ValueError:
+        raise
+    except Exception as vig_exc:  # noqa: BLE001
+        logger.warning("SVTI pre-check indicador omitido: %s", vig_exc)
     amigo_write_mode = "off"
     try:
         from amigo.settings import get_amigo_settings
@@ -1170,6 +1188,26 @@ def apply_indicator_job(
         report["request_ent"] = home["request_ent"]
         report["resolved_ent"] = home_ent
         report["instance_db"] = home.get("instance_db")
+        if vigencia_payload and vigencia_source:
+            try:
+                from vigencia.service import apply_temporality_after_refresh
+
+                ver_id = None
+                if version_meta and version_meta.get("id") is not None:
+                    ver_id = int(version_meta["id"])
+                apply_temporality_after_refresh(
+                    source_key=str(vigencia_source["source_key"]),
+                    temporality=vigencia_payload,
+                    refresh_version_id=ver_id,
+                    user_id=user_id,
+                )
+                report["vigencia"] = {
+                    "source_key": vigencia_source["source_key"],
+                    "edition_label": vigencia_payload.get("edition_label"),
+                }
+            except Exception as vig_exc:  # noqa: BLE001
+                logger.warning("SVTI post-apply indicador omitido: %s", vig_exc)
+
         report["apply_summary"] = {
             "rows_municipal_updated": mun_updated,
             "rows_special_updated": special_updated,

@@ -74,6 +74,72 @@ def _flat_fields_from_sections(sections: Any) -> List[Dict[str, str]]:
     return out
 
 
+SHARED_FAMILIES = ("denue", "clues")
+
+
+def shared_analysis_config(family: str) -> Dict[str, Any]:
+    """Config compartida por familia de capas (``shared.denue`` / ``shared.clues``).
+
+    Claves: ``detail_columns``, ``conteo_campos``, ``breakdown``. Vacío = comportamiento legacy.
+    """
+    try:
+        shared = load_analysis_catalog_raw().get("shared") or {}
+    except (OSError, ValueError):
+        return {}
+    entry = shared.get((family or "").strip().lower())
+    return entry if isinstance(entry, dict) else {}
+
+
+ELEMENT_ID_PREFIX = "elem_"
+
+
+def analysis_elements_raw() -> Dict[str, Dict[str, Any]]:
+    """``analysis_catalog.json → elements`` (elementos de análisis definidos por reglas)."""
+    try:
+        elements = load_analysis_catalog_raw().get("elements") or {}
+    except (OSError, ValueError):
+        return {}
+    return {str(k): v for k, v in elements.items() if isinstance(v, dict)}
+
+
+def build_element_capas() -> Dict[str, Dict[str, Any]]:
+    """Meta de análisis para cada elemento activo (solo análisis espacial, no mapa)."""
+    from tables import T_CLUES, T_DENUE
+
+    family_tables = {"denue": T_DENUE, "clues": T_CLUES}
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, el in analysis_elements_raw().items():
+        if el.get("enabled") is False:
+            continue
+        fam = str(el.get("familia") or "denue").strip().lower()
+        filt = el.get("filter")
+        if fam not in family_tables or not isinstance(filt, dict) or not filt.get("groups"):
+            continue
+        meta_id = f"{ELEMENT_ID_PREFIX}{key}"
+        meta: Dict[str, Any] = {
+            "id": meta_id,
+            "tabla": family_tables[fam],
+            "etiqueta": str(el.get("etiqueta") or key),
+            "descripcion": str(el.get("descripcion") or ""),
+            "geom_column": "the_geom",
+            "modo": "conteo",
+            "grupo": "denue" if fam == "denue" else "salud",
+            "family": fam,
+            "personalizado": True,
+            "element_filter": filt,
+            "mun_filter_cvegeo": False,
+        }
+        extras = shared_analysis_config(fam)
+        if extras.get("detail_columns"):
+            meta["detail_columns_custom"] = extras["detail_columns"]
+        if isinstance(extras.get("conteo_campos"), list) and extras["conteo_campos"]:
+            meta["conteo_campos"] = extras["conteo_campos"]
+        if isinstance(extras.get("breakdown"), dict) and extras["breakdown"].get("columna"):
+            meta["breakdown"] = extras["breakdown"]
+        out[meta_id] = meta
+    return out
+
+
 def analysis_layer_entry(layer_id: str) -> Optional[Dict[str, Any]]:
     key = (layer_id or "").strip().lower()
     if not key:

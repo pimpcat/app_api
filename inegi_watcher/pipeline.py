@@ -1,0 +1,971 @@
+"""Pipe completo Vigilancia INEGI: dry-run → download → inventory → package → deliver → cleanup."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from inegi_watcher.adapt import inventory_state_zip, package_visor_for_bandeja
+from inegi_watcher.context import get_source_id, source_context
+from inegi_watcher.deliver import deliver_local_package, read_deliver_progress
+from inegi_watcher.download import (
+    download_state_zip,
+    last_download_payload,
+    staging_root,
+)
+from inegi_watcher.profile import load_profile, save_profile
+from inegi_watcher.service import run_dry_run
+from inegi_watcher.sources import pipeline_kind
+
+logger = logging.getLogger(__name__)
+
+_PROGRESS_LOCK = threading.Lock()
+_PIPE_LOCK = threading.Lock()
+_pipe_threads: Dict[str, threading.Thread] = {}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pipeline_progress_path() -> Path:
+    return staging_root() / "pipeline_progress.json"
+
+
+def write_pipeline_progress(payload: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(payload or {})
+    out.setdefault("updated_at", _utc_now_iso())
+    path = pipeline_progress_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with _PROGRESS_LOCK:
+        tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    return out
+
+
+def read_pipeline_progress() -> Optional[Dict[str, Any]]:
+    path = pipeline_progress_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def pipeline_busy(source_id: Optional[str] = None) -> bool:
+    sid = source_id or get_source_id()
+    t = _pipe_threads.get(sid)
+    return bool(t and t.is_alive())
+
+
+def _progress_age_seconds(progress: Dict[str, Any]) -> Optional[float]:
+    raw = str(progress.get("updated_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        # Acepta …Z o offset ISO.
+        ts = raw.replace("Z", "+00:00")
+        then = datetime.fromisoformat(ts)
+        if then.tzinfo is None:
+            then = then.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - then).total_seconds())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def last_pipeline_payload() -> Dict[str, Any]:
+    profile = load_profile()
+    last = profile.get("last_pipeline") if isinstance(profile.get("last_pipeline"), dict) else None
+    progress = read_pipeline_progress()
+    busy = pipeline_busy()
+    # Progreso huérfano solo si lleva rato sin hilo vivo.
+    # Importante: no marcar al instante (carrera con multi-worker / poll GET).
+    stale_statuses = (
+        "queued",
+        "dry_run",
+        "download",
+        "inventory",
+        "package",
+        "deliver",
+        "accept",
+        "cleanup",
+    )
+    if (
+        not busy
+        and isinstance(progress, dict)
+        and str(progress.get("status") or "") in stale_statuses
+    ):
+        age = _progress_age_seconds(progress)
+        if age is not None and age >= 120:
+            stale = {
+                **progress,
+                "status": "error",
+                "phase": "error",
+                "progress": 100,
+                "label": (
+                    "Pipe interrumpido o no arrancó (progreso huérfano). "
+                    "Vuelva a pulsar «Correr todo»."
+                ),
+                "error": "STALE_PIPELINE_PROGRESS",
+                "stale_after_seconds": int(age),
+                "updated_at": _utc_now_iso(),
+            }
+            try:
+                write_pipeline_progress(stale)
+                progress = stale
+            except Exception:  # noqa: BLE001
+                progress = stale
+    return {
+        "ok": True,
+        "last_pipeline": last,
+        "progress": progress,
+        "pipeline_in_progress": busy,
+    }
+
+
+def _user_snapshot(user: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not user:
+        return None
+    out: Dict[str, Any] = {}
+    for key in ("id", "username", "email", "cve_ent", "connection_key"):
+        if key in user and user.get(key) is not None:
+            out[key] = user.get(key)
+    return out or None
+
+
+def _step(status: str, label: str, *, progress: int, **extra: Any) -> None:
+    write_pipeline_progress(
+        {
+            "status": status,
+            "phase": status,
+            "label": label,
+            "progress": max(0, min(100, int(progress))),
+            **extra,
+        }
+    )
+
+
+def run_full_pipeline(
+    *,
+    force_download: bool = False,
+    force_package: bool = True,
+    accept_latest: bool = True,
+    deliver: bool = True,
+    cleanup: Optional[bool] = None,
+    only_if_new: bool = False,
+    background: bool = True,
+    user: Optional[Dict[str, Any]] = None,
+    trigger: str = "manual",
+) -> Dict[str, Any]:
+    """
+    Ejecuta el tubo completo (opcionalmente en hilo).
+
+    only_if_new: si dry-run no detecta novedad, termina sin bajar/aplicar.
+    deliver=False: solo hasta empaquetar.
+    """
+    sid = get_source_id()
+    # Solo bloquear al iniciar un pipe en background. El worker llama
+    # run_full_pipeline(background=False) desde el mismo Thread registrado
+    # en _pipe_threads; si chequeamos busy ahí, el hilo se ve a sí mismo
+    # y aborta dejando el progreso eternamente en «queued».
+    if background and pipeline_busy(sid):
+        return {
+            "ok": True,
+            "status": "pipeline_in_progress",
+            "message": "Ya hay un pipe en curso; consulte GET /pipeline.",
+            "source_id": sid,
+            "progress": read_pipeline_progress(),
+            "async": True,
+        }
+
+    user_snap = _user_snapshot(user)
+
+    if background:
+        _step(
+            "queued",
+            "Pipe completo en cola…",
+            progress=1,
+            trigger=trigger,
+            source_id=sid,
+        )
+
+        def _worker() -> None:
+            try:
+                with source_context(sid):
+                    _step(
+                        "dry_run",
+                        "Iniciando pipe…",
+                        progress=2,
+                        trigger=trigger,
+                        source_id=sid,
+                    )
+                    run_full_pipeline(
+                        force_download=force_download,
+                        force_package=force_package,
+                        accept_latest=accept_latest,
+                        deliver=deliver,
+                        cleanup=cleanup,
+                        only_if_new=only_if_new,
+                        background=False,
+                        user=user_snap,
+                        trigger=trigger,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("run_full_pipeline failed")
+                try:
+                    with source_context(sid):
+                        write_pipeline_progress(
+                            {
+                                "status": "error",
+                                "phase": "error",
+                                "progress": 100,
+                                "label": f"Pipe falló: {exc}"[:400],
+                                "error": str(exc)[:800],
+                                "trigger": trigger,
+                                "source_id": sid,
+                            }
+                        )
+                except Exception:  # noqa: BLE001
+                    logger.exception("no se pudo escribir error de pipeline")
+
+        with _PIPE_LOCK:
+            if pipeline_busy(sid):
+                return {
+                    "ok": True,
+                    "status": "pipeline_in_progress",
+                    "source_id": sid,
+                    "progress": read_pipeline_progress(),
+                    "async": True,
+                }
+            t = threading.Thread(
+                target=_worker, name=f"inegi-watcher-pipeline-{sid}", daemon=True
+            )
+            _pipe_threads[sid] = t
+            t.start()
+        return {
+            "ok": True,
+            "status": "pipeline_started",
+            "source_id": sid,
+            "message": (
+                "Pipe completo iniciado (dry-run → download → package → apply → cleanup). "
+                "Consulte GET /api/admin/inegi-watcher/pipeline"
+            ),
+            "async": True,
+            "progress": read_pipeline_progress(),
+        }
+
+    steps: List[Dict[str, Any]] = []
+    profile = load_profile()
+    kind = pipeline_kind(sid)
+    do_cleanup = (
+        bool(profile.get("cleanup_after_deliver", True))
+        if cleanup is None
+        else bool(cleanup)
+    )
+
+    _step(
+        "dry_run",
+        "Dry-run / corte AGEEML…"
+        if kind == "ageeml"
+        else (
+            "Dry-run / probe ZIP DENUE…"
+            if kind == "denue"
+            else "Dry-run / scrape latest canónico…"
+        ),
+        progress=5,
+        trigger=trigger,
+    )
+    dry = run_dry_run(force=True, accept_latest=False)
+    steps.append({"step": "dry_run", "status": dry.get("status"), "ok": bool(dry.get("ok"))})
+    comparison = dry.get("comparison") or {}
+    is_new = bool(comparison.get("is_new"))
+    latest = comparison.get("latest") or dry.get("latest") or {}
+    upc = str((latest or {}).get("upc") or "").strip() or None
+    corte = str(
+        (latest or {}).get("corte") or (latest or {}).get("edition") or ""
+    ).strip() or None
+
+    if only_if_new and not is_new:
+        msg = "Sin novedad vs last_known; pipe detenido (only_if_new)."
+        summary = {
+            "ok": True,
+            "status": "up_to_date",
+            "message": msg,
+            "trigger": trigger,
+            "is_new": False,
+            "upc": upc,
+            "corte": corte,
+            "steps": steps,
+            "finished_at": _utc_now_iso(),
+        }
+        write_pipeline_progress(
+            {
+                "status": "up_to_date",
+                "phase": "done",
+                "progress": 100,
+                "label": msg,
+                "result": summary,
+                "trigger": trigger,
+            }
+        )
+        profile = load_profile()
+        profile["last_pipeline"] = summary
+        save_profile(profile)
+        return {"ok": True, **summary, "progress": read_pipeline_progress()}
+
+    if accept_latest and (upc or corte):
+        _step("accept", "Aceptando latest como last_known…", progress=12, trigger=trigger)
+        dry_acc = run_dry_run(force=True, accept_latest=True)
+        steps.append({"step": "accept_latest", "ok": bool(dry_acc.get("ok"))})
+
+    if kind == "ageeml":
+        _step(
+            "download",
+            "Descargando localidades AGEEML (GAIA/CSV)…",
+            progress=20,
+            trigger=trigger,
+            corte=corte,
+        )
+        dl = download_state_zip(
+            dry_run=False, force=bool(force_download), background=False
+        )
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "path": (dl.get("artifact") or {}).get("path"),
+            }
+        )
+        if not dl.get("ok") and dl.get("status") not in (
+            "already_present",
+            "downloaded",
+            "uploaded",
+            "done",
+        ):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_ageeml",
+                "ok": True,
+                "message": "AGEEML no inventaria ZIP Marco; normaliza tabular→SHP en package.",
+            }
+        )
+
+        _step("package", "Empaquetando c_loc_punto…", progress=55, trigger=trigger)
+        from inegi_watcher.ageeml_adapt import package_ageeml_loc_punto
+
+        pkg = package_ageeml_loc_punto(force=bool(force_package))
+    elif kind == "denue":
+        _step(
+            "download",
+            "Descargando DENUE estatal (SHP)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+            corte=corte,
+        )
+        dl = download_state_zip(
+            upc=upc, dry_run=False, force=bool(force_download), background=False
+        )
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "path": (dl.get("artifact") or {}).get("path"),
+            }
+        )
+        if not dl.get("ok") and dl.get("status") not in (
+            "already_present",
+            "downloaded",
+            "uploaded",
+            "done",
+        ):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_denue",
+                "ok": True,
+                "message": "DENUE empaqueta directo a c_denue.zip (sin inventario Marco).",
+            }
+        )
+
+        _step("package", "Empaquetando c_denue…", progress=55, trigger=trigger)
+        from inegi_watcher.denue_adapt import package_denue_c_denue
+
+        pkg = package_denue_c_denue(force=bool(force_package))
+    elif kind == "aps":
+        _step(
+            "download",
+            "Descargando ZIP APS nacional (SHP)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+            corte=corte,
+        )
+        dl = download_state_zip(
+            upc=upc, dry_run=False, force=bool(force_download), background=False
+        )
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "path": (dl.get("artifact") or {}).get("path"),
+            }
+        )
+        if not dl.get("ok") and dl.get("status") not in (
+            "already_present",
+            "downloaded",
+            "uploaded",
+            "done",
+        ):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_aps",
+                "ok": True,
+                "message": "APS mergea 5 SHP → c_agua_sanea en package (sin inventario Marco).",
+            }
+        )
+
+        _step(
+            "package",
+            "Empaquetando c_agua_sanea (merge 5 SHP + tipo)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.aps_adapt import package_aps_c_agua_sanea
+
+        pkg = package_aps_c_agua_sanea(force=bool(force_package))
+    elif kind == "rsu":
+        _step(
+            "download",
+            "Descargando ZIP RSU nacional (SHP)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+            corte=corte,
+        )
+        dl = download_state_zip(
+            upc=upc, dry_run=False, force=bool(force_download), background=False
+        )
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "path": (dl.get("artifact") or {}).get("path"),
+            }
+        )
+        if not dl.get("ok") and dl.get("status") not in (
+            "already_present",
+            "downloaded",
+            "uploaded",
+            "done",
+        ):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_rsu",
+                "ok": True,
+                "message": "RSU mergea 4 SHP → c_residuo_solido en package.",
+            }
+        )
+
+        _step(
+            "package",
+            "Empaquetando c_residuo_solido (merge 4 SHP + tipo)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.rsu_adapt import package_rsu_c_residuo_solido
+
+        pkg = package_rsu_c_residuo_solido(force=bool(force_package))
+    elif kind == "clues":
+        _step(
+            "download",
+            "Descargando XLSX CLUES (DGIS)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+            corte=corte,
+        )
+        from inegi_watcher.clues_fetch import download_clues_xlsx
+
+        dl = download_clues_xlsx(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "path": (dl.get("artifact") or {}).get("path"),
+            }
+        )
+        if not dl.get("ok") and dl.get("status") not in (
+            "already_present",
+            "downloaded",
+            "uploaded",
+            "done",
+        ):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_clues",
+                "ok": True,
+                "message": "CLUES: XLSX → filtro cve_ent + sin BAJA → c_clues en package.",
+            }
+        )
+
+        _step(
+            "package",
+            "Empaquetando c_clues (XLSX → SHP)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.clues_adapt import package_clues_c_clues
+
+        pkg = package_clues_c_clues(force=bool(force_package))
+    elif kind == "rnc":
+        _step(
+            "download",
+            "Descargando RNC nacional (GPKG/ZIP)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+            corte=corte,
+        )
+        from inegi_watcher.rnc_fetch import download_rnc_via_generic
+
+        dl = download_rnc_via_generic(
+            upc=upc, dry_run=False, force=bool(force_download), background=False
+        )
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "path": (dl.get("artifact") or {}).get("path"),
+            }
+        )
+        if not dl.get("ok") and dl.get("status") not in (
+            "already_present",
+            "downloaded",
+            "uploaded",
+            "done",
+        ):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_rnc",
+                "ok": True,
+                "message": (
+                    "RNC: red_vial → clip PostGIS geo.c_mun → c_rnc en package "
+                    "(sin inventario Marco)."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Empaquetando c_rnc (clip geo.c_mun + cve_*)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.rnc_adapt import package_rnc_c_rnc
+
+        pkg = package_rnc_c_rnc(force=bool(force_package))
+    elif kind == "indicator_poblacion":
+        _step(
+            "download",
+            "Descargando tabulados CPV (latest + prev)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_poblacion_fetch import download_cpv_pair
+
+        dl = download_cpv_pair(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": "Indicador Población: receta Excel → molde (sin inventario SHP).",
+            }
+        )
+
+        _step(
+            "package",
+            "Armando molde_socio_poblacion.xlsx…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_poblacion_adapt import package_indicator_poblacion
+
+        pkg = package_indicator_poblacion(force=bool(force_package))
+    elif kind == "indicator_crecimiento":
+        _step(
+            "download",
+            "Descargando tabulados CPV (latest + prev + prev_prev)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_crecimiento_fetch import download_cpv_triple
+
+        dl = download_cpv_triple(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": "Indicador Crecimiento: receta Excel → molde (sin inventario SHP).",
+            }
+        )
+
+        _step(
+            "package",
+            "Armando molde_socio_crecimiento.xlsx…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_crecimiento_adapt import (
+            package_indicator_crecimiento,
+        )
+
+        pkg = package_indicator_crecimiento(force=bool(force_package))
+    elif kind == "indicator_edad_mediana":
+        _step(
+            "download",
+            "Descargando tabulado CPV (latest)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_edad_mediana_fetch import download_cpv_latest
+
+        dl = download_cpv_latest(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": "Indicador Edad mediana: receta Excel hoja 04 → molde (sin inventario SHP).",
+            }
+        )
+
+        _step(
+            "package",
+            "Armando molde_socio_edad_mediana.xlsx…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_edad_mediana_adapt import (
+            package_indicator_edad_mediana,
+        )
+
+        pkg = package_indicator_edad_mediana(force=bool(force_package))
+    else:
+        _step(
+            "download",
+            "Descargando ZIP estatal a staging…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        dl = download_state_zip(
+            upc=upc, dry_run=False, force=bool(force_download), background=False
+        )
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "path": (dl.get("artifact") or {}).get("path"),
+            }
+        )
+        if not dl.get("ok") and dl.get("status") not in (
+            "already_present",
+            "downloaded",
+            "done",
+        ):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        _step("inventory", "Inventariando SHP…", progress=40, trigger=trigger)
+        inv = inventory_state_zip(upc=upc)
+        steps.append(
+            {"step": "inventory", "status": inv.get("status"), "ok": bool(inv.get("ok"))}
+        )
+        if not inv.get("ok"):
+            raise RuntimeError(f"INVENTORY_FAILED:{inv.get('message') or inv.get('status')}")
+
+        _step("package", "Empaquetando capas visor…", progress=55, trigger=trigger)
+        pkg = package_visor_for_bandeja(upc=upc, force=bool(force_package))
+
+    steps.append(
+        {
+            "step": "package",
+            "status": pkg.get("status"),
+            "ok": bool(pkg.get("ok")) or pkg.get("status") == "package_already_present",
+            "package_id": (pkg.get("package") or {}).get("package_id") or pkg.get("package_id"),
+        }
+    )
+    if not (pkg.get("ok") or pkg.get("status") == "package_already_present"):
+        raise RuntimeError(f"PACKAGE_FAILED:{pkg.get('message') or pkg.get('status')}")
+
+    deliver_result: Optional[Dict[str, Any]] = None
+    if deliver:
+        _step(
+            "deliver",
+            "Aplicando indicador (Data Refresh)…"
+            if kind
+            in (
+                "indicator_poblacion",
+                "indicator_crecimiento",
+                "indicator_edad_mediana",
+            )
+            else "Aplicando a AMIGO (prepare+apply+bootstrap)…",
+            progress=70,
+            trigger=trigger,
+        )
+        last_pkg = load_profile().get("last_package")
+        last_pkg = last_pkg if isinstance(last_pkg, dict) else {}
+        package_id = (
+            (pkg.get("package") or {}).get("package_id")
+            or pkg.get("package_id")
+            or last_pkg.get("package_id")
+        )
+        if kind == "indicator_poblacion":
+            from inegi_watcher.indicator_poblacion_deliver import (
+                deliver_indicator_poblacion,
+            )
+
+            deliver_result = deliver_indicator_poblacion(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_crecimiento":
+            from inegi_watcher.indicator_crecimiento_deliver import (
+                deliver_indicator_crecimiento,
+            )
+
+            deliver_result = deliver_indicator_crecimiento(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_edad_mediana":
+            from inegi_watcher.indicator_edad_mediana_deliver import (
+                deliver_indicator_edad_mediana,
+            )
+
+            deliver_result = deliver_indicator_edad_mediana(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        else:
+            deliver_result = deliver_local_package(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                background=False,
+                reconcile=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        steps.append(
+            {
+                "step": "deliver",
+                "status": deliver_result.get("status"),
+                "ok": bool(deliver_result.get("ok")),
+            }
+        )
+        if not deliver_result.get("ok"):
+            raise RuntimeError(
+                f"DELIVER_FAILED:{deliver_result.get('message') or deliver_result.get('status')}"
+            )
+        # Esperar a que el progreso de deliver quede terminal si vino async residual
+        prog = read_deliver_progress() or {}
+        if str(prog.get("status") or "").startswith("deliver") and "error" in str(
+            prog.get("status")
+        ):
+            raise RuntimeError(f"DELIVER_PROGRESS_ERROR:{prog.get('label')}")
+
+    cleanup_result = None
+    if deliver_result and isinstance(deliver_result.get("cleanup"), dict):
+        cleanup_result = deliver_result.get("cleanup")
+        steps.append(
+            {
+                "step": "cleanup",
+                "status": (cleanup_result or {}).get("status"),
+                "ok": bool((cleanup_result or {}).get("ok", True)),
+                "skipped": bool((cleanup_result or {}).get("skipped")),
+            }
+        )
+
+    final_status = "pipeline_done"
+    id_note = (
+        f" (corte {corte})"
+        if kind == "ageeml" and corte
+        else (f" (UPC {upc})" if upc else "")
+    )
+    deliver_report = (
+        (deliver_result or {}).get("deliver") if deliver_result else None
+    )
+    derived = (
+        deliver_report.get("derived")
+        if isinstance(deliver_report, dict)
+        else None
+    )
+    derived_note = ""
+    if isinstance(derived, dict):
+        steps.append(
+            {
+                "step": "municipio_conteos",
+                "status": "ok" if derived.get("ok") else "error",
+                "ok": bool(derived.get("ok")),
+                "municipios_actualizados": derived.get("municipios_actualizados"),
+            }
+        )
+        if derived.get("ok"):
+            n_mun = derived.get("municipios_actualizados")
+            derived_note = (
+                f" municipio_conteos OK"
+                + (f" ({n_mun} mun)" if n_mun is not None else "")
+                + "."
+            )
+        else:
+            derived_note = (
+                f" Aviso municipio_conteos: {derived.get('error') or 'falló'}."
+            )
+    msg = (
+        f"Pipe completo OK"
+        + id_note
+        + (
+            " · staging limpiado"
+            if cleanup_result
+            and cleanup_result.get("ok")
+            and not cleanup_result.get("skipped")
+            and cleanup_result.get("status") == "deleted"
+            else ""
+        )
+        + "."
+        + derived_note
+    )
+    # Tras pipe exitoso con accept_latest, la edición ya está consolidada.
+    novelty_after = False if accept_latest else bool(is_new)
+    summary = {
+        "ok": True,
+        "status": final_status,
+        "message": msg,
+        "trigger": trigger,
+        "is_new": novelty_after,
+        "upc": upc,
+        "corte": corte,
+        "pipeline_kind": kind,
+        "derived": derived,
+        "steps": steps,
+        "deliver": deliver_report,
+        "cleanup": cleanup_result,
+        "finished_at": _utc_now_iso(),
+        "download": last_download_payload().get("last_download"),
+    }
+    write_pipeline_progress(
+        {
+            "status": final_status,
+            "phase": "done",
+            "progress": 100,
+            "label": msg,
+            "result": summary,
+            "trigger": trigger,
+        }
+    )
+    profile = load_profile()
+    profile["last_pipeline"] = summary
+    # Consolida last_run para que Health/UI no queden en new_edition tras el pipe.
+    if accept_latest and (upc or corte):
+        known = profile.get("last_known") if isinstance(profile.get("last_known"), dict) else {}
+        fp = str(known.get("upc") or known.get("edition") or upc or corte or "").strip()
+        prev_run = profile.get("last_run") if isinstance(profile.get("last_run"), dict) else {}
+        latest_snap = prev_run.get("latest") if isinstance(prev_run.get("latest"), dict) else None
+        if not latest_snap and fp:
+            latest_snap = {
+                "upc": fp,
+                "edition": fp,
+                "corte": known.get("corte") or fp,
+                "title": known.get("title") or f"Edición {fp}",
+            }
+        profile["last_run"] = {
+            **(prev_run or {}),
+            "ran_at": _utc_now_iso(),
+            "ok": True,
+            "status": "ok",
+            "message": (
+                f"Pipe completo consolidó last_known={fp}."
+                if fp
+                else "Pipe completo OK; sin novedad pendiente."
+            ),
+            "is_new": False,
+            "accepted_latest": True,
+            "latest": latest_snap,
+        }
+    save_profile(profile)
+    return {"ok": True, **summary, "progress": read_pipeline_progress()}

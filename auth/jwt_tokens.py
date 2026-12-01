@@ -1,12 +1,15 @@
-"""JWT para sesiones admin (python-jose — MIT)."""
+"""JWT para sesiones admin (PyJWT — MIT)."""
 
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from jose import JWTError, jwt
+import jwt
+from jwt.exceptions import PyJWTError
 
 from config import get_settings
+
+_JWT_ALG = "HS256"
 
 
 def _jwt_secret() -> str:
@@ -26,7 +29,7 @@ def create_access_token(payload: Dict[str, Any], expires_hours: Optional[int] = 
     now = datetime.now(timezone.utc)
     data["iat"] = int(now.timestamp())
     data["exp"] = int((now + timedelta(hours=hours)).timestamp())
-    token = jwt.encode(data, secret, algorithm="HS256")
+    token = jwt.encode(data, secret, algorithm=_JWT_ALG)
     return token if isinstance(token, str) else token.decode("utf-8")
 
 
@@ -35,6 +38,6 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
     if not secret or not token:
         return None
     try:
-        return jwt.decode(token, secret, algorithms=["HS256"])
-    except JWTError:
+        return jwt.decode(token, secret, algorithms=[_JWT_ALG])
+    except PyJWTError:
         return None

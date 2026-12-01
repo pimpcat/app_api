@@ -19,6 +19,23 @@ from indicators_catalog_loader import (
 from presentation_presets_loader import invalidate_presentation_presets_cache
 
 
+def _validate_template_profile(iid: str, template: str, profile: str) -> None:
+    """La gráfica elegida debe aceptar el perfil de datos (``response_profiles`` del preset)."""
+    try:
+        from presentation_presets_loader import preset_by_id
+
+        preset = preset_by_id(template) or {}
+    except (FileNotFoundError, ValueError, OSError):
+        return
+    allowed = preset.get("response_profiles") or []
+    if allowed and profile not in allowed:
+        label = preset.get("label") or template
+        raise ValueError(
+            f"{iid}: la gráfica «{label}» no admite el tipo de datos '{profile}' "
+            f"(admite: {', '.join(allowed)})"
+        )
+
+
 def validate_indicator_entry(
     ind: Dict[str, Any], groups: List[Dict[str, Any]]
 ) -> None:
@@ -45,6 +62,7 @@ def validate_indicator_entry(
     pres = ind.get("presentation") or {}
     if not pres.get("template"):
         raise ValueError(f"{iid}: falta presentation.template")
+    _validate_template_profile(iid, str(pres.get("template")), profile)
     fields = ind.get("fields") or []
     if not fields:
         raise ValueError(f"{iid}: se requiere al menos un field")

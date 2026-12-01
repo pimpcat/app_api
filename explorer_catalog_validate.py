@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 _HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -44,6 +44,41 @@ def _opacity(value: Any, *, label: str) -> float:
     if o < 0 or o > 1:
         raise ValueError(f"{label} debe estar entre 0 y 1")
     return round(o, 3)
+
+
+HOME_VIEW_MODES = ("auto", "fixed")
+
+
+def _bbox(value: Any, *, label: str) -> Optional[List[float]]:
+    if value in (None, "", []):
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        raise ValueError(f"{label}: se esperan 4 números (oeste, sur, este, norte)")
+    try:
+        w, s, e, n = (float(v) for v in value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}: solo números") from exc
+    if not (-180 <= w < e <= 180 and -90 <= s < n <= 90):
+        raise ValueError(f"{label}: fuera de rango (oeste < este, sur < norte, en grados)")
+    return [round(w, 6), round(s, 6), round(e, 6), round(n, 6)]
+
+
+def _home_view(value: Any) -> Dict[str, Any]:
+    """Vista inicial del mapa: «auto» (calculada al abrir) o «fixed» (recuadro guardado)."""
+    raw = value if isinstance(value, dict) else {}
+    mode = str(raw.get("mode") or "auto").strip().lower()
+    if mode not in HOME_VIEW_MODES:
+        raise ValueError("home_view.mode debe ser auto o fixed")
+    out: Dict[str, Any] = {
+        "mode": mode,
+        "entidad": _bbox(raw.get("entidad"), label="home_view.entidad"),
+        "pais": _bbox(raw.get("pais"), label="home_view.pais"),
+    }
+    ent = re.sub(r"\D", "", str(raw.get("entidad_cve") or ""))
+    out["entidad_cve"] = ent.zfill(2)[-2:] if ent else ""
+    if mode == "fixed" and not (out["entidad"] or out["pais"]):
+        out["mode"] = "auto"
+    return out
 
 
 def validate_explorer_catalog(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -102,6 +137,7 @@ def validate_explorer_catalog(data: Dict[str, Any]) -> Dict[str, Any]:
             ),
         },
     }
+    out["home_view"] = _home_view(data.get("home_view"))
     if data.get("description"):
         out["description"] = str(data["description"])
     elif defaults.get("description"):

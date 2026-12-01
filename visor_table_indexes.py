@@ -406,6 +406,19 @@ def apply_table_indexes(
         try:
             with get_geo_db() as conn:
                 with conn.cursor() as cur:
+                    # Los nombres de índice son únicos por esquema: si otra tabla (p. ej. una
+                    # versión __dr_ver_) ya usa el nombre, IF NOT EXISTS no crearía nada.
+                    base_name = idx_name
+                    for n in range(2, 10):
+                        cur.execute(
+                            "SELECT tablename FROM pg_indexes WHERE schemaname = %s AND indexname = %s",
+                            (schema, idx_name),
+                        )
+                        row = cur.fetchone()
+                        owner = (row.get("tablename") if isinstance(row, dict) else row[0]) if row else None
+                        if owner is None or str(owner).lower() == name.lower():
+                            break
+                        idx_name = f"{base_name[:60]}_{n}"
                     if method in ("gin_trgm", "gin"):
                         cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
                         stmt = sql.SQL(

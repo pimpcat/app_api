@@ -22,7 +22,7 @@ def test_norm_ent_uses_request_not_default_guerrero():
 def test_norm_ent_fallback_only_when_missing():
     from amigo import explorador_slice as sl
 
-    with patch("amigo.settings.get_amigo_settings", return_value={"default_ent": "17"}):
+    with patch("amigo.explorador_slice.get_amigo_settings", return_value={"default_ent": "17"}):
         assert sl._norm_ent(None) == "17"
         assert sl._norm_ent("") == "17"
 

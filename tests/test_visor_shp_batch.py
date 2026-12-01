@@ -156,3 +156,88 @@ def test_normalize_and_resolve_dbf_encoding_cp1252(tmp_path):
     forced = resolve_shape_encoding(shp, override="UTF-8")
     assert forced["encoding"] == "UTF-8"
     assert forced["source"] == "override"
+
+
+def _write_fake_dbf(tmp_path, stem: str, body: bytes):
+    header = bytearray(32)
+    header[8:10] = (32).to_bytes(2, "little")
+    (tmp_path / f"{stem}.dbf").write_bytes(bytes(header) + body)
+    shp = tmp_path / f"{stem}.shp"
+    shp.write_bytes(b"x")
+    return shp
+
+
+def test_inspect_dbf_damage_detects_replacement_and_double(tmp_path):
+    from visor_shp_import import inspect_dbf_damage
+
+    clean = _write_fake_dbf(tmp_path, "ok", "PI\xd1ATA Fabricaci\xf3n".encode("cp1252"))
+    assert inspect_dbf_damage(clean)["damaged"] is False
+
+    utf8_ok = _write_fake_dbf(tmp_path, "utf8", "PIÑATA Fabricación".encode("utf-8"))
+    assert inspect_dbf_damage(utf8_ok)["damaged"] is False
+
+    lost = _write_fake_dbf(tmp_path, "lost", "PI\ufffdATA".encode("utf-8"))
+    info = inspect_dbf_damage(lost)
+    assert info["damaged"] is True
+    assert info["replacement_chars"] == 1
+    assert "original" in info["message"]
+
+    double = _write_fake_dbf(
+        tmp_path, "double", "PIÑATA".encode("utf-8").decode("cp1252").encode("utf-8")
+    )
+    info2 = inspect_dbf_damage(double)
+    assert info2["damaged"] is True
+    assert info2["double_encoded"] >= 1
+
+
+def test_ogr_encoding_setup_reads_cp1252_with_lying_cpg(tmp_path):
+    """Integración real con GDAL: DBF CP1252 + .cpg UTF-8 mentiroso → acentos correctos."""
+    import json
+    import os
+    import shutil
+    import subprocess
+
+    ogr2ogr = shutil.which("ogr2ogr")
+    if not ogr2ogr:
+        pytest.skip("ogr2ogr no disponible")
+    from visor_shp_import import inspect_dbf_damage, ogr_encoding_setup
+
+    src = tmp_path / "src.geojson"
+    src.write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {"nom": "PIÑATA", "act": "Fabricación de maíz"},
+                        "geometry": {"type": "Point", "coordinates": [-99.5, 17.5]},
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    shp = tmp_path / "denue.shp"
+    subprocess.run(
+        [ogr2ogr, "-f", "ESRI Shapefile", "-lco", "ENCODING=CP1252", str(shp), str(src)],
+        check=True,
+        capture_output=True,
+    )
+    assert "PI\xd1ATA".encode("cp1252") in shp.with_suffix(".dbf").read_bytes()
+    shp.with_suffix(".cpg").write_text("UTF-8", encoding="ascii")
+    assert inspect_dbf_damage(shp)["damaged"] is False
+
+    enc_meta, enc_env, enc_oo = ogr_encoding_setup(shp)
+    assert enc_meta["encoding"] == "CP1252"
+    out = tmp_path / "out.geojson"
+    subprocess.run(
+        [ogr2ogr, "-f", "GeoJSON", *enc_oo, str(out), str(shp)],
+        check=True,
+        capture_output=True,
+        env={**os.environ, **enc_env},
+    )
+    props = json.loads(out.read_text(encoding="utf-8"))["features"][0]["properties"]
+    assert props["nom"] == "PIÑATA"
+    assert props["act"] == "Fabricación de maíz"

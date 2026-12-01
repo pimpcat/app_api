@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from config_json_errors import ConfigJsonSyntaxError, load_json_object
 
 from visor_attribute_filter import parse_attribute_filter
 
-from tables import T_CLUES, T_DENUE, T_RNC, qualified_geo
+from tables import GEO_SCHEMA, T_CLUES, T_DENUE, T_RNC, qualified_geo
 
 from visor_analysis_loader import analysis_catalog_for_api
 
@@ -382,6 +382,22 @@ def _spatial_meta_from_catalog_entry(layer_id: str, entry: Dict[str, Any]) -> Di
         if spatial.get("join_column"):
             meta["join_column"] = str(spatial["join_column"])
 
+    family = "denue" if (table == T_DENUE and codigos) else (
+        "clues" if (key == "clues" or table == T_CLUES) else None
+    )
+    extras = spatial
+    if family:
+        from visor_analysis_loader import shared_analysis_config
+
+        meta["family"] = family
+        extras = shared_analysis_config(family)
+        if extras.get("detail_columns"):
+            meta["detail_columns_custom"] = extras["detail_columns"]
+    if isinstance(extras.get("conteo_campos"), list) and extras["conteo_campos"]:
+        meta["conteo_campos"] = extras["conteo_campos"]
+    if isinstance(extras.get("breakdown"), dict) and extras["breakdown"].get("columna"):
+        meta["breakdown"] = extras["breakdown"]
+
     if isinstance(spatial.get("sections"), list) and spatial["sections"]:
         meta["sections"] = spatial["sections"]
     if spatial.get("detail_table"):
@@ -402,12 +418,57 @@ def _spatial_meta_from_catalog_entry(layer_id: str, entry: Dict[str, Any]) -> Di
         meta["mun_filter"] = False
     elif mun_f:
         meta["mun_filter"] = mun_f
-    if data.get("mun_filter_cvegeo") is False:
-        meta["mun_filter_cvegeo"] = False
-    elif key == "clues" or table == T_CLUES or table == T_DENUE:
-        meta["mun_filter_cvegeo"] = False
+    meta["mun_filter_cvegeo"] = _resolve_mun_filter_cvegeo(
+        data=data, key=key, table=table, meta=meta
+    )
 
     return meta
+
+
+_CVEGEO_COL_CACHE: Dict[str, bool] = {}
+
+
+def _table_has_cvegeo(table: str) -> bool:
+    tbl = (table or "").strip().lower()
+    if not tbl:
+        return False
+    if tbl in _CVEGEO_COL_CACHE:
+        return _CVEGEO_COL_CACHE[tbl]
+    has = False
+    try:
+        from column_resolver import resolve_column
+        from database import get_db
+
+        with get_db() as conn:
+            has = resolve_column(conn, GEO_SCHEMA, tbl, ("cvegeo",)) is not None
+    except Exception:  # noqa: BLE001
+        has = False
+    _CVEGEO_COL_CACHE[tbl] = has
+    return has
+
+
+def _resolve_mun_filter_cvegeo(
+    *,
+    data: Mapping[str, Any],
+    key: str,
+    table: str,
+    meta: Mapping[str, Any],
+) -> bool:
+    """Decide si el filtro municipal puede usar ``cvegeo``.
+
+    Por defecto **no** se asume ``cvegeo``: una capa Studio con solo
+    ``cve_ent``/``cve_mun`` tumba ``capas-intersectantes`` (un solo WITH).
+    """
+    if "mun_filter_cvegeo" in data:
+        return bool(data.get("mun_filter_cvegeo"))
+    if key == "clues" or table == T_CLUES or table == T_DENUE:
+        return False
+    # Join a geometría (p. ej. ITER→loc): el filtro cae sobre la tabla geom,
+    # que suele tener cvegeo.
+    if meta.get("geom_tabla"):
+        return True
+    tbl = str(meta.get("tabla") or table or "").strip()
+    return _table_has_cvegeo(tbl)
 
 
 def spatial_analysis_capas_from_visor_catalog() -> Dict[str, Dict[str, Any]]:
@@ -428,12 +489,14 @@ def spatial_analysis_capas_from_visor_catalog() -> Dict[str, Dict[str, Any]]:
 
 
 def merge_capas_analisis() -> Dict[str, Dict[str, Any]]:
-    """INV/ITER (analysis_catalog) + DENUE/CLUES (catalog.json)."""
-    from visor_analysis_loader import build_censales_capas_from_analysis_catalog
+    """INV/ITER (analysis_catalog) + DENUE/CLUES (catalog.json) + elementos por reglas."""
+    from visor_analysis_loader import build_censales_capas_from_analysis_catalog, build_element_capas
 
     capas: Dict[str, Dict[str, Any]] = {}
     capas.update(build_censales_capas_from_analysis_catalog())
     capas.update(spatial_analysis_capas_from_visor_catalog())
+    for meta_id, meta in build_element_capas().items():
+        capas.setdefault(meta_id, meta)
     return capas
 
 

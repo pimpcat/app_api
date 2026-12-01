@@ -1,16 +1,16 @@
 {
   "ok": true,
-  "status": "warn",
-  "ran_at": "2026-09-25T16:41:32+00:00",
+  "status": "ok",
+  "ran_at": "2026-10-07T20:54:40+00:00",
   "ran_by": "admin",
   "include_preview": false,
-  "seconds": 1.71,
+  "seconds": 0.93,
   "engine": [
     {
       "key": "engine",
       "label": "Motor de cartografía",
       "status": "ok",
-      "detail": "v1.12.80 · fase P9"
+      "detail": "v1.12.87 · fase P9"
     },
     {
       "key": "cartography_db",
@@ -190,7 +190,7 @@
     {
       "product_key": "grosig_croquis_municipal",
       "name": "Croquis municipal GroSIG (plotter)",
-      "status": "warn",
+      "status": "ok",
       "templates": [
         {
           "template_id": "grosig_croquis_municipal",
@@ -258,8 +258,8 @@
             {
               "key": "draft",
               "label": "Draft pendiente",
-              "status": "warn",
-              "detail": "hay cambios sin publicar (desde 2026-09-25T16:41:15+00:00)"
+              "status": "ok",
+              "detail": "sin draft"
             }
           ]
         }
@@ -294,6 +294,38 @@
               "detail": "sin publicaciones desde Studio (plantilla base)"
             },
             {
+              "key": "strip_symbology",
+              "label": "Simbología de la tira coherente con el mapa",
+              "status": "ok",
+              "detail": "3 observación(es) informativa(s)",
+              "issues": [
+                {
+                  "level": "info",
+                  "msg": "fila sin capa asociada: no se puede comprobar",
+                  "section": 0,
+                  "row": 0,
+                  "label": "ESTATAL",
+                  "layer": null
+                },
+                {
+                  "level": "info",
+                  "msg": "fila sin capa asociada: no se puede comprobar",
+                  "section": 0,
+                  "row": 1,
+                  "label": "MUNICIPAL",
+                  "layer": null
+                },
+                {
+                  "level": "info",
+                  "msg": "en el mapa es continua; la muestra es discontinua",
+                  "section": 0,
+                  "row": 5,
+                  "label": "AGEB URBANO",
+                  "layer": "ageb"
+                }
+              ]
+            },
+            {
               "key": "draft",
               "label": "Draft pendiente",
               "status": "ok",
@@ -325,6 +357,30 @@
               "detail": "sin publicaciones desde Studio (plantilla base)"
             },
             {
+              "key": "strip_symbology",
+              "label": "Simbología de la tira coherente con el mapa",
+              "status": "ok",
+              "detail": "2 observación(es) informativa(s)",
+              "issues": [
+                {
+                  "level": "info",
+                  "msg": "fila sin capa asociada: no se puede comprobar",
+                  "section": 0,
+                  "row": 0,
+                  "label": "ESTATAL",
+                  "layer": null
+                },
+                {
+                  "level": "info",
+                  "msg": "fila sin capa asociada: no se puede comprobar",
+                  "section": 0,
+                  "row": 1,
+                  "label": "MUNICIPAL",
+                  "layer": null
+                }
+              ]
+            },
+            {
               "key": "draft",
               "label": "Draft pendiente",
               "status": "ok",
@@ -335,7 +391,7 @@
         {
           "template_id": "plano_localidad_rural",
           "active_version": 0,
-          "fingerprint": "23d340a88468",
+          "fingerprint": "89a907578cb5",
           "checks": [
             {
               "key": "valid",
@@ -354,6 +410,30 @@
               "label": "Visor alineado con la última publicación",
               "status": "ok",
               "detail": "sin publicaciones desde Studio (plantilla base)"
+            },
+            {
+              "key": "strip_symbology",
+              "label": "Simbología de la tira coherente con el mapa",
+              "status": "ok",
+              "detail": "2 observación(es) informativa(s)",
+              "issues": [
+                {
+                  "level": "info",
+                  "msg": "fila sin capa asociada: no se puede comprobar",
+                  "section": 0,
+                  "row": 0,
+                  "label": "ESTATAL",
+                  "layer": null
+                },
+                {
+                  "level": "info",
+                  "msg": "fila sin capa asociada: no se puede comprobar",
+                  "section": 0,
+                  "row": 1,
+                  "label": "MUNICIPAL",
+                  "layer": null
+                }
+              ]
             },
             {
               "key": "draft",

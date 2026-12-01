@@ -57,7 +57,7 @@ def test_collect_visor_upload_guide_rows(mor_visor_catalog):
     assert rows[0]["tabla"] == "c_loc_punto"
     assert "Punto" in rows[0]["geometria"]
     assert rows[1]["tabla"] == "c_denue"
-    assert "Comparte tabla" in rows[1]["notas"]
+    assert "Capa con filtro en catálogo" in rows[1]["notas"]
 
 
 def test_build_and_persist_guide(mor_visor_catalog):

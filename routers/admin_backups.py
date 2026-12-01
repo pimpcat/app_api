@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends
 from fastapi.responses import FileResponse
@@ -20,6 +20,7 @@ def _user_id(user: Dict[str, Any]) -> int:
 
 
 class BackupCreateBody(BaseModel):
+    components: Optional[List[str]] = None
     include_atlas: bool = True
     include_cartography: bool = True
     include_config: bool = True
@@ -44,6 +45,7 @@ def backups_create(
 ):
     try:
         job = bs.enqueue_backup(
+            components=body.components,
             include_atlas=body.include_atlas,
             include_cartography=body.include_cartography,
             include_config=body.include_config,

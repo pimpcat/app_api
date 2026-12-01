@@ -62,25 +62,75 @@ def _append_detail(
     rows.append([])
 
 
+class _Header(list):
+    """Fila de encabezado (estilo azul) con primera celda variable."""
+
+
+def _agg_suffix(campo: Dict[str, Any]) -> str:
+    return " (promedio)" if str(campo.get("agregacion") or "") == "avg" else " (suma)"
+
+
+def _append_resumen(rows: List[List[Any]], campos: Any) -> None:
+    if not isinstance(campos, list) or not campos:
+        return
+    rows.append(_Header(["Indicador", "Valor"]))
+    for c in campos:
+        if isinstance(c, dict):
+            rows.append([f"{c.get('etiqueta') or c.get('columna') or ''}{_agg_suffix(c)}", _campo_valor(c)])
+    rows.append([])
+
+
+def _append_desglose(rows: List[List[Any]], desglose: Any, title: str = "") -> None:
+    if not isinstance(desglose, dict) or not desglose.get("filas"):
+        return
+    label = desglose.get("etiqueta") or desglose.get("columna") or ""
+    rows.append([title or f"Desglose por {label}"])
+    rows.append(_Header([label, "Total"]))
+    for f in desglose["filas"]:
+        if isinstance(f, dict):
+            rows.append([f.get("etiqueta") or f.get("valor") or "", f.get("total") or 0])
+    if desglose.get("otros"):
+        rows.append(["Otros", desglose["otros"]])
+    rows.append([])
+
+
 def _build_rows(data: Dict[str, Any]) -> List[List[Any]]:
     pol = data.get("poligono") or {}
     modo = data.get("modo")
 
     if modo == "conteo_multi" and isinstance(data.get("filas"), list):
+        filas = [f for f in data["filas"] if isinstance(f, dict)]
+        extra = next(
+            (f["resumen_campos"] for f in filas if isinstance(f.get("resumen_campos"), list) and f["resumen_campos"]),
+            [],
+        )
         sheet: List[List[Any]] = [
             ["Análisis espacial — GroSIG"],
             [],
             ["Área del polígono (m²)", _fmt_area(pol.get("area_m2"))],
             ["Vértices", pol.get("vertices") if pol.get("vertices") is not None else ""],
             [],
-            ["Establecimiento", "Total de elementos"],
+            _Header(
+                ["Establecimiento", "Total de elementos"]
+                + [f"{c.get('etiqueta') or c.get('columna')}{_agg_suffix(c)}" for c in extra]
+            ),
         ]
-        for f in data["filas"]:
-            if not isinstance(f, dict):
-                continue
+        for f in filas:
             total = f.get("total")
-            sheet.append([f.get("etiqueta") or f.get("id") or "", 0 if total is None else total])
+            line = [f.get("etiqueta") or f.get("id") or "", 0 if total is None else total]
+            for c in extra:
+                hit = next((x for x in f.get("resumen_campos") or [] if x.get("columna") == c.get("columna")), None)
+                line.append(_campo_valor(hit) if hit else "")
+            sheet.append(line)
         sheet.append([])
+        for f in filas:
+            desglose = f.get("desglose")
+            if isinstance(desglose, dict):
+                _append_desglose(
+                    sheet,
+                    desglose,
+                    f"{f.get('etiqueta') or ''} — por {desglose.get('etiqueta') or desglose.get('columna') or ''}",
+                )
         for f in data["filas"]:
             if not isinstance(f, dict):
                 continue
@@ -106,6 +156,8 @@ def _build_rows(data: Dict[str, Any]) -> List[List[Any]]:
             [data.get("capa_etiqueta") or data.get("tabla") or "", n],
             [],
         ]
+        _append_resumen(sheet, data.get("resumen_campos"))
+        _append_desglose(sheet, data.get("desglose"))
         _append_detail(
             sheet,
             f"Detalle — {data.get('capa_etiqueta') or ''}",
@@ -182,11 +234,11 @@ def build_spatial_analysis_xlsx(data: Dict[str, Any]) -> bytes:
             if r_idx == 1:
                 cell.font = title_font
                 cell.fill = title_fill
-            elif row and str(row[0]) in (
+            elif isinstance(row, _Header) or (row and str(row[0]) in (
                 "Establecimiento",
                 "Capa",
                 "Indicador",
-            ):
+            )):
                 cell.font = header_font
                 cell.fill = header_fill
 

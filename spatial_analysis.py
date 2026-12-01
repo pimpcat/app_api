@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 from tables import GEO_SCHEMA, T_C_INV, T_DENUE, T_ENT, T_ITER, T_LOC_PUNTO, T_MUN, qualified_geo
 from column_resolver import resolve_column
+from analysis_rule_filter import rule_filter_where_sql
 from utils import mun_where_sql, norm_cve_mun, quote_ident
 from visor_analysis_loader import inv_campos_analisis, iter_campos_analisis, _flat_fields_from_sections
 from visor_attribute_filter import attribute_filter_where_sql
@@ -47,16 +48,6 @@ def refresh_capas_analisis() -> Dict[str, Dict[str, Any]]:
     global CAPAS_ANALISIS
     CAPAS_ANALISIS = merge_capas_analisis()
     return CAPAS_ANALISIS
-
-# Campos permitidos para análisis espacial sobre INV 2020 (población → vivienda).
-INV_CAMPOS_ANALISIS: List[Dict[str, str]] = inv_campos_analisis()
-
-_INV_CAMPOS_MAP: Dict[str, Dict[str, str]] = {c["columna"]: c for c in INV_CAMPOS_ANALISIS}
-
-# Campos ITER 2020 (atlas.iter, geometría vía atlas.c_loc_punto.cvegeo).
-ITER_CAMPOS_ANALISIS: List[Dict[str, str]] = iter_campos_analisis()
-
-_ITER_CAMPOS_MAP: Dict[str, Dict[str, str]] = {c["columna"]: c for c in ITER_CAMPOS_ANALISIS}
 
 # Campos del INV que no deben ofrecerse para SUM/AVG (identificadores / geometría / categóricos fijos).
 _EXCLUIR_CAMPOS = frozenset({
@@ -101,6 +92,7 @@ def listar_capas_disponibles() -> List[Dict[str, str]]:
             "descripcion": meta.get("descripcion", ""),
             "grupo": meta.get("grupo", "otros"),
             "modo": meta.get("modo", "agregacion"),
+            "personalizado": bool(meta.get("personalizado")),
         }
         for meta in capas_analisis().values()
     ]
@@ -113,7 +105,14 @@ def _es_capa_conteo(meta: Mapping[str, Any]) -> bool:
 
 
 def _mun_filter_respects_cvegeo(meta: Mapping[str, Any]) -> bool:
-    return meta.get("mun_filter_cvegeo") is not False
+    # Si el meta ya resolvió el flag (catalog loader), respétalo.
+    if "mun_filter_cvegeo" in meta:
+        return bool(meta.get("mun_filter_cvegeo"))
+    # Join a geometría (ITER→loc): el filtro va sobre la tabla geom con cvegeo.
+    if meta.get("geom_tabla"):
+        return True
+    # Sin flag y sin join: no asumir cvegeo (capas Studio solo con cve_mun).
+    return False
 
 
 def _sql_mun_filter_clause(meta: Mapping[str, Any], alias: str, cve: Optional[str]) -> str:
@@ -162,6 +161,13 @@ def _sql_filtros_capa_meta(
             parts.append(attr_sql)
             if params is not None:
                 params.update(attr_params)
+    rule_f = meta.get("element_filter")
+    if rule_f:
+        prefix = f"rf_{str(meta.get('id') or 'capa').replace('-', '_')}"
+        rule_sql, rule_params = rule_filter_where_sql(rule_f, alias=alias, param_prefix=prefix)
+        parts.append(rule_sql or "FALSE")
+        if params is not None:
+            params.update(rule_params)
     mun_sql = _sql_mun_filter_clause(meta, alias, cve)
     if mun_sql:
         parts.append(f"({mun_sql})")
@@ -277,15 +283,19 @@ def _resolver_meta_tabla(nombre_tabla: str) -> Dict[str, Any]:
 
 def _etiqueta_columna(tabla: str, columna: str) -> str:
     lc = columna.lower()
-    if tabla == T_C_INV and lc in _INV_CAMPOS_MAP:
-        return _INV_CAMPOS_MAP[lc]["etiqueta"]
-    if tabla == T_ITER and lc in _ITER_CAMPOS_MAP:
-        return _ITER_CAMPOS_MAP[lc]["etiqueta"]
+    if tabla == T_C_INV:
+        hit = next((c for c in inv_campos_analisis() if c["columna"] == lc), None)
+        if hit:
+            return hit["etiqueta"]
+    if tabla == T_ITER:
+        hit = next((c for c in iter_campos_analisis() if c["columna"] == lc), None)
+        if hit:
+            return hit["etiqueta"]
     return lc.replace("_", " ").upper()
 
 
 def _columnas_inv_analisis() -> List[Dict[str, str]]:
-    """Catálogo fijo INV: todos los campos se agregan con cast texto → numeric."""
+    """Catálogo INV (analysis_catalog.json, leído en vivo): cast texto → numeric."""
     return [
         {
             "columna": c["columna"],
@@ -294,12 +304,12 @@ def _columnas_inv_analisis() -> List[Dict[str, str]]:
             "etiqueta": c["etiqueta"],
             "cast": "text_numeric",
         }
-        for c in INV_CAMPOS_ANALISIS
+        for c in inv_campos_analisis()
     ]
 
 
 def _columnas_iter_analisis() -> List[Dict[str, str]]:
-    """Catálogo fijo ITER: indicadores por localidad (join con c_loc_punto)."""
+    """Catálogo ITER (analysis_catalog.json, leído en vivo): join con c_loc_punto."""
     return [
         {
             "columna": c["columna"],
@@ -308,7 +318,7 @@ def _columnas_iter_analisis() -> List[Dict[str, str]]:
             "etiqueta": c["etiqueta"],
             "cast": "text_numeric",
         }
-        for c in ITER_CAMPOS_ANALISIS
+        for c in iter_campos_analisis()
     ]
 
 
@@ -800,6 +810,130 @@ def _listar_detalle_iter_poligono(
     }
 
 
+def table_column_types(conn, tabla: str) -> Dict[str, str]:
+    """{columna: data_type} de ``geo.<tabla>`` (minúsculas)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT column_name, data_type
+              FROM information_schema.columns
+             WHERE table_schema = %s AND table_name = %s
+            """,
+            (GEO_SCHEMA, tabla),
+        )
+        rows = cur.fetchall() or []
+    return {
+        str(r.get("column_name") or "").lower(): str(r.get("data_type") or "").lower()
+        for r in rows
+        if r.get("column_name")
+    }
+
+
+_RESERVED_RESULT_COLUMNS = frozenset({
+    "registros_intersectados",
+    "centroide_json",
+    "xmin",
+    "ymin",
+    "xmax",
+    "ymax",
+    "n_vertices",
+    "geom_wgs84_json",
+    "area_m2",
+})
+
+
+def _conteo_campos_meta(meta: Mapping[str, Any], tipos: Mapping[str, str]) -> List[Dict[str, str]]:
+    """Campos SUM/AVG adicionales al conteo (solo columnas existentes y agregables)."""
+    out: List[Dict[str, str]] = []
+    seen: set[str] = set()
+    for item in meta.get("conteo_campos") or []:
+        if not isinstance(item, Mapping):
+            continue
+        col = str(item.get("columna") or "").strip().lower()
+        tipo = tipos.get(col, "")
+        if not col or col in seen or col in _RESERVED_RESULT_COLUMNS or not _CAMPO_RE.match(col) or not tipo:
+            continue
+        if tipo not in _TIPOS_SUMA and tipo not in _TIPOS_PROMEDIO and tipo not in _TIPOS_TEXTO_NUMERICO:
+            continue
+        seen.add(col)
+        campo = {
+            "columna": col,
+            "etiqueta": str(item.get("etiqueta") or col).strip() or col,
+            "agregacion": "avg" if str(item.get("agregacion") or "").lower() == "avg" else "sum",
+        }
+        if tipo in _TIPOS_TEXTO_NUMERICO:
+            campo["cast"] = "text_numeric"
+        out.append(campo)
+    return out
+
+
+BREAKDOWN_MAX_ITEMS = 100
+
+
+def _conteo_desglose(
+    conn,
+    *,
+    meta: Mapping[str, Any],
+    tipos: Mapping[str, str],
+    poly_sql: str,
+    where_sql: str,
+    params: Mapping[str, Any],
+    alias: str,
+    total: int,
+) -> Optional[Dict[str, Any]]:
+    """Conteo agrupado por una columna (``meta.breakdown``)."""
+    bd = meta.get("breakdown") or {}
+    col = str(bd.get("columna") or "").strip().lower()
+    if not col or not _CAMPO_RE.match(col) or col not in tipos:
+        return None
+    label_col = str(bd.get("columna_etiqueta") or "").strip().lower()
+    if label_col and (not _CAMPO_RE.match(label_col) or label_col not in tipos):
+        label_col = ""
+    try:
+        max_items = max(1, min(BREAKDOWN_MAX_ITEMS, int(bd.get("max_items") or 20)))
+    except (TypeError, ValueError):
+        max_items = 20
+    valor_sql = f"COALESCE(NULLIF(TRIM({alias}.{quote_ident(col)}::text), ''), '(sin dato)')"
+    label_sql = (
+        f", MIN(NULLIF(TRIM({alias}.{quote_ident(label_col)}::text), '')) AS etiqueta"
+        if label_col
+        else ", NULL::text AS etiqueta"
+    )
+    sql = f"""
+        WITH poly AS (
+            {poly_sql}
+        )
+        SELECT {valor_sql} AS valor{label_sql}, COUNT(*)::bigint AS total
+          FROM {qualified_geo(meta["tabla"])} {alias}
+         CROSS JOIN poly
+         WHERE {where_sql}
+         GROUP BY 1
+         ORDER BY total DESC, valor ASC
+         LIMIT {max_items + 1}
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall() or []
+    truncado = len(rows) > max_items
+    rows = rows[:max_items]
+    filas = [
+        {
+            "valor": str(r.get("valor") or ""),
+            "etiqueta": str(r.get("etiqueta") or r.get("valor") or ""),
+            "total": int(r.get("total") or 0),
+        }
+        for r in rows
+    ]
+    otros = max(0, total - sum(f["total"] for f in filas)) if truncado else 0
+    return {
+        "columna": col,
+        "etiqueta": str(bd.get("etiqueta") or col).strip() or col,
+        "filas": filas,
+        "otros": otros,
+        "truncado": truncado,
+    }
+
+
 def _ejecutar_conteo_puntos(
     conn,
     *,
@@ -817,6 +951,11 @@ def _ejecutar_conteo_puntos(
     where_sql = _sql_filtros_capa_conteo(meta, alias, cve, params)
     meta_sql = metadata_poligono_sql("geom4326")
 
+    needs_types = bool(meta.get("conteo_campos") or meta.get("breakdown"))
+    tipos = table_column_types(conn, meta["tabla"]) if needs_types else {}
+    campos_extra = _conteo_campos_meta(meta, tipos) if meta.get("conteo_campos") else []
+    select_extra = f", {_sql_agregaciones(campos_extra, alias)}" if campos_extra else ""
+
     sql = f"""
         WITH poly AS (
             {poly_sql}
@@ -826,7 +965,7 @@ def _ejecutar_conteo_puntos(
               FROM poly
         ),
         agg AS (
-            SELECT COUNT(*)::bigint AS registros_intersectados
+            SELECT COUNT(*)::bigint AS registros_intersectados{select_extra}
               FROM {q_tbl} {alias}
              CROSS JOIN poly
              WHERE {where_sql}
@@ -854,11 +993,44 @@ def _ejecutar_conteo_puntos(
     n = int(row.get("registros_intersectados") or 0)
     etiqueta = meta["etiqueta"]
 
+    resumen_campos: List[Dict[str, Any]] = []
+    for col in campos_extra:
+        valor = row.get(col["columna"])
+        if valor is not None and hasattr(valor, "__float__"):
+            valor = float(valor)
+        resumen_campos.append(
+            {
+                "columna": col["columna"],
+                "etiqueta": col["etiqueta"],
+                "agregacion": col["agregacion"],
+                "valor": valor,
+            }
+        )
+
+    desglose: Optional[Dict[str, Any]] = None
+    if n > 0 and meta.get("breakdown"):
+        try:
+            desglose = _conteo_desglose(
+                conn,
+                meta=meta,
+                tipos=tipos,
+                poly_sql=poly_sql,
+                where_sql=where_sql,
+                params=params,
+                alias=alias,
+                total=n,
+            )
+        except Exception as exc:
+            logger.warning("Desglose análisis espacial (%s): %s", meta.get("id"), exc)
+
     detail: Dict[str, Any] = {"columns": [], "rows": [], "filas_truncadas": False}
+    personalizado = bool(meta.get("personalizado"))
+    family = meta.get("family")
     show_detail = bool(
         meta.get("detail_table")
         or meta["id"] == "clues"
         or meta.get("codigo_act")
+        or personalizado
     )
     if n > 0 and show_detail:
         try:
@@ -868,7 +1040,18 @@ def _ejecutar_conteo_puntos(
             where_detail = " AND ".join(where_parts)
             poly_cte = f"poly AS (\n            {poly_sql}\n        )"
             from_pt = f"{q_tbl} {detail_alias} CROSS JOIN poly"
-            if meta["id"] == "clues":
+            if meta.get("detail_columns_custom"):
+                detail = _list_generic_detail_rows(
+                    conn,
+                    meta=meta,
+                    detail_columns=meta["detail_columns_custom"],
+                    where_sql=where_detail,
+                    params=params,
+                    from_sql=from_pt,
+                    with_clause=poly_cte,
+                    alias=detail_alias,
+                )
+            elif meta["id"] == "clues" or (personalizado and family == "clues"):
                 detail = list_clues_detail_rows(
                     conn,
                     where_sql=where_detail,
@@ -876,10 +1059,10 @@ def _ejecutar_conteo_puntos(
                     from_sql=from_pt,
                     with_clause=poly_cte,
                 )
-            elif meta.get("codigo_act"):
+            elif meta.get("codigo_act") or (personalizado and family == "denue"):
                 detail = list_denue_detail_rows(
                     conn,
-                    codigo_act=meta["codigo_act"],
+                    codigo_act=meta.get("codigo_act") or [],
                     where_sql=where_detail,
                     params=params,
                     from_sql=from_pt,
@@ -923,6 +1106,8 @@ def _ejecutar_conteo_puntos(
                 "valor": n,
             }
         ],
+        "resumen_campos": resumen_campos,
+        "desglose": desglose,
         "columns": detail.get("columns") or [],
         "rows": detail.get("rows") or [],
         "filas_truncadas": bool(detail.get("filas_truncadas")),
@@ -944,8 +1129,12 @@ def detectar_capas_intersectantes(
     params = _with_mun_cve_param(params, cve)
 
     capas_map = capas_analisis()
-    denue_metas = [m for m in capas_map.values() if m.get("grupo") == "denue"]
-    other_metas = [m for m in capas_map.values() if m.get("grupo") != "denue"]
+    denue_metas = [
+        m for m in capas_map.values() if m.get("grupo") == "denue" and m.get("codigo_act")
+    ]
+    other_metas = [
+        m for m in capas_map.values() if not (m.get("grupo") == "denue" and m.get("codigo_act"))
+    ]
 
     cte_chunks = [
         f"""
@@ -994,9 +1183,25 @@ def detectar_capas_intersectantes(
         SELECT {", ".join(select_cols)}
     """
 
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        row = cur.fetchone() or {}
+    row: Dict[str, Any] = {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            row = cur.fetchone() or {}
+    except Exception as exc:  # noqa: BLE001
+        # Fallback: una capa mal definida no debe dejar el combo en «— Error —».
+        logger.warning(
+            "detectar_capas_intersectantes: WITH falló (%s); reintento por capa",
+            exc,
+        )
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return _detectar_capas_intersectantes_por_capa(
+            conn, poly_sql=poly_sql, params=params, cve=cve,
+            other_metas=other_metas, denue_metas=denue_metas,
+        )
 
     capas: List[Dict[str, Any]] = []
     orden_grupo = {"censales": 0, "denue": 1, "salud": 2, "tematicas": 3}
@@ -1022,6 +1227,87 @@ def detectar_capas_intersectantes(
     return capas
 
 
+def _detectar_capas_intersectantes_por_capa(
+    conn,
+    *,
+    poly_sql: str,
+    params: Dict[str, Any],
+    cve: Optional[str],
+    other_metas: Sequence[Mapping[str, Any]],
+    denue_metas: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Reintento capa a capa tras fallo del WITH agregado."""
+    capas: List[Dict[str, Any]] = []
+    orden_grupo = {"censales": 0, "denue": 1, "salud": 2, "tematicas": 3}
+
+    for meta in other_metas:
+        layer_params = dict(params)
+        sql = f"""
+            WITH poly AS ({poly_sql})
+            SELECT EXISTS ({_sql_exists_capa(meta, cve, layer_params)}) AS hit
+        """
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, layer_params)
+                hit_row = cur.fetchone() or {}
+            if hit_row.get("hit"):
+                capas.append(_capa_intersect_resumen(meta))
+        except Exception as layer_exc:  # noqa: BLE001
+            logger.warning(
+                "detectar_capas_intersectantes: omito capa %s (%s)",
+                meta.get("id"),
+                layer_exc,
+            )
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+
+    q_denue = qualified_geo(T_DENUE)
+    denue_intersect = " AND ".join(_sql_filtro_interseccion_poligono("pt", "the_geom"))
+    mun_denue = f" AND ({mun_where_sql('pt', with_cvegeo=False)})" if cve else ""
+    codigo_act_norm = "regexp_replace(TRIM(pt.codigo_act::text), '[^0-9]', '', 'g')"
+    denue_sql = f"""
+        WITH poly AS ({poly_sql})
+        SELECT COALESCE(
+            ARRAY(
+                SELECT DISTINCT {codigo_act_norm}
+                  FROM {q_denue} pt
+                 CROSS JOIN poly
+                 WHERE {denue_intersect}{mun_denue}
+                   AND pt.codigo_act IS NOT NULL
+                   AND {codigo_act_norm} <> ''
+            ),
+            ARRAY[]::text[]
+        ) AS codes
+    """
+    found_codes: set[str] = set()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(denue_sql, params)
+            denue_row = cur.fetchone() or {}
+        denue_codes_raw = denue_row.get("codes") or []
+        if isinstance(denue_codes_raw, str):
+            denue_codes_raw = [
+                p.strip() for p in denue_codes_raw.strip("{}").split(",") if p.strip()
+            ]
+        found_codes = {str(c).strip() for c in denue_codes_raw if str(c).strip()}
+    except Exception as denue_exc:  # noqa: BLE001
+        logger.warning("detectar_capas_intersectantes: DENUE falló (%s)", denue_exc)
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+    for meta in denue_metas:
+        codes = {str(int(c)) for c in meta.get("codigo_act", []) if str(c).strip().isdigit()}
+        if codes & found_codes:
+            capas.append(_capa_intersect_resumen(meta))
+
+    capas.sort(key=lambda c: (orden_grupo.get(c.get("grupo", ""), 9), c.get("etiqueta", "")))
+    return capas
+
+
 def _capa_intersect_resumen(meta: Mapping[str, Any]) -> Dict[str, Any]:
     return {
         "id": meta["id"],
@@ -1030,6 +1316,7 @@ def _capa_intersect_resumen(meta: Mapping[str, Any]) -> Dict[str, Any]:
         "descripcion": meta.get("descripcion", ""),
         "grupo": meta.get("grupo", "otros"),
         "modo": meta.get("modo", "agregacion"),
+        "personalizado": bool(meta.get("personalizado")),
     }
 
 

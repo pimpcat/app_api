@@ -24,9 +24,10 @@ def test_connection_key_for_ent_from_territory_resolver(mock_settings):
     ctx = MagicMock()
     ctx.connection_key = "amigo_17_mor"
     with patch("amigo.territory_resolver.TerritoryResolver") as Resolver:
-        Resolver.return_value.resolve.return_value = ctx
-        assert connection_key_for_ent("17") == "amigo_17_mor"
-        Resolver.return_value.resolve.assert_called_with(cve_ent="17")
+        Resolver.return_value.resolve_strict.return_value = ctx
+        with patch("amigo.instance_geo.get_instance_key", return_value=""):
+            assert connection_key_for_ent("17") == "amigo_17_mor"
+        Resolver.return_value.resolve_strict.assert_called_with(cve_ent="17")
 
 
 def test_connection_key_for_ent_without_ent_uses_jwt_not_default():
@@ -79,6 +80,12 @@ def test_load_bulk_rows_uses_instance_geo_db(mock_settings):
     captured: dict[str, str] = {}
 
     class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
         def execute(self, sql, params):
             captured["ent"] = params[0]
 

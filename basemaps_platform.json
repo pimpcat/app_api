@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "descripcion": "Mapas base nacionales de GroSIG (administrador de plataforma). Viajan con el pack; el Studio de cada implementación solo puede ocultarlos, renombrarlos, ordenarlos o hacerlos predeterminados. Mismo formato que un mapa personalizado (xyz, wmts, wms, tilejson).",
+  "basemaps": []
+}

@@ -874,8 +874,23 @@ def get_layer_admin_detail(layer_id: str) -> Dict[str, Any]:
         "spatial_analysis": _normalize_spatial_for_admin(entry),
         "tabular": _normalize_tabular_for_admin(entry),
         "lifecycle": lifecycle_public_payload(get_lifecycle(str(data.get("table") or ""))),
+        "vigencia_source_key": _layer_vigencia_source_key(
+            lid, str(data.get("table") or "")
+        ),
         **origin_payload(origin),
     }
+
+
+def _layer_vigencia_source_key(layer_id: str, table_name: str) -> str:
+    try:
+        from vigencia import store as vigencia_store
+
+        found = vigencia_store.find_source_for_consumer("layer", layer_id)
+        if not found and table_name:
+            found = vigencia_store.find_source_for_consumer("table", table_name)
+        return str((found or {}).get("source_key") or "")
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _normalize_tabular_for_admin(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -1272,11 +1287,24 @@ def create_layer_from_payload(payload: Dict[str, Any], user_id: int) -> Dict[str
     except Exception:
         lifecycle = None
 
+    vigencia_key = None
+    try:
+        from vigencia.service import sync_layer_consumers
+
+        vigencia_key = sync_layer_consumers(
+            layer_id=lid,
+            table_name=table_name,
+            source_key=str(payload.get("vigencia_source_key") or "").strip() or None,
+        )
+    except Exception as vig_exc:  # noqa: BLE001
+        logger.warning("SVTI sync capa (create) omitido: %s", vig_exc)
+
     return {
         "layer_id": lid,
         "warnings": warnings,
         "entry": entry,
         "lifecycle": lifecycle,
+        "vigencia_source_key": vigencia_key,
         **martin,
     }
 
@@ -1319,11 +1347,24 @@ def update_layer_from_payload(layer_id: str, payload: Dict[str, Any], user_id: i
     except Exception:
         lifecycle = None
 
+    vigencia_key = None
+    try:
+        from vigencia.service import sync_layer_consumers
+
+        vigencia_key = sync_layer_consumers(
+            layer_id=saved_id,
+            table_name=table_name,
+            source_key=str(payload.get("vigencia_source_key") or "").strip() or None,
+        )
+    except Exception as vig_exc:  # noqa: BLE001
+        logger.warning("SVTI sync capa (update) omitido: %s", vig_exc)
+
     return {
         "layer_id": saved_id,
         "warnings": warnings,
         "entry": entry,
         "lifecycle": lifecycle,
+        "vigencia_source_key": vigencia_key,
         **martin,
     }
 
@@ -1488,6 +1529,7 @@ AUDIT_ACTION_LABELS: Dict[str, str] = {
     "update_admin_user": "Actualizó usuario admin",
     "change_password": "Cambió su contraseña",
     "reset_password": "Restableció contraseña de usuario",
+    "update_basemaps": "Actualizó mapas base",
 }
 
 
@@ -1524,6 +1566,8 @@ def _audit_summary(action: str, layer_id: Optional[str], after_json: Optional[Di
         return str(label)
     if action in ("create_group", "update_group", "delete_group"):
         return str(after.get("label") or layer_id or "—")
+    if action == "update_basemaps":
+        return str(after.get("summary") or "Mapas base")
     if layer_id:
         return str(layer_id)
     return AUDIT_ACTION_LABELS.get(action, action)
@@ -1570,8 +1614,10 @@ def record_indexes_audit(user_id: int, table: str, result: Dict[str, Any]) -> No
 _INDICATOR_AUDIT_ACTIONS = (
     "create_indicator",
     "update_indicator",
+    "update_metadata",
     "delete_indicator",
     "replace_catalog",
+    "restore_catalog",
 )
 
 

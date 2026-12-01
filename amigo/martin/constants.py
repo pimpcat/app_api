@@ -127,13 +127,17 @@ GRO_TABLE_OVERRIDES: dict[str, dict] = {
         "maxzoom": 18,
         "clip_geom": True,
         "buffer": 32,
-        "max_feature_count": 3000,
+        # 3000 + filtro tipo_vial en MapLibre = red "mocha": el tile se llena de Calle
+        # y el tier (Carretera/…) casi no alcanza cupo. 15k alivia en zoom municipal.
+        "max_feature_count": 15000,
         "properties": {
             "gid": "int8",
             "tipo_vial": "string",
             "nombre": "string",
             "velocidad": "string",
             "cve_mun": "string",
+            "cve_ent": "string",
+            "cvegeo": "string",
         },
     },
     "c_denue": {

@@ -4,8 +4,11 @@ psycopg[binary]
 python-dotenv
 pandas
 openpyxl
-pyshp==2.3.1
-python-jose[cryptography]
+# Tabulados CPV 2010 (.xls). xlrd>=2 solo xlsx; 1.2.0 lee .xls legacy.
+xlrd==1.2.0
+# pyshp 3.0.0+ exige Python >=3.11; la imagen API es 3.10 → última 2.x.
+pyshp==2.4.2
+PyJWT==2.15.1
 bcrypt>=4.0,<5
 python-multipart>=0.0.9
 PyYAML>=6.0,<7

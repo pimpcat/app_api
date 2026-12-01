@@ -260,6 +260,18 @@ def _no_instance_payload(cve_ent: str, cve_mun: str = "") -> dict[str, Any]:
     }
 
 
+def _no_ent_payload(selected: Any = None) -> dict[str, Any]:
+    """Modo nacional sin entidad elegida aún: respuesta vacía, no error."""
+    return {
+        "ok": True,
+        "source": "AMIGO",
+        "amigo_status": "NO_ENT",
+        "cve_ent": None,
+        "context": None,
+        "selected": selected,
+    }
+
+
 def _load_ent_bundle(cve_ent: str) -> dict[str, Any]:
     if cve_ent in _cache_by_ent:
         return _cache_by_ent[cve_ent]
@@ -302,7 +314,10 @@ def build_explorador_amigo_response(
     cve_mun: Optional[str] = None,
     cve_ent: Optional[str] = None,
 ) -> dict[str, Any]:
-    ent = _norm_ent(cve_ent)
+    try:
+        ent = _norm_ent(cve_ent)
+    except LookupError:
+        return _no_ent_payload()
     cve = norm_cve_mun(cve_mun or "") if cve_mun else ""
     if cve and not is_mun_cve3(cve):
         cve = ""
@@ -339,7 +354,10 @@ def build_explorador_amigo_response(
 def build_explorador_amigo_all_response(
     cve_ent: Optional[str] = None,
 ) -> dict[str, Any]:
-    ent = _norm_ent(cve_ent)
+    try:
+        ent = _norm_ent(cve_ent)
+    except LookupError:
+        return _no_ent_payload({})
     try:
         bundle = _load_ent_bundle(ent)
     except AmigoConnectionError as exc:

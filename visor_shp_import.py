@@ -316,6 +316,116 @@ def resolve_shape_encoding(
     }
 
 
+_FFFD_UTF8 = b"\xef\xbf\xbd"
+# «ñ» → «Ã±», «Ñ» → «Ã‘», «á» → «Ã¡»: UTF-8 leído como Windows-1252 y vuelto a guardar en UTF-8.
+_DOUBLE_UTF8_RE = re.compile(rb"\xc3[\x82\x83](?:\xc2[\x80-\xbf]|\xe2\x80[\x98-\x9e])")
+_DOUBLE_TEXT_PATTERN = "\u00c3[\u0080-\u00bf\u2018-\u201e]"
+
+
+def inspect_dbf_damage(shp_path: Path) -> Dict[str, Any]:
+    """Detecta si el DBF **ya trae** caracteres perdidos (U+FFFD) o doble codificación.
+
+    Ningún charset lo repara: el archivo viene de una exportación mala, no del original.
+    """
+    dbf = shp_path.with_suffix(".dbf")
+    try:
+        raw = dbf.read_bytes() if dbf.is_file() else b""
+    except OSError:
+        raw = b""
+    header_len = int.from_bytes(raw[8:10], "little") if len(raw) > 32 else 0
+    body = raw[header_len:] if 32 <= header_len < len(raw) else raw
+    replacement = body.count(_FFFD_UTF8)
+    double = len(_DOUBLE_UTF8_RE.findall(body))
+    message = None
+    if replacement:
+        message = (
+            f"El archivo ya contiene {replacement} carácter(es) perdido(s) (�). "
+            "No se puede reparar al importar: use el shapefile original (p. ej. INEGI)."
+        )
+    elif double:
+        message = (
+            f"El archivo parece doblemente codificado ({double} casos tipo «Ã±»). "
+            "Use el shapefile original."
+        )
+    return {
+        "replacement_chars": replacement,
+        "double_encoded": double,
+        "damaged": bool(replacement or double),
+        "message": message,
+    }
+
+
+def table_text_quality(schema: str, table: str, *, sample_columns: int = 5) -> Dict[str, Any]:
+    """Cuenta registros con U+FFFD o doble codificación en columnas de texto de una tabla."""
+    from utils import quote_ident
+
+    with get_geo_db() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT column_name
+              FROM information_schema.columns
+             WHERE table_schema = %s AND table_name = %s
+               AND data_type IN ('character varying', 'text', 'character')
+             ORDER BY ordinal_position
+            """,
+            (schema, table),
+        )
+        cols = [str(r["column_name"]) for r in cur.fetchall() or []]
+        if not cols:
+            return {"text_columns": 0, "total": 0, "rows_replacement": 0, "rows_double": 0,
+                    "columns": [], "ok": True, "message": None}
+        concat = "concat_ws(' ', " + ", ".join(f"t.{quote_ident(c)}" for c in cols) + ")"
+        per_col = ", ".join(
+            f"count(*) FILTER (WHERE strpos(t.{quote_ident(c)}::text, chr(65533)) > 0) AS c{i}"
+            for i, c in enumerate(cols)
+        )
+        cur.execute("SET LOCAL statement_timeout = '60s'")
+        cur.execute(
+            f"""
+            SELECT count(*) AS total,
+                   count(*) FILTER (WHERE strpos({concat}, chr(65533)) > 0) AS rows_replacement,
+                   count(*) FILTER (WHERE {concat} ~ %(dbl)s) AS rows_double,
+                   {per_col}
+              FROM {quote_ident(schema)}.{quote_ident(table)} t
+            """,
+            {"dbl": _DOUBLE_TEXT_PATTERN},
+        )
+        row = cur.fetchone() or {}
+    affected = sorted(
+        ({"column": c, "rows": int(row.get(f"c{i}") or 0)} for i, c in enumerate(cols)),
+        key=lambda x: -x["rows"],
+    )
+    affected = [a for a in affected if a["rows"]][:sample_columns]
+    rep = int(row.get("rows_replacement") or 0)
+    dbl = int(row.get("rows_double") or 0)
+    message = None
+    if rep:
+        cols_txt = ", ".join(f"{a['column']} ({a['rows']})" for a in affected)
+        message = f"{rep} registro(s) con caracteres perdidos (�) en: {cols_txt}."
+    elif dbl:
+        message = f"{dbl} registro(s) con texto doblemente codificado (tipo «Ã±»)."
+    return {
+        "text_columns": len(cols),
+        "total": int(row.get("total") or 0),
+        "rows_replacement": rep,
+        "rows_double": dbl,
+        "columns": affected,
+        "ok": not (rep or dbl),
+        "message": message,
+    }
+
+
+def ogr_encoding_setup(
+    shp_path: Path, dbf_encoding: Optional[str] = None
+) -> Tuple[Dict[str, Any], Dict[str, str], List[str]]:
+    """(metadatos, variables de entorno, opciones -oo) para leer el DBF con el charset correcto."""
+    enc_meta = resolve_shape_encoding(shp_path, override=dbf_encoding)
+    enc = str(enc_meta["encoding"])
+    # GDAL prioriza .cpg; reescribirlo evita UTF-8 mentiroso de INEGI.
+    _write_shape_cpg(shp_path, enc)
+    return enc_meta, {"SHAPE_ENCODING": enc}, ["-oo", f"ENCODING={enc}"]
+
+
 def _write_shape_cpg(shp_path: Path, encoding: str) -> None:
     """Sobrescribe .cpg para que GDAL no ignore SHAPE_ENCODING por un CPG mentiroso."""
     cpg = shp_path.with_suffix(".cpg")
@@ -408,6 +518,17 @@ def _enrich_discover_item(item: Dict[str, Any], shp_path: Path) -> None:
     item["dbf_encoding_note"] = enc.get("note")
     item["dbf_encoding_warning"] = enc.get("warning")
     item["dbf_encoding_cpg"] = enc.get("cpg")
+    damage = inspect_dbf_damage(shp_path)
+    item["dbf_damage"] = damage
+    if damage["damaged"]:
+        item["dbf_encoding_warning"] = damage["message"]
+
+
+def _safe_text_quality(schema: str, table: str) -> Optional[Dict[str, Any]]:
+    try:
+        return table_text_quality(schema, table)
+    except Exception:
+        return None
 
 
 def build_shp_import_summary(rows: List[Dict[str, Any]], *, waited_ms: int = 0) -> Dict[str, Any]:
@@ -606,7 +727,7 @@ def import_shapefile_target(
             schema,
             database_url=geo_url,
             dbf_encoding=dbf_encoding,
-        )
+        ) or {}
 
     geometry = _geometry_type(schema, safe_name)
     columns = _list_columns(schema, safe_name)
@@ -623,6 +744,8 @@ def import_shapefile_target(
         "dbf_encoding": enc_meta.get("encoding"),
         "dbf_encoding_source": enc_meta.get("source"),
         "dbf_encoding_warning": enc_meta.get("warning"),
+        "dbf_damage": enc_meta.get("source_damage"),
+        "text_quality": _safe_text_quality(schema, safe_name),
     }
 
 
@@ -716,7 +839,7 @@ def import_shapefile_batch(
                     schema,
                     database_url=geo_url,
                     dbf_encoding=enc_override if isinstance(enc_override, str) else None,
-                )
+                ) or {}
                 geometry = _geometry_type(schema, safe_table)
                 columns = _list_columns(schema, safe_table)
                 count = _feature_count(schema, safe_table)
@@ -731,6 +854,8 @@ def import_shapefile_batch(
                         "dbf_encoding": enc_meta.get("encoding"),
                         "dbf_encoding_source": enc_meta.get("source"),
                         "dbf_encoding_warning": enc_meta.get("warning"),
+                        "dbf_damage": enc_meta.get("source_damage"),
+                        "text_quality": _safe_text_quality(schema, safe_table),
                     }
                 )
                 ok_count += 1
@@ -774,14 +899,13 @@ def _ogr2ogr_import(
     Devuelve metadatos del encoding aplicado.
     """
     nlt_val = (nlt or "PROMOTE_TO_MULTI").strip().upper() or "PROMOTE_TO_MULTI"
-    enc_meta = resolve_shape_encoding(shp_path, override=dbf_encoding)
-    enc = str(enc_meta["encoding"])
-    # GDAL prioriza .cpg; reescribirlo evita UTF-8 mentiroso de INEGI.
-    _write_shape_cpg(shp_path, enc)
+    damage = inspect_dbf_damage(shp_path)
+    enc_meta, enc_env, enc_oo = ogr_encoding_setup(shp_path, dbf_encoding)
+    enc_meta = {**enc_meta, "source_damage": damage}
     conn, env = _pg_connection_for_ogr(database_url=database_url)
     env = dict(env)
     # GDAL Shapefile: convierte atributos al charset del proceso (UTF-8 en PG).
-    env["SHAPE_ENCODING"] = enc
+    env.update(enc_env)
     qualified = f"{schema}.{table}"
     cmd = [
         "ogr2ogr",
@@ -803,8 +927,7 @@ def _ogr2ogr_import(
         "EPSG:3857",
         "-nln",
         qualified,
-        "-oo",
-        f"ENCODING={enc}",
+        *enc_oo,
         str(shp_path),
     ]
     proc = subprocess.run(

@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from auth.users import ADMIN_SCHEMA
 from column_resolver import clear_column_cache
+from config_io import list_stamped_backups
 from database import get_db
-from indicator_profiles import list_handlers, list_profiles
+from indicator_profiles import (
+    ProfileError,
+    build_from_catalog_indicator,
+    list_handlers,
+    list_profiles,
+)
 from indicators_catalog_loader import (
     indicators_catalog_path,
     load_indicators_catalog_raw,
@@ -25,15 +34,19 @@ from visor_catalog_admin_service import record_audit
 INDICATOR_AUDIT_ACTIONS = (
     "create_indicator",
     "update_indicator",
+    "update_metadata",
     "delete_indicator",
     "replace_catalog",
+    "restore_catalog",
 )
 
 INDICATOR_AUDIT_ACTION_LABELS: Dict[str, str] = {
     "create_indicator": "Creó indicador",
     "update_indicator": "Publicó cambios",
+    "update_metadata": "Editó ficha técnica",
     "delete_indicator": "Eliminó indicador",
     "replace_catalog": "Reemplazó catálogo",
+    "restore_catalog": "Restauró versión anterior",
 }
 
 _TABLE_MAP = {
@@ -74,7 +87,31 @@ def admin_meta() -> Dict[str, Any]:
 
 def get_admin_catalog() -> Dict[str, Any]:
     data = load_indicators_catalog_raw()
-    return {"ok": True, "catalog": data, "path": indicators_catalog_path()}
+    # Copia superficial de indicadores + vínculo SVTI desde BD (no mutar caché del JSON).
+    indicators_out = []
+    try:
+        from vigencia.store import map_source_keys_for_consumers
+
+        by_id = map_source_keys_for_consumers("indicator")
+    except Exception:  # noqa: BLE001
+        by_id = {}
+    for ind in data.get("indicators") or []:
+        if not isinstance(ind, dict):
+            continue
+        row = dict(ind)
+        iid = str(row.get("id") or "").strip()
+        if iid:
+            # BD es la fuente de verdad del vínculo.
+            row["vigencia_source_key"] = by_id.get(iid) or ""
+        indicators_out.append(row)
+    catalog = dict(data)
+    catalog["indicators"] = indicators_out
+    return {
+        "ok": True,
+        "catalog": catalog,
+        "path": indicators_catalog_path(),
+        "core_links": publication_core_links(),
+    }
 
 
 def list_table_columns(table_key: str) -> Dict[str, Any]:
@@ -126,6 +163,9 @@ def _indicator_audit_summary(
     action: str, indicator_id: Optional[str], after_json: Optional[Dict[str, Any]]
 ) -> str:
     after = after_json if isinstance(after_json, dict) else {}
+    if action == "restore_catalog":
+        when = after.get("restored_from_at") or after.get("restored_from") or ""
+        return f"Versión del {when}" if when else "Versión anterior"
     if action == "replace_catalog":
         n = after.get("indicators_count")
         return f"Catálogo completo ({n} indicadores)" if n is not None else "Catálogo completo"
@@ -201,6 +241,98 @@ def upsert_indicator(
         except Exception as exc:
             result["core_error"] = str(exc)[:400]
             result["ok_core"] = False
+    # SVTI: vincular indicador a fuente si el entry trae vigencia_source_key
+    try:
+        from vigencia.service import sync_indicator_consumer
+
+        vkey = sync_indicator_consumer(
+            indicator_id=iid,
+            source_key=str(entry.get("vigencia_source_key") or "").strip() or None,
+        )
+        if vkey:
+            result["vigencia_source_key"] = vkey
+            if entry.get("vigencia_source_key") != vkey:
+                entry["vigencia_source_key"] = vkey
+                for i, ind in enumerate(catalog.get("indicators") or []):
+                    if ind.get("id") == iid:
+                        catalog["indicators"][i] = entry
+                        break
+                save_indicators_catalog(catalog)
+    except Exception as vig_exc:  # noqa: BLE001
+        result["vigencia_warning"] = str(vig_exc)[:200]
+    return result
+
+
+METADATA_TEXT_KEYS = (
+    "periodicidad",
+    "unidad_medida",
+    "fuente",
+    "nota_general",
+    "fecha_inicial",
+    "fecha_final",
+    "ultima_actualizacion",
+)
+_METADATA_MAX_LEN = 4000
+_METADATA_MAX_NOTAS = 30
+
+
+def _clean_meta_text(value: Any, key: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"'{key}' debe ser texto")
+    text = value.strip()
+    if len(text) > _METADATA_MAX_LEN:
+        raise ValueError(f"'{key}' es demasiado largo (máx. {_METADATA_MAX_LEN} caracteres)")
+    return text
+
+
+def update_indicator_metadata(
+    indicator_id: str, patch: Dict[str, Any], *, user_id: Optional[int] = None
+) -> Dict[str, Any]:
+    """Actualiza solo los textos de la ficha técnica (panel Metadatos del Atlas)."""
+    if not isinstance(patch, dict):
+        raise ValueError("Metadatos inválidos")
+    iid = (indicator_id or "").strip()
+    catalog = json.loads(json.dumps(load_indicators_catalog_raw()))
+    indicators = catalog.get("indicators") or []
+    idx = next((i for i, ind in enumerate(indicators) if ind.get("id") == iid), None)
+    if idx is None:
+        raise LookupError(f"Indicador no encontrado: {iid}")
+    before_entry = indicators[idx]
+    entry = json.loads(json.dumps(before_entry))
+    md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    for key in METADATA_TEXT_KEYS:
+        if key in patch:
+            md[key] = _clean_meta_text(patch[key], key)
+    if "notas" in patch:
+        raw = patch["notas"]
+        if not isinstance(raw, list) or len(raw) > _METADATA_MAX_NOTAS:
+            raise ValueError(f"'notas' debe ser una lista (máx. {_METADATA_MAX_NOTAS})")
+        notas = []
+        for n in raw:
+            if not isinstance(n, dict):
+                raise ValueError("Cada nota debe tener periodo y texto")
+            texto = _clean_meta_text(n.get("texto"), "nota")
+            if texto:
+                notas.append({"periodo": _clean_meta_text(n.get("periodo"), "periodo"), "texto": texto})
+        md["notas"] = notas
+        md.pop("notes", None)
+    entry["metadata"] = md
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    indicators[idx] = entry
+    catalog["indicators"] = indicators
+    result = save_indicators_catalog(catalog)
+    result["indicator_id"] = iid
+    result["metadata"] = md
+    if user_id is not None:
+        record_audit(
+            int(user_id),
+            "update_metadata",
+            iid,
+            _indicator_audit_snapshot(before_entry),
+            _indicator_audit_snapshot(entry),
+        )
     return result
 
 
@@ -313,3 +445,245 @@ def list_indicators_audit(
             }
         )
     return {"total": total, "limit": lim, "offset": off, "entries": entries}
+
+
+# --- Vista previa de borrador (sin publicar) ---
+
+
+def preview_draft_indicator(
+    entry: Dict[str, Any],
+    cve_mun: Optional[str] = None,
+    nom_mun: Optional[str] = None,
+    *,
+    cve_ent: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Datos para dibujar un indicador en borrador, igual que lo haría el Atlas."""
+    from indicators_service import (
+        IndicatorError,
+        _meta_from_catalog,
+        _sel,
+        _try_amigo_municipal_ranking,
+    )
+
+    if not isinstance(entry, dict):
+        raise ValueError("Borrador inválido")
+    catalog = load_indicators_catalog_raw()
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    iid = str(entry["id"]).strip()
+    cve, nom = _sel(cve_mun, nom_mun)
+
+    # Indicadores ya cableados a AMIGO leen sus datos de CORE (la gráfica sale del borrador).
+    published = any(
+        isinstance(ind, dict) and ind.get("id") == iid
+        for ind in catalog.get("indicators") or []
+    )
+    data: Optional[Dict[str, Any]] = None
+    if published:
+        data = _try_amigo_municipal_ranking(iid, cve, nom, cve_ent=cve_ent)
+    if data is None:
+        try:
+            data = build_from_catalog_indicator(entry, cve, nom)
+        except ProfileError as exc:
+            raise IndicatorError(exc.code, exc.message, status=exc.status) from exc
+    if not isinstance(data, dict):
+        raise IndicatorError("QUERY_FAILED", "Respuesta de perfil inválida.")
+    out = {**data}
+    for k, v in _meta_from_catalog(entry).items():
+        out.setdefault(k, v)
+    out.setdefault("ok", True)
+    if cve_ent:
+        out.setdefault("cve_ent", cve_ent)
+    out["data_summary"] = payload_data_summary(out)
+    return out
+
+
+_ROW_KEYS = (
+    "top5",
+    "bottom5",
+    "states",
+    "rows",
+    "middle",
+    "nacional",
+    "estatal",
+    "municipio",
+    "entidad",
+)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def payload_data_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Cuenta filas y valores numéricos presentes en un payload de indicador."""
+    rows = 0
+    values = 0
+
+    def _count(row: Any) -> None:
+        nonlocal rows, values
+        if not isinstance(row, dict):
+            return
+        nums = sum(1 for v in row.values() if _is_number(v))
+        if nums:
+            rows += 1
+            values += nums
+
+    for key in _ROW_KEYS:
+        val = payload.get(key)
+        if isinstance(val, list):
+            for row in val:
+                _count(row)
+        else:
+            _count(val)
+    return {"rows": rows, "values": values, "has_data": values > 0}
+
+
+# --- Estado por indicador (lista del Studio) ---
+
+
+def _publication_core_key(ind: Dict[str, Any], amigo: Dict[str, Any]) -> Optional[str]:
+    """Indicador CORE de una vista: enlace explícito o, si no, el molde que usa Refresh."""
+    explicit = str(ind.get("core_indicator_key") or amigo.get("core_clave") or "").strip()
+    if explicit:
+        return explicit
+    try:
+        from amigo.mold_maps import MOLD_TO_VALOR
+    except Exception:  # noqa: BLE001 — informativo; sin AMIGO no hay enlace
+        return None
+    base = str(ind.get("id") or "").removesuffix("__nacional")
+    return str((MOLD_TO_VALOR.get(base) or {}).get("core_clave") or "").strip() or None
+
+
+def publication_core_links() -> Dict[str, str]:
+    """id de vista → clave CORE, sin consultar datos (para insignias inmediatas)."""
+    out: Dict[str, str] = {}
+    for ind in (load_indicators_catalog_raw().get("indicators") or []):
+        if not isinstance(ind, dict) or not ind.get("id"):
+            continue
+        amigo = ind.get("amigo") if isinstance(ind.get("amigo"), dict) else {}
+        key = _publication_core_key(ind, amigo)
+        if key:
+            out[str(ind["id"])] = key
+    return out
+
+
+def indicators_status(
+    cve_mun: str = "001", *, cve_ent: Optional[str] = None
+) -> Dict[str, Any]:
+    """Para cada indicador: visible, enlazado a CORE y si hay datos para dibujarlo."""
+    from indicators_service import IndicatorError, build_indicator_payload
+
+    catalog = load_indicators_catalog_raw()
+    out: List[Dict[str, Any]] = []
+    for ind in catalog.get("indicators") or []:
+        if not isinstance(ind, dict) or not ind.get("id"):
+            continue
+        iid = str(ind["id"])
+        amigo = ind.get("amigo") if isinstance(ind.get("amigo"), dict) else {}
+        core_key = _publication_core_key(ind, amigo)
+        item: Dict[str, Any] = {
+            "id": iid,
+            "enabled": ind.get("enabled") is not False,
+            "core_key": core_key,
+            "linked": bool(core_key),
+            "has_data": False,
+            "rows": 0,
+            "error": None,
+        }
+        try:
+            payload = build_indicator_payload(
+                iid, cve_mun, None, cve_ent=cve_ent, allow_disabled=True
+            )
+            summary = payload_data_summary(payload)
+            item["has_data"] = summary["has_data"]
+            item["rows"] = summary["rows"]
+        except (IndicatorError, ProfileError) as exc:
+            item["error"] = str(getattr(exc, "message", exc))[:300]
+        except Exception as exc:  # noqa: BLE001 — el estado nunca debe tumbar la lista
+            item["error"] = str(exc)[:300]
+        out.append(item)
+    return {"ok": True, "indicators": out}
+
+
+# --- Versiones anteriores del catálogo ---
+
+_STAMP_NAME_RE = re.compile(r"\.bak\.(\d{8}T\d{6}Z)$")
+
+
+def _stamp_to_iso(stamp: str) -> Optional[str]:
+    try:
+        dt = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return dt.isoformat()
+
+
+def _stamp_label(stamp: str) -> str:
+    try:
+        dt = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ")
+    except ValueError:
+        return stamp
+    return dt.strftime("%d/%m/%Y %H:%M UTC")
+
+
+def list_catalog_versions() -> Dict[str, Any]:
+    """Copias automáticas del catálogo (se crean en cada publicación), más recientes primero."""
+    path = Path(indicators_catalog_path())
+    current = load_indicators_catalog_raw()
+    current_ids = {
+        ind.get("id") for ind in current.get("indicators") or [] if isinstance(ind, dict)
+    }
+    versions: List[Dict[str, Any]] = []
+    for bak in reversed(list_stamped_backups(path)):
+        m = _STAMP_NAME_RE.search(bak.name)
+        if not m:
+            continue
+        item: Dict[str, Any] = {
+            "name": bak.name,
+            "created_at": _stamp_to_iso(m.group(1)),
+            "indicators_count": None,
+            "added": [],
+            "removed": [],
+            "valid": False,
+        }
+        try:
+            data = json.loads(bak.read_text(encoding="utf-8"))
+            inds = data.get("indicators") if isinstance(data, dict) else None
+            if isinstance(inds, list):
+                ids = {i.get("id") for i in inds if isinstance(i, dict)}
+                item["indicators_count"] = len(inds)
+                item["removed"] = sorted(x for x in current_ids - ids if x)
+                item["added"] = sorted(x for x in ids - current_ids if x)
+                item["valid"] = True
+        except (OSError, ValueError):
+            pass
+        versions.append(item)
+    return {"ok": True, "versions": versions}
+
+
+def restore_catalog_version(
+    name: str, *, user_id: Optional[int] = None
+) -> Dict[str, Any]:
+    """Vuelve a una copia anterior; la versión actual queda a su vez respaldada."""
+    target_name = (name or "").strip()
+    path = Path(indicators_catalog_path())
+    match = next(
+        (b for b in list_stamped_backups(path) if b.name == target_name), None
+    )
+    if match is None or not _STAMP_NAME_RE.search(match.name):
+        raise ValueError("Versión no encontrada")
+    data = json.loads(match.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("La versión elegida no es un catálogo válido")
+    before_snap = _catalog_audit_snapshot(load_indicators_catalog_raw())
+    result = save_indicators_catalog(data)
+    stamp = _STAMP_NAME_RE.search(match.name).group(1)
+    after_snap = {
+        **_catalog_audit_snapshot(data),
+        "restored_from": match.name,
+        "restored_from_at": _stamp_label(stamp),
+    }
+    if user_id is not None:
+        record_audit(int(user_id), "restore_catalog", None, before_snap, after_snap)
+    result["restored_from"] = match.name
+    return result

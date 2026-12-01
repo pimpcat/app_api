@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -35,6 +36,7 @@ from visor_shp_import import (
     _list_columns,
     _ogr2ogr_import,
     _table_exists,
+    table_text_quality,
 )
 
 logger = logging.getLogger(__name__)
@@ -691,6 +693,18 @@ def _diff_report(target: str, staging: str) -> Dict[str, Any]:
     null_warns = _critical_null_warnings(STAGING_SCHEMA, staging, key)
     warnings.extend(null_warns)
 
+    try:
+        text_quality = table_text_quality(STAGING_SCHEMA, staging)
+    except Exception as exc:
+        logger.warning("Calidad de texto staging %s: %s", staging, exc)
+        text_quality = None
+    text_ok = not text_quality or text_quality.get("ok", True)
+    if not text_ok:
+        warnings.append(
+            f"Acentos/Ñ dañados en staging: {text_quality.get('message')} "
+            "Vuelva a subir el archivo original eligiendo la codificación correcta (INEGI: Windows-1252)."
+        )
+
     # GIST en producción (info/warn)
     gist_ok = _has_gist_index(GEO_SCHEMA, target)
     if not gist_ok:
@@ -718,7 +732,7 @@ def _diff_report(target: str, staging: str) -> Dict[str, Any]:
         level = "warn"
         label = "Optimización recomendada"
         geom_check = True
-    elif dup_count > 0 or null_warns or (geom_family_ok and not cols_ok):
+    elif dup_count > 0 or null_warns or not text_ok or (geom_family_ok and not cols_ok):
         level = "warn"
         label = "Revisar advertencias"
         geom_check = True
@@ -779,6 +793,14 @@ def _diff_report(target: str, staging: str) -> Dict[str, Any]:
             "detail": null_warns[0] if null_warns else "OK",
         },
         {
+            "id": "text_encoding",
+            "label": "Texto / codificación (acentos, Ñ)",
+            "status": "ok" if text_ok else "warn",
+            "detail": (
+                "OK" if text_ok else str(text_quality.get("message") or "Caracteres dañados")
+            ) if text_quality else "no evaluado",
+        },
+        {
             "id": "gist",
             "label": "Índice GIST (prod)",
             "status": "ok" if gist_ok else "warn",
@@ -821,6 +843,7 @@ def _diff_report(target: str, staging: str) -> Dict[str, Any]:
         "srid_production": prod_srid,
         "srid_staging": stg_srid,
         "duplicate_keys": dup_count,
+        "text_quality": text_quality,
         "key_diff": key_stats,
         "warnings": warnings,
         "infos": infos,
@@ -997,7 +1020,10 @@ def _run_job_pipeline_inner(
                     "dbf_encoding": dbf_encoding,
                     "dbf_encoding_applied": enc_meta.get("encoding"),
                     "dbf_encoding_source": enc_meta.get("source"),
-                    "dbf_encoding_warning": enc_meta.get("warning"),
+                    "dbf_encoding_warning": (
+                        (enc_meta.get("source_damage") or {}).get("message")
+                        or enc_meta.get("warning")
+                    ),
                 },
             ),
         )
@@ -1106,11 +1132,14 @@ def create_job_from_upload(
     return out
 
 
-def apply_job(job_id: str, *, user_id: Optional[int] = None, user: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    import time
-
+def apply_job(
+    job_id: str,
+    *,
+    user_id: Optional[int] = None,
+    user: Optional[Dict[str, Any]] = None,
+    temporality: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     from data_refresh.session_ent import assert_refresh_write_scope
-    from data_refresh.versions import register_version, version_backup_name
 
     jid = assert_job_id(job_id)
     job = get_job(jid)
@@ -1125,7 +1154,50 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None, user: Optional[Dict
 
     assert_refresh_write_scope(user=user, job=job)
 
+    # Misma instancia que el pipeline (threads del watcher no heredan ContextVar)
+    with _job_instance_scope(job):
+        return _apply_job_inner(
+            jid=jid,
+            job=job,
+            user_id=user_id,
+            user=user,
+            temporality=temporality,
+        )
+
+
+def _apply_job_inner(
+    *,
+    jid: str,
+    job: Dict[str, Any],
+    user_id: Optional[int],
+    user: Optional[Dict[str, Any]],
+    temporality: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    import time
+
+    from data_refresh.versions import register_version, version_backup_name
+
     target = assert_table_name(job["target_table"])
+    vigencia_payload = None
+    vigencia_source = None
+    try:
+        from vigencia.flags import vigencia_enabled
+
+        if vigencia_enabled():
+            from vigencia.service import (
+                resolve_temporality_requirement,
+                validate_temporality_payload,
+            )
+
+            vigencia_source = resolve_temporality_requirement(target_table=target)
+            if vigencia_source:
+                vigencia_payload = validate_temporality_payload(
+                    temporality, source=vigencia_source
+                )
+    except ValueError:
+        raise
+    except Exception as vig_exc:  # noqa: BLE001 — no bloquear apply si SVTI no está
+        logger.warning("SVTI pre-check omitido: %s", vig_exc)
     stg = (job.get("staging_table") or staging_table_name(jid)).strip()
     if not _table_exists(STAGING_SCHEMA, stg):
         raise ValueError(
@@ -1153,21 +1225,22 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None, user: Optional[Dict
                     f'ALTER TABLE "{STAGING_SCHEMA}"."{stg}" SET SCHEMA "{GEO_SCHEMA}"'
                 )
                 cur.execute(f'ALTER TABLE "{GEO_SCHEMA}"."{stg}" RENAME TO "{target}"')
-                indexes_ok, indexes_note = _ensure_spatial_index(cur, GEO_SCHEMA, target)
-                try:
-                    _clone_useful_indexes(cur, GEO_SCHEMA, bak, target)
-                    indexes_ok = True
-                    indexes_note = "Índice espacial y clones útiles desde backup"
-                except Exception as idx_exc:
-                    indexes_note = f"Índice espacial OK; clones parciales: {str(idx_exc)[:120]}"
+                spatial_ok, spatial_note = _ensure_spatial_index(cur, GEO_SCHEMA, target)
+                cloned = _clone_useful_indexes(cur, GEO_SCHEMA, bak, target, tag=jid)
+                indexes_ok = spatial_ok and not cloned["errors"]
+                indexes_note = (
+                    f"{spatial_note}; desde la versión anterior: {len(cloned['created'])} recreados, "
+                    f"{len(cloned['skipped'])} ya existían, {len(cloned['errors'])} con error"
+                )
                 cur.execute(f'ANALYZE "{GEO_SCHEMA}"."{target}"')
                 # Retener versión (no DROP): renombrar bak → nombre estable
                 cur.execute(f'DROP TABLE IF EXISTS "{GEO_SCHEMA}"."{ver_name}" CASCADE')
                 cur.execute(f'ALTER TABLE "{GEO_SCHEMA}"."{bak}" RENAME TO "{ver_name}"')
             conn.commit()
 
+        version_row = None
         try:
-            register_version(
+            version_row = register_version(
                 table_name=target,
                 backup_table=ver_name,
                 job_id=jid,
@@ -1176,6 +1249,40 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None, user: Optional[Dict
             )
         except Exception as ver_exc:
             logger.warning("No se registró versión %s: %s", ver_name, ver_exc)
+
+        version_id = None
+        if version_row and version_row.get("id") is not None:
+            try:
+                version_id = int(version_row["id"])
+            except (TypeError, ValueError):
+                version_id = None
+
+        if vigencia_payload and vigencia_source:
+            try:
+                from vigencia.service import apply_temporality_after_refresh
+
+                apply_temporality_after_refresh(
+                    source_key=str(vigencia_source["source_key"]),
+                    temporality=vigencia_payload,
+                    refresh_version_id=version_id,
+                    user_id=user_id,
+                )
+            except Exception as vig_exc:  # noqa: BLE001
+                logger.warning("SVTI post-apply omitido: %s", vig_exc)
+
+        try:
+            cat_idx = _ensure_catalog_indexes(target)
+            n_err = len(cat_idx.get("errors") or [])
+            indexes_note += (
+                f"; por configuración del visor: {len(cat_idx.get('created') or [])} creados, "
+                f"{len(cat_idx.get('skipped') or [])} ya existían, {n_err} con error"
+            )
+            if n_err:
+                indexes_ok = False
+        except Exception as cat_exc:  # noqa: BLE001 — el swap ya quedó aplicado
+            logger.warning("Índices por catálogo (%s): %s", target, cat_exc)
+            indexes_ok = False
+            indexes_note += f"; índices por configuración no verificados: {str(cat_exc)[:120]}"
 
         final_count = _feature_count(GEO_SCHEMA, target)
         elapsed = round(time.monotonic() - t0, 1)
@@ -1187,9 +1294,12 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None, user: Optional[Dict
         report["applied"] = True
         report["final_count"] = final_count
         report["martin"] = martin
+        report["version_id"] = version_id
+        report["backup_table"] = ver_name
         report["apply_summary"] = {
             "table_replaced": True,
             "backup_table": ver_name,
+            "version_id": version_id,
             "indexes_ok": indexes_ok,
             "indexes_note": indexes_note,
             "analyzed": True,
@@ -1198,10 +1308,16 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None, user: Optional[Dict
             "elapsed_seconds": elapsed,
             "checks": [
                 {"ok": True, "label": "Tabla reemplazada"},
-                {"ok": True, "label": f"Versión retenida: {ver_name}"},
+                {
+                    "ok": bool(version_id),
+                    "label": (
+                        f"Versión retenida: {ver_name}"
+                        + (f" (id={version_id})" if version_id else " — no registrada en catálogo")
+                    ),
+                },
                 {
                     "ok": indexes_ok,
-                    "label": "Índices" + (" preservados/recreados" if indexes_ok else " (revisar)"),
+                    "label": "Índices: " + indexes_note,
                 },
                 {"ok": True, "label": "Estadísticas actualizadas (ANALYZE)"},
                 {
@@ -1282,6 +1398,18 @@ def apply_job(job_id: str, *, user_id: Optional[int] = None, user: Optional[Dict
 
 def _ensure_spatial_index(cur, schema: str, table: str) -> Tuple[bool, str]:
     idx = f"{table}_the_geom_gix"[:63]
+    cur.execute(
+        """
+        SELECT indexname FROM pg_indexes
+         WHERE schemaname = %s AND tablename = %s
+           AND indexdef ILIKE '%%USING gist%%' AND indexdef ILIKE '%%the_geom%%'
+         LIMIT 1
+        """,
+        (schema, table),
+    )
+    row = cur.fetchone()
+    if row:
+        return True, f"GIST {row.get('indexname')}"
     try:
         cur.execute(
             f"""
@@ -1295,37 +1423,111 @@ def _ensure_spatial_index(cur, schema: str, table: str) -> Tuple[bool, str]:
         return False, str(exc)[:160]
 
 
-def _clone_useful_indexes(cur, schema: str, source_table: str, dest_table: str) -> None:
-    """Recrea índices no-PK del backup sobre la tabla nueva (mejores nombres)."""
+_INDEXDEF_RE = re.compile(
+    r"^CREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?\S+\s+ON\s+(?:ONLY\s+)?\S+\s+(USING\s.+)$",
+    re.I | re.S,
+)
+
+
+def _index_signature(defn: str) -> Optional[Tuple[str, str]]:
+    """(método, columnas/expresión normalizadas) para detectar índices equivalentes."""
+    m = _INDEXDEF_RE.match((defn or "").strip())
+    if not m:
+        return None
+    tail = re.sub(r"\s+", " ", m.group(2)).strip().lower()
+    return (("unique " if m.group(1) else "") + tail.split(" ", 2)[1], tail)
+
+
+def _clone_useful_indexes(
+    cur, schema: str, source_table: str, dest_table: str, *, tag: str = ""
+) -> Dict[str, List[str]]:
+    """Recrea sobre ``dest_table`` los índices no-PK de ``source_table``.
+
+    pg_indexes devuelve ``ON geo.tabla``: el ON se reconstruye completo. Los índices
+    de la tabla origen se renombran con sufijo para liberar el nombre original, de
+    modo que la tabla activa conserve nombres estables entre reemplazos. Cada índice
+    va en SAVEPOINT: un fallo no aborta el swap.
+    """
+    out: Dict[str, List[str]] = {"created": [], "skipped": [], "errors": []}
     cur.execute(
-        """
-        SELECT indexname, indexdef
-          FROM pg_indexes
-         WHERE schemaname = %s AND tablename = %s
-        """,
+        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = %s AND tablename = %s",
+        (schema, dest_table),
+    )
+    dest_sigs = {
+        sig for sig in (_index_signature(str(r.get("indexdef") or "")) for r in cur.fetchall() or []) if sig
+    }
+    cur.execute(
+        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = %s AND tablename = %s ORDER BY indexname",
         (schema, source_table),
     )
     rows = cur.fetchall() or []
+    suffix = re.sub(r"[^a-z0-9]", "", (tag or "").lower())[:8] or "old"
     for row in rows:
         name = str(row.get("indexname") or "")
         defn = str(row.get("indexdef") or "")
-        if not defn or " UNIQUE " in defn.upper() and "CONSTRAINT" in defn.upper():
+        if not name or not defn or name.endswith("_pkey") or name.endswith("_pkey1"):
             continue
-        if name.endswith("_pkey") or name.endswith("_pkey1"):
+        m = _INDEXDEF_RE.match(defn.strip())
+        sig = _index_signature(defn)
+        if not m or not sig:
+            out["errors"].append(f"{name}: definición no reconocida")
             continue
-        # Sustituir nombre de tabla backup → destino
-        new_def = defn.replace(f'"{source_table}"', f'"{dest_table}"')
-        new_def = new_def.replace(f" {source_table} ", f" {dest_table} ")
-        # Evitar chocar con índice ya creado
+        if sig in dest_sigs:
+            out["skipped"].append(name)
+            continue
         new_name = name.replace(source_table, dest_table)
         if new_name == name:
-            new_name = f"{dest_table}_{name}"[-63:]
-        new_def = new_def.replace(f'INDEX "{name}"', f'INDEX IF NOT EXISTS "{new_name}"', 1)
-        new_def = new_def.replace(f"INDEX {name} ", f'INDEX IF NOT EXISTS "{new_name}" ', 1)
+            # Duplicados de reemplazos anteriores: c_denue_idx_c_denue_x → idx_c_denue_x
+            dup_prefix = f"{dest_table}_idx_"
+            if name.startswith(dup_prefix):
+                new_name = name[len(dest_table) + 1 :]
+        new_name = new_name[:63]
+        unique = "UNIQUE " if m.group(1) else ""
+        stmt = (
+            f'CREATE {unique}INDEX IF NOT EXISTS "{new_name}" '
+            f'ON "{schema}"."{dest_table}" {m.group(2)}'
+        )
+        cur.execute("SAVEPOINT dr_clone_idx")
         try:
-            cur.execute(new_def)
-        except Exception:
+            cur.execute(
+                "SELECT 1 FROM pg_indexes WHERE schemaname = %s AND indexname = %s",
+                (schema, new_name),
+            )
+            if cur.fetchone():
+                old_alias = f"{new_name[:52]}_v{suffix}"[:63]
+                cur.execute(f'ALTER INDEX "{schema}"."{new_name}" RENAME TO "{old_alias}"')
+            cur.execute(stmt)
+            cur.execute("RELEASE SAVEPOINT dr_clone_idx")
+            dest_sigs.add(sig)
+            out["created"].append(new_name)
+        except Exception as exc:  # noqa: BLE001 — se reporta al admin
+            cur.execute("ROLLBACK TO SAVEPOINT dr_clone_idx")
+            out["errors"].append(f"{name}: {str(exc)[:120]}")
+    return out
+
+
+def _ensure_catalog_indexes(target: str) -> Dict[str, Any]:
+    """Índices que la configuración del visor pide para ``target`` (fuera del swap)."""
+    from visor_catalog_loader import load_visor_catalog_raw
+    from visor_table_indexes import apply_table_indexes, suggest_indexes
+
+    layers = (load_visor_catalog_raw().get("layers") or {}).values()
+    items: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for entry in layers:
+        if not isinstance(entry, dict):
             continue
+        table = str((entry.get("data") or {}).get("table") or "").strip().lower()
+        if table != target.lower():
+            continue
+        for item in suggest_indexes(target, entry):
+            key = (item["column"].lower(), item["method"])
+            if key not in seen:
+                seen.add(key)
+                items.append(item)
+    if not items:
+        return {"created": [], "skipped": [], "errors": [], "layers": 0}
+    return apply_table_indexes(target, items, only_missing=True)
 
 
 def cancel_job(job_id: str) -> Dict[str, Any]:

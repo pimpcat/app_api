@@ -88,7 +88,7 @@ from spatial_analysis_export import build_spatial_analysis_xlsx, spatial_export_
 
 router = APIRouter()
 
-INEGI_WMTS_LAYER = "MapaBaseTopograficov61_sinsombreado"
+INEGI_WMTS_LAYER = "MapaBaseTopograficov61_sinsombreado_gris"
 
 
 def _martin_catalog_layer_ids(catalog: Any) -> List[str]:
@@ -248,13 +248,60 @@ def _health_detail_payload() -> Dict[str, Any]:
     except Exception as exc:
         payload["ok"] = False
         payload["database_error"] = str(exc).split("\n", 1)[0]
+    # Bandeja AMIGO (Supabase): opcional, no toca PostGIS operativo.
+    try:
+        from amigo_inbox.health import inbox_health_payload
+
+        payload["amigo_inbox"] = inbox_health_payload()
+        inbox = payload["amigo_inbox"]
+        if inbox.get("enabled") and inbox.get("ok") is False:
+            # No tumba el health global de BD/Martin; solo marca el subbloque.
+            payload["amigo_inbox_warning"] = True
+    except Exception as inbox_exc:  # noqa: BLE001
+        payload["amigo_inbox"] = {
+            "enabled": False,
+            "ok": False,
+            "error": "probe_exception",
+            "detail": str(inbox_exc).split("\n", 1)[0][:240],
+        }
+    # SVTI vigencia: opt-in; por defecto apagado (no sondea nada).
+    try:
+        from vigencia.flags import vigencia_enabled, vigencia_health_enabled
+
+        if not vigencia_enabled() or not vigencia_health_enabled():
+            payload["vigencia"] = {
+                "enabled": False,
+                "skipped": True,
+                "ok": True,
+                "hint": (
+                    "SVTI apagado. VIGENCIA_ENABLED=true y "
+                    "VIGENCIA_HEALTH_ENABLED=true para sondear."
+                ),
+            }
+        else:
+            from vigencia.schema import ensure_schema
+            from vigencia import service
+
+            ensure_schema()
+            payload["vigencia"] = {
+                "enabled": True,
+                "ok": True,
+                "summary": service.summary(user_id=None),
+            }
+    except Exception as vig_exc:  # noqa: BLE001
+        payload["vigencia"] = {
+            "enabled": False,
+            "ok": False,
+            "error": "probe_exception",
+            "detail": str(vig_exc).split("\n", 1)[0][:240],
+        }
     return payload
 
 
 @router.get("/api/admin/health")
 @router.get("/admin/health")
 def health_admin(_user: Dict[str, Any] = Depends(require_admin_user)):
-    """Health detallado (BD, samples, Martin). Requiere JWT admin."""
+    """Health detallado (BD, samples, Martin, bandeja AMIGO opcional). Requiere JWT admin."""
     return _health_detail_payload()
 
 

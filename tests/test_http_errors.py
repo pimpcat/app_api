@@ -63,6 +63,6 @@ def test_env_flag_logic(monkeypatch):
 
 
 def test_forbidden_role_is_403():
-    """Documenta el contrato: FORBIDDEN_ROLE → 403 (no 401). Sin importar jose."""
+    """Documenta el contrato: FORBIDDEN_ROLE → 403 (no 401). Sin importar PyJWT."""
     text = (APP_API / "auth" / "deps.py").read_text(encoding="utf-8")
-    assert 'status = 403 if reason == "FORBIDDEN_ROLE" else 401' in text
+    assert 'if reason == "FORBIDDEN_ROLE":\n        status = 403' in text

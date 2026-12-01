@@ -75,6 +75,29 @@ def data_refresh_targets(_user: Dict[str, Any] = Depends(require_admin_user)):
         raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
+@router.get("/targets/{table}/dictionary")
+def data_refresh_target_dictionary(
+    table: str,
+    format: str = "json",
+    _user: Dict[str, Any] = Depends(require_admin_user),
+):
+    from data_refresh.dictionary import build_target_dictionary, build_target_dictionary_xlsx
+
+    try:
+        if format == "xlsx":
+            filename, blob = build_target_dictionary_xlsx(table)
+            return Response(
+                content=blob,
+                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        return build_target_dictionary(table)
+    except ValueError as exc:
+        raise _http_exc(exc) from exc
+    except Exception as exc:
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
+
+
 @router.get("/jobs")
 def data_refresh_jobs_list(
     limit: int = 20, _user: Dict[str, Any] = Depends(require_admin_user)
@@ -124,9 +147,65 @@ def data_refresh_derived_refresh(
 def data_refresh_versions_list(
     table_name: Optional[str] = None,
     limit: int = 50,
+    sync: bool = True,
+    prune: bool = True,
     _user: Dict[str, Any] = Depends(require_admin_user),
 ):
-    return {"ok": True, "versions": list_versions(table_name=table_name, limit=limit)}
+    from data_refresh.versions import sync_orphan_spatial_versions
+
+    sync_meta = None
+    if sync:
+        try:
+            sync_meta = sync_orphan_spatial_versions(prune=prune)
+        except Exception as exc:  # noqa: BLE001
+            sync_meta = {"ok": False, "error": str(exc)[:300]}
+    return {
+        "ok": True,
+        "versions": list_versions(
+            table_name=table_name, limit=limit, sync_orphans=False
+        ),
+        "sync": sync_meta,
+    }
+
+
+@router.post("/versions/sync")
+def data_refresh_versions_sync(
+    prune: bool = True,
+    _user: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Rescata backups geo y aplica retención (máx. 3 por tabla)."""
+    from data_refresh.versions import sync_orphan_spatial_versions
+
+    try:
+        meta = sync_orphan_spatial_versions(prune=prune)
+        return {
+            "ok": bool(meta.get("ok", True)),
+            "sync": meta,
+            "versions": list_versions(limit=50, sync_orphans=False),
+        }
+    except Exception as exc:
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
+
+
+@router.post("/versions/prune")
+def data_refresh_versions_prune(_user: Dict[str, Any] = Depends(require_admin_user)):
+    """Depura catálogo + geo: máx. 3 por tabla y DROP de __dr_ver_ no catalogados."""
+    from data_refresh.versions import (
+        prune_all_versions,
+        prune_uncataloged_geo_backups,
+    )
+
+    try:
+        pruned = prune_all_versions()
+        uncat = prune_uncataloged_geo_backups()
+        return {
+            "ok": True,
+            "prune": pruned,
+            "prune_uncataloged": uncat,
+            "versions": list_versions(limit=50, sync_orphans=False),
+        }
+    except Exception as exc:
+        raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
 @router.get("/versions/{version_id}")
@@ -207,12 +286,31 @@ def data_refresh_job_normalize_geometry(
         raise http_500(error="DATA_REFRESH_FAILED", log_exc=exc) from exc
 
 
+class ApplyTemporalityBody(BaseModel):
+    """Metadatos temporales exigidos cuando el destino tiene fuente SVTI."""
+
+    edition_label: Optional[str] = None
+    reference_period_label: Optional[str] = None
+    publication_date: Optional[str] = None
+    source_url: Optional[str] = None
+    temporal_notes: Optional[str] = None
+    reference_period_start: Optional[str] = None
+    reference_period_end: Optional[str] = None
+    periodo: Optional[str] = None
+    edition: Optional[str] = None
+
+
 @router.post("/jobs/{job_id}/apply")
 def data_refresh_job_apply(
-    job_id: str, user: Dict[str, Any] = Depends(require_admin_user)
+    job_id: str,
+    body: ApplyTemporalityBody = ApplyTemporalityBody(),
+    user: Dict[str, Any] = Depends(require_admin_user),
 ):
     try:
-        job = apply_job(job_id, user_id=_user_id(user), user=user)
+        temporality = body.model_dump(exclude_none=True) or None
+        job = apply_job(
+            job_id, user_id=_user_id(user), user=user, temporality=temporality
+        )
         return {"ok": True, "job": job}
     except ValueError as exc:
         job = None
@@ -461,10 +559,15 @@ async def data_refresh_resumen_upload(
 
 @router.post("/indicators/jobs/{job_id}/apply")
 def indicator_job_apply(
-    job_id: str, user: Dict[str, Any] = Depends(require_admin_user)
+    job_id: str,
+    body: ApplyTemporalityBody = ApplyTemporalityBody(),
+    user: Dict[str, Any] = Depends(require_admin_user),
 ):
     try:
-        job = apply_indicator_job(job_id, user_id=_user_id(user), user=user)
+        temporality = body.model_dump(exclude_none=True) or None
+        job = apply_indicator_job(
+            job_id, user_id=_user_id(user), user=user, temporality=temporality
+        )
         return {"ok": True, "job": job}
     except ValueError as exc:
         job = None
