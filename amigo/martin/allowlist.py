@@ -12,6 +12,7 @@ from amigo.martin.constants import (
     CORE_PHYSICAL_TABLES,
     EXCLUDE_TABLES,
     GEOGRAPHY_LAYER_TO_TABLE,
+    INV_TILE_RESOURCES,
     MARTIN_TABLES_BY_KEY,
 )
 
@@ -129,6 +130,8 @@ def collect_allowlist() -> Tuple[Set[str], Set[str]]:
 
     gro |= tables_from_geography_catalog()
     gro |= tables_from_explorer_catalog()
+    # INV MVT: vistas derivadas (c_inv_point / c_inv_polygon), no geo.c_inv crudo.
+    gro |= {_norm_table(x) for x in INV_TILE_RESOURCES}
 
     for t in tables_from_martin_tables_constant():
         if t in EXCLUDE_TABLES:

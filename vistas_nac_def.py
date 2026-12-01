@@ -32,12 +32,28 @@ def _build_nac_def(
     ranking_size: int = 5,
 ) -> Dict[str, Any]:
     if kind == "nac":
-        nat_key = "naci_24"
-        mun_col = "por_naci_2024_redo"
-        por_ent_alias = "por_naci24"
-        nat_col_cands = ("naci_24", "NACI_24", "naci24", "NACI24")
-        por_ent_col_cands = ("por_naci24", "POR_NACI24", "por_naci_24", "POR_NACI_24")
+        nat_key = "naci"
+        mun_col = "por_naci_mun"
+        por_ent_alias = "por_naci_ent"
+        nat_col_cands = (
+            "naci",
+            "NACI",
+            "naci_24",
+            "NACI_24",
+            "naci24",
+            "NACI24",
+        )
+        por_ent_col_cands = (
+            "por_naci_ent",
+            "POR_NACI_ENT",
+            "por_naci24",
+            "POR_NACI24",
+            "por_naci_24",
+            "POR_NACI_24",
+        )
         mun_col_cands = (
+            "por_naci_mun",
+            "POR_NACI_MUN",
             "porc_naci_2024_redo",
             "PORC_NACI_2024_REDO",
             "por_naci_2024_redo",
@@ -47,10 +63,12 @@ def _build_nac_def(
         )
     else:
         nat_key = "defu"
-        mun_col = "por_def_2024_redo"
+        mun_col = "por_def_mun"
         por_ent_alias = "por_def_ent"
         nat_col_cands = ("defu", "DEFU", "def_u", "DEF_U")
         por_ent_col_cands = (
+            "por_def_ent",
+            "POR_DEF_ENT",
             "defu_por",
             "DEFU_POR",
             "por_def_24",
@@ -63,6 +81,8 @@ def _build_nac_def(
             "POR_DEF_2024",
         )
         mun_col_cands = (
+            "por_def_mun",
+            "POR_DEF_MUN",
             "por_def_2024_redo",
             "POR_DEF_2024_REDO",
             "porc_def_2024_redo",

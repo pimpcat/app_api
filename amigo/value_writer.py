@@ -193,6 +193,7 @@ def write_valor_from_staging_rows(
     cve_ent: Optional[str] = None,
     connection_key: Optional[str] = None,
     carga_id: Optional[int] = None,
+    periodo_override: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Molde municipal: cve_mun / nom_mun + métricas.
@@ -256,13 +257,15 @@ def write_valor_from_staging_rows(
                     if val is None or val == "":
                         skipped += 1
                         continue
+                    # Periodo fijo del mold_map gana; override solo si el mapa dejó vacío.
+                    per = (periodo or periodo_override or "").strip()
                     action = _upsert_one(
                         cur,
                         metrica_clave=mclave,
                         nivel=nivel,
                         cve_ent=te,
                         cve_mun=tm,
-                        periodo=periodo,
+                        periodo=per,
                         valor=val,
                         carga_id=carga_id,
                     )
@@ -277,7 +280,7 @@ def write_valor_from_staging_rows(
                                 "nivel": nivel,
                                 "cve_ent": te,
                                 "cve_mun": tm,
-                                "periodo": periodo,
+                                "periodo": per,
                                 "valor": val,
                                 "action": action,
                             }
@@ -293,6 +296,7 @@ def write_valor_from_staging_rows(
         "cve_ent": ent,
         "connection_key": ck,
         "metrics": [m[1] for m in metric_map],
+        "periodo_override": (periodo_override or "").strip() or None,
         "rows_in": len(staging_rows),
         "upserts_updated": updated,
         "upserts_inserted": inserted,
@@ -310,6 +314,7 @@ def write_valor_from_nacional_staging_rows(
     cve_ent: Optional[str] = None,
     connection_key: Optional[str] = None,
     carga_id: Optional[int] = None,
+    periodo_override: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Molde nacional: ent / nom_ent + métricas (barras 32 entidades).
@@ -380,13 +385,15 @@ def write_valor_from_nacional_staging_rows(
                     if val is None or val == "":
                         skipped += 1
                         continue
+                    # Periodo fijo del mold_map gana; override solo si el mapa dejó vacío.
+                    per = (periodo or periodo_override or "").strip()
                     action = _upsert_one(
                         cur,
                         metrica_clave=mclave,
                         nivel=nivel,
                         cve_ent=te,
                         cve_mun=None,
-                        periodo=periodo,
+                        periodo=per,
                         valor=val,
                         carga_id=carga_id,
                     )
@@ -401,7 +408,7 @@ def write_valor_from_nacional_staging_rows(
                                 "nivel": nivel,
                                 "cve_ent": te,
                                 "cve_mun": None,
-                                "periodo": periodo,
+                                "periodo": per,
                                 "valor": val,
                                 "action": action,
                             }

@@ -55,6 +55,9 @@ GEOGRAPHY_LAYER_TO_TABLE: dict[str, str] = {
 # Tablas narrativas / no-MVT en Fase A
 EXCLUDE_TABLES: frozenset[str] = frozenset({"c_contexto"})
 
+# Vistas derivadas INV (fuente geo.c_inv; no existen como geo.<mismo_nombre>).
+INV_TILE_RESOURCES: frozenset[str] = frozenset({"c_inv_point", "c_inv_polygon"})
+
 def _mvt_string_props(*names: str) -> dict[str, str]:
     """Tipos Martin para columnas MVT (filtros cliente + identify)."""
     out: dict[str, str] = {}
@@ -122,6 +125,53 @@ def gro_table_mvt_properties(table: str) -> dict[str, str] | None:
 
 # Overrides densos (paridad martin.yaml histórico)
 GRO_TABLE_OVERRIDES: dict[str, dict] = {
+    "c_inv_point": {
+        "minzoom": 14,
+        "maxzoom": 18,
+        "clip_geom": True,
+        "buffer": 32,
+        "max_feature_count": 2000,
+        "properties": _mvt_string_props(
+            "gid",
+            "cvegeo",
+            "cve_ent",
+            "cve_mun",
+            "ambito",
+            "cve_mza",
+            "pobtot",
+            "pobfem",
+            "pobmas",
+            "pob0_14",
+            "p15a29a",
+            "p30a59a",
+            "p_60ymas",
+            "p_cd_t",
+            "graproes",
+            "graproes_f",
+            "graproes_m",
+            "vivtot",
+            "vivpar",
+            "tvipahab",
+            "vivnohab",
+        ),
+    },
+    "c_inv_polygon": {
+        "minzoom": 14,
+        "maxzoom": 18,
+        "clip_geom": True,
+        "buffer": 48,
+        "max_feature_count": 1500,
+        "properties": _mvt_string_props(
+            "gid",
+            "cvegeo",
+            "cve_ent",
+            "cve_mun",
+            "ambito",
+            "cve_mza",
+            "alumpub_c",
+            "recucall_c",
+        ),
+    },
     "c_rnc": {
         "minzoom": 7,
         "maxzoom": 18,

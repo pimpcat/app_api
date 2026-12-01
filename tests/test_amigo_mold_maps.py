@@ -81,32 +81,33 @@ def test_resolve_metric_aliases_nacimientos():
     from amigo.mold_maps import mold_spec_for_template, resolve_metric_clave
 
     spec = mold_spec_for_template("socio_nacimientos")
-    assert resolve_metric_clave("por_naci_2024_redo", spec) == (
-        "por_naci_2024_redo",
-        "2024",
-    )
-    assert resolve_metric_clave("porc_naci_2024_redo", spec) == (
-        "por_naci_2024_redo",
-        "2024",
-    )
-    assert resolve_metric_clave("por_naci_2024", spec) == (
-        "por_naci_2024_redo",
-        "2024",
-    )
-    assert resolve_metric_clave("por_naci_24", spec) == ("por_naci24", "2024")
+    assert resolve_metric_clave("por_naci_mun", spec) == ("por_naci_mun", "")
+    assert resolve_metric_clave("por_naci_2024_redo", spec) == ("por_naci_mun", "")
+    assert resolve_metric_clave("porc_naci_2024_redo", spec) == ("por_naci_mun", "")
+    assert resolve_metric_clave("por_naci_2024", spec) == ("por_naci_mun", "")
+    assert resolve_metric_clave("naci", spec) == ("naci", "")
+    assert resolve_metric_clave("naci_24", spec) == ("naci", "")
+    assert resolve_metric_clave("por_naci_ent", spec) == ("por_naci_ent", "")
+    assert resolve_metric_clave("por_naci_24", spec) == ("por_naci_ent", "")
 
 
 def test_resolve_metric_aliases_defunciones_and_escolaridad():
     from amigo.mold_maps import mold_spec_for_template, resolve_metric_clave
 
     defu = mold_spec_for_template("socio_defunciones")
-    assert resolve_metric_clave("defu_por", defu) == ("por_def_ent", "2024")
-    assert resolve_metric_clave("por_def24", defu) == ("por_def_ent", "2024")
+    assert resolve_metric_clave("defu", defu) == ("defu", "")
+    assert resolve_metric_clave("por_def_mun", defu) == ("por_def_mun", "")
+    assert resolve_metric_clave("por_def_2024_redo", defu) == ("por_def_mun", "")
+    assert resolve_metric_clave("porc_def_2024_redo", defu) == ("por_def_mun", "")
+    assert resolve_metric_clave("defu_por", defu) == ("por_def_ent", "")
+    assert resolve_metric_clave("por_def24", defu) == ("por_def_ent", "")
+    assert resolve_metric_clave("por_def_ent", defu) == ("por_def_ent", "")
 
     esc = mold_spec_for_template("socio_escolaridad__nacional")
     assert esc["scope"] == "nacional"
-    assert resolve_metric_clave("graproes", esc) == ("graproes", "2020")
-    assert resolve_metric_clave("GRAPROES", esc) == ("graproes", "2020")
+    # Periodo vacío: writer usa periodo_override (año CPV latest).
+    assert resolve_metric_clave("graproes", esc) == ("graproes", "")
+    assert resolve_metric_clave("GRAPROES", esc) == ("graproes", "")
 
 
 def test_escolaridad_core_clave():

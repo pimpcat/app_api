@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
@@ -18,7 +19,7 @@ from inegi_watcher.deliver import (
     last_deliver_payload,
     load_deliver_report,
 )
-from inegi_watcher.package_export import build_package_xlsx, ensure_package_xlsx
+from inegi_watcher.package_export import build_package_xlsx
 from inegi_watcher.package_progress import (
     last_package_payload,
     read_package_progress,
@@ -43,8 +44,8 @@ def _source_dep(
         default=None,
         description=(
             "Fuente: marco_geoestadistico | colonias_dcah | localidades_ageeml | denue | "
-            "agua_saneamiento | residuos_solidos | clues | red_nacional_caminos "
-            "(default: marco)"
+            "agua_saneamiento | residuos_solidos | clues | red_nacional_caminos | "
+            "indicadores_* (default: marco)"
         ),
     ),
 ) -> str:
@@ -329,6 +330,12 @@ def inegi_watcher_download(
                 from inegi_watcher.clues_fetch import download_clues_xlsx
 
                 return download_clues_xlsx(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_unidades_medicas":
+                from inegi_watcher.indicator_unidades_medicas_fetch import (
+                    download_um_clues_xlsx,
+                )
+
+                return download_um_clues_xlsx(force=bool(body.force))
             if pipeline_kind(source_id) == "rnc":
                 from inegi_watcher.rnc_fetch import download_rnc_via_generic
 
@@ -350,6 +357,26 @@ def inegi_watcher_download(
                 from inegi_watcher.indicator_edad_mediana_fetch import download_cpv_latest
 
                 return download_cpv_latest(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_nacimientos":
+                from inegi_watcher.indicator_nacimientos_fetch import download_enr_latest
+
+                return download_enr_latest(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_defunciones":
+                from inegi_watcher.indicator_defunciones_fetch import download_edr_latest
+
+                return download_edr_latest(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_escolaridad":
+                from inegi_watcher.indicator_escolaridad_fetch import (
+                    download_cpv_escolaridad_pair,
+                )
+
+                return download_cpv_escolaridad_pair(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_analfabetismo":
+                from inegi_watcher.indicator_analfabetismo_fetch import (
+                    download_cpv_analfabetismo_bundle,
+                )
+
+                return download_cpv_analfabetismo_bundle(force=bool(body.force))
             return download_state_zip(
                 upc=body.upc,
                 dry_run=bool(body.dry_run),
@@ -503,6 +530,69 @@ def inegi_watcher_inventory(
                     "message": (
                         "Indicador Edad mediana: sin inventario SHP. "
                         "Descargue CPV latest (hoja 04) y arme el molde."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_nacimientos":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Nacimientos: sin inventario SHP. "
+                        "Descargue microdatos ENR (DBF) y arme moldes municipal+nacional."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_defunciones":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Defunciones: sin inventario SHP. "
+                        "Descargue microdatos EDR (DBF) y arme moldes municipal+nacional."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_unidades_medicas":
+                from inegi_watcher.indicator_unidades_medicas_fetch import (
+                    latest_um_clues_xlsx_path,
+                )
+
+                path = latest_um_clues_xlsx_path()
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Unidades médicas: XLSX CLUES → conteo INS ADM "
+                        "(IMSS…SSA) → molde socio_unidades_medicas. "
+                        + (
+                            f"XLSX listo: {path.name}"
+                            if path
+                            else "Sin XLSX en staging; descargue el catálogo DGIS."
+                        )
+                    ),
+                    "xlsx_path": str(path) if path else None,
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_escolaridad":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Escolaridad: sin inventario SHP. "
+                        "Descargue tabulado Educación (EUM hoja 14) + ITER entidad "
+                        "y arme moldes municipal+nacional."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_analfabetismo":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Analfabetismo: sin inventario SHP. "
+                        "Descargue Educación entidad+EUM (hoja 04) + prev alfabetismo "
+                        "estatal y arme moldes municipal+nacional."
                     ),
                     "source_id": source_id,
                 }
@@ -727,6 +817,36 @@ def _dispatch_package(body: PackageBody) -> Dict[str, Any]:
         )
 
         return package_indicator_edad_mediana(force=bool(body.force))
+    if kind == "indicator_nacimientos":
+        from inegi_watcher.indicator_nacimientos_adapt import (
+            package_indicator_nacimientos,
+        )
+
+        return package_indicator_nacimientos(force=bool(body.force))
+    if kind == "indicator_defunciones":
+        from inegi_watcher.indicator_defunciones_adapt import (
+            package_indicator_defunciones,
+        )
+
+        return package_indicator_defunciones(force=bool(body.force))
+    if kind == "indicator_unidades_medicas":
+        from inegi_watcher.indicator_unidades_medicas_adapt import (
+            package_indicator_unidades_medicas,
+        )
+
+        return package_indicator_unidades_medicas(force=bool(body.force))
+    if kind == "indicator_escolaridad":
+        from inegi_watcher.indicator_escolaridad_adapt import (
+            package_indicator_escolaridad,
+        )
+
+        return package_indicator_escolaridad(force=bool(body.force))
+    if kind == "indicator_analfabetismo":
+        from inegi_watcher.indicator_analfabetismo_adapt import (
+            package_indicator_analfabetismo,
+        )
+
+        return package_indicator_analfabetismo(force=bool(body.force))
     return package_visor_for_bandeja(
         upc=body.upc, zip_path=body.zip_path, force=bool(body.force)
     )
@@ -838,6 +958,10 @@ def inegi_watcher_package_xlsx(
         default=False,
         description="Regenerar XLSX aunque exista caché en staging/exports",
     ),
+    mold: str = Query(
+        default="municipal",
+        description="Indicadores ENR: municipal|nacional (cuál molde XLSX descargar)",
+    ),
     source_id: str = Depends(_source_dep),
     _user: Dict[str, Any] = Depends(require_admin_user),
 ):
@@ -847,13 +971,19 @@ def inegi_watcher_package_xlsx(
     """
     try:
         with source_context(source_id):
-            path = ensure_package_xlsx(package_id=package_id, force=bool(force))
+            meta = build_package_xlsx(
+                package_id=package_id, force=bool(force), mold=mold
+            )
+            path = Path(str(meta["xlsx_path"]))
+            if not path.is_file():
+                raise ValueError(f"EXPORT_XLSX_MISSING:{path}")
+            download_name = str(meta.get("source_mold") or "").strip() or path.name
             return FileResponse(
                 path,
                 media_type=(
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 ),
-                filename=path.name,
+                filename=download_name,
             )
     except ValueError as exc:
         msg = str(exc)
@@ -878,13 +1008,16 @@ def inegi_watcher_package_xlsx(
 def inegi_watcher_package_xlsx_build(
     package_id: Optional[str] = Query(default=None),
     force: bool = Query(default=False),
+    mold: str = Query(default="municipal"),
     source_id: str = Depends(_source_dep),
     _user: Dict[str, Any] = Depends(require_admin_user),
 ):
     """Genera/regenera el XLSX sin descargarlo (JSON de metadatos)."""
     try:
         with source_context(source_id):
-            return build_package_xlsx(package_id=package_id, force=bool(force))
+            return build_package_xlsx(
+                package_id=package_id, force=bool(force), mold=mold
+            )
     except ValueError as exc:
         msg = str(exc)
         code = 404 if "NOT_FOUND" in msg or "MISSING_PACKAGE" in msg else 400
@@ -978,6 +1111,61 @@ def inegi_watcher_deliver(
                     cleanup=False,
                     user=user,
                 )
+            if pipeline_kind(source_id) == "indicator_nacimientos":
+                from inegi_watcher.indicator_nacimientos_deliver import (
+                    deliver_indicator_nacimientos,
+                )
+
+                return deliver_indicator_nacimientos(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_unidades_medicas":
+                from inegi_watcher.indicator_unidades_medicas_deliver import (
+                    deliver_indicator_unidades_medicas,
+                )
+
+                return deliver_indicator_unidades_medicas(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_escolaridad":
+                from inegi_watcher.indicator_escolaridad_deliver import (
+                    deliver_indicator_escolaridad,
+                )
+
+                return deliver_indicator_escolaridad(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_analfabetismo":
+                from inegi_watcher.indicator_analfabetismo_deliver import (
+                    deliver_indicator_analfabetismo,
+                )
+
+                return deliver_indicator_analfabetismo(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_defunciones":
+                from inegi_watcher.indicator_defunciones_deliver import (
+                    deliver_indicator_defunciones,
+                )
+
+                return deliver_indicator_defunciones(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
             return deliver_local_package(
                 package_id=body.package_id,
                 package_dir=body.package_dir,
@@ -1038,6 +1226,44 @@ def inegi_watcher_pipeline(
         raise http_error(400, str(exc), error="PIPELINE_ERROR") from exc
     except Exception as exc:
         raise http_error(500, str(exc), error="INEGI_WATCHER_PIPELINE") from exc
+
+
+@router.get("/api/admin/inegi-watcher/runs")
+def inegi_watcher_runs_list(
+    limit: int = Query(default=20, ge=1, le=40),
+    source_id: str = Depends(_source_dep),
+    _user: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Historial reciente de corridas (pipe / up_to_date / error) de la fuente."""
+    try:
+        with source_context(source_id):
+            from inegi_watcher.run_history import list_runs
+
+            return list_runs(source_id=source_id, limit=limit)
+    except Exception as exc:
+        raise http_error(500, str(exc), error="INEGI_WATCHER_RUNS") from exc
+
+
+@router.get("/api/admin/inegi-watcher/runs/{run_id}")
+def inegi_watcher_runs_get(
+    run_id: str,
+    source_id: str = Depends(_source_dep),
+    _user: Dict[str, Any] = Depends(require_admin_user),
+):
+    try:
+        with source_context(source_id):
+            from inegi_watcher.run_history import get_run
+
+            run = get_run(run_id, source_id=source_id)
+            if not run:
+                raise http_error(
+                    404, f"Run no encontrado: {run_id}", error="RUN_NOT_FOUND"
+                )
+            return {"ok": True, "source_id": source_id, "run": run}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise http_error(500, str(exc), error="INEGI_WATCHER_RUN") from exc
 
 
 @router.get("/api/admin/inegi-watcher/schedule")

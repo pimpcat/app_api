@@ -88,9 +88,6 @@ from spatial_analysis_export import build_spatial_analysis_xlsx, spatial_export_
 
 router = APIRouter()
 
-INEGI_WMTS_LAYER = "MapaBaseTopograficov61_sinsombreado_gris"
-
-
 def _martin_catalog_layer_ids(catalog: Any) -> List[str]:
     """IDs de capas en catálogo Martin (dict legacy o lista con campo id)."""
     ids: List[str] = []
@@ -109,27 +106,6 @@ def _martin_catalog_layer_ids(catalog: Any) -> List[str]:
 
 def _martin_catalog_has_layer(catalog: Any, layer_id: str) -> bool:
     return layer_id in _martin_catalog_layer_ids(catalog)
-INEGI_WMTS_UPSTREAM = (
-    "https://gaiamapas.inegi.org.mx/mdmCache/service/wmts"
-    "?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0"
-    f"&LAYER={INEGI_WMTS_LAYER}"
-    "&STYLE=default&FORMAT=image/jpeg&TILEMATRIXSET=EPSG:3857"
-)
-
-
-def _fetch_inegi_wmts_tile(z: int, x: int, y: int) -> bytes:
-    url = f"{INEGI_WMTS_UPSTREAM}&TILEMATRIX=EPSG:900913:{z}&TILEROW={y}&TILECOL={x}"
-    req = urllib.request.Request(url, headers={"User-Agent": "AtlasGro/2.0 (tile-proxy)"})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = resp.read()
-    except urllib.error.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"INEGI_HTTP_{exc.code}") from exc
-    except urllib.error.URLError as exc:
-        raise HTTPException(status_code=502, detail="INEGI_UNREACHABLE") from exc
-    if not data or data[:2] != b"\xff\xd8":
-        raise HTTPException(status_code=502, detail="INEGI_INVALID_TILE")
-    return data
 
 
 def _sel_params(cve_mun: Optional[str], nom_mun: Optional[str]):
@@ -308,17 +284,21 @@ def health_admin(_user: Dict[str, Any] = Depends(require_admin_user)):
 @router.get("/inegi/wmts/tile")
 @router.get("/api/inegi/wmts/tile")
 @router.get("/api/inegi_wmts_tile.php")
-def inegi_wmts_tile(
+async def inegi_wmts_tile(
     z: int = Query(..., ge=0, le=22),
     x: int = Query(..., ge=0),
     y: int = Query(..., ge=0),
 ):
-    """Proxy de teselas WMTS INEGI (evita bloqueo CORS en el navegador)."""
-    data = _fetch_inegi_wmts_tile(z, x, y)
+    """Proxy WMTS INEGI: async + caché; no bloquea el event loop del worker."""
+    import asyncio
+
+    from inegi_wmts_proxy import get_inegi_wmts_tile
+
+    data, cache_control = await asyncio.to_thread(get_inegi_wmts_tile, z, x, y)
     return Response(
         content=data,
         media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=7200"},
+        headers={"Cache-Control": cache_control},
     )
 
 

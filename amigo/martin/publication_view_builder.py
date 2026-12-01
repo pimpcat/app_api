@@ -16,7 +16,11 @@ from amigo.martin.attribute_contract import (
     split_critical_optional,
     _geo_schema,
 )
-from amigo.martin.constants import CORE_SOURCE_PHYSICAL, CORE_TABLE_OVERRIDES
+from amigo.martin.constants import (
+    CORE_SOURCE_PHYSICAL,
+    CORE_TABLE_OVERRIDES,
+    INV_TILE_RESOURCES,
+)
 from amigo.martin.settings import admin_connect_kwargs, martin_db_user, publication_schema
 
 logger = logging.getLogger("amigo.martin.publication_view_builder")
@@ -436,6 +440,9 @@ def rebuild_all_publication_views(
         ensure_publication_schema(conn)
         conn.commit()
         for rid in gro_list:
+            # INV: vistas con geometría derivada (ST_PointOnSurface); ver inv_tile_publication.
+            if rid in INV_TILE_RESOURCES:
+                continue
             try:
                 spec = build_publication_view_spec(
                     conn,

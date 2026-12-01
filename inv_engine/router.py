@@ -64,6 +64,7 @@ def inv_bbox(
     xmax: float = Query(...),
     ymax: float = Query(...),
     mode: str = Query("point"),
+    limit: int | None = Query(None, ge=100, le=12000),
 ):
     try:
         return query_inv_bbox(
@@ -74,6 +75,7 @@ def inv_bbox(
             xmax=xmax,
             ymax=ymax,
             mode=mode,
+            limit=limit,
         )
     except ValueError as exc:
         code = str(exc)

@@ -221,17 +221,33 @@ def run_full_pipeline(
                 logger.exception("run_full_pipeline failed")
                 try:
                     with source_context(sid):
-                        write_pipeline_progress(
-                            {
-                                "status": "error",
-                                "phase": "error",
-                                "progress": 100,
-                                "label": f"Pipe falló: {exc}"[:400],
-                                "error": str(exc)[:800],
-                                "trigger": trigger,
-                                "source_id": sid,
-                            }
-                        )
+                        err_payload = {
+                            "status": "error",
+                            "phase": "error",
+                            "progress": 100,
+                            "label": f"Pipe falló: {exc}"[:400],
+                            "error": str(exc)[:800],
+                            "trigger": trigger,
+                            "source_id": sid,
+                        }
+                        write_pipeline_progress(err_payload)
+                        try:
+                            from inegi_watcher.run_history import append_run
+
+                            append_run(
+                                {
+                                    "ok": False,
+                                    "status": "error",
+                                    "trigger": trigger,
+                                    "pipeline_kind": pipeline_kind(sid),
+                                    "message": err_payload["label"],
+                                    "error": str(exc)[:800],
+                                    "finished_at": _utc_now_iso(),
+                                },
+                                source_id=sid,
+                            )
+                        except Exception:  # noqa: BLE001
+                            logger.exception("run_history error append failed")
                 except Exception:  # noqa: BLE001
                     logger.exception("no se pudo escribir error de pipeline")
 
@@ -318,6 +334,12 @@ def run_full_pipeline(
         profile = load_profile()
         profile["last_pipeline"] = summary
         save_profile(profile)
+        try:
+            from inegi_watcher.run_history import append_run
+
+            append_run({**summary, "pipeline_kind": kind}, source_id=sid)
+        except Exception:  # noqa: BLE001
+            logger.exception("run_history up_to_date append failed")
         return {"ok": True, **summary, "progress": read_pipeline_progress()}
 
     if accept_latest and (upc or corte):
@@ -719,6 +741,240 @@ def run_full_pipeline(
         )
 
         pkg = package_indicator_edad_mediana(force=bool(force_package))
+    elif kind == "indicator_nacimientos":
+        _step(
+            "download",
+            "Descargando microdatos ENR (ZIP DBF nacional)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_nacimientos_fetch import download_enr_latest
+
+        dl = download_enr_latest(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "published_at": dl.get("published_at"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Nacimientos: ZIP DBF → agregación Ent/Mun_resid "
+                    "(sin inventario SHP)."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando moldes socio_nacimientos (+ nacional)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_nacimientos_adapt import (
+            package_indicator_nacimientos,
+        )
+
+        pkg = package_indicator_nacimientos(force=bool(force_package))
+    elif kind == "indicator_defunciones":
+        _step(
+            "download",
+            "Descargando microdatos EDR (ZIP DBF nacional)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_defunciones_fetch import download_edr_latest
+
+        dl = download_edr_latest(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "published_at": dl.get("published_at"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Defunciones: ZIP DBF → agregación Ent/Mun_resid "
+                    "(sin inventario SHP)."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando moldes socio_defunciones (+ nacional)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_defunciones_adapt import (
+            package_indicator_defunciones,
+        )
+
+        pkg = package_indicator_defunciones(force=bool(force_package))
+    elif kind == "indicator_unidades_medicas":
+        _step(
+            "download",
+            "Descargando XLSX CLUES (DGIS)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_unidades_medicas_fetch import download_um_clues_xlsx
+
+        dl = download_um_clues_xlsx(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "published_at": dl.get("published_at"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Unidades médicas: XLSX CLUES → filtro cve_ent + sin BAJA "
+                    "→ conteo INS ADM (IMSS…SSA)."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando molde socio_unidades_medicas…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_unidades_medicas_adapt import (
+            package_indicator_unidades_medicas,
+        )
+
+        pkg = package_indicator_unidades_medicas(force=bool(force_package))
+    elif kind == "indicator_escolaridad":
+        _step(
+            "download",
+            "Descargando Educación (EUM) + ITER entidad…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_escolaridad_fetch import download_cpv_escolaridad_pair
+
+        dl = download_cpv_escolaridad_pair(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "year": dl.get("year"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Escolaridad: tabulado Educación hoja 14 (entidades) "
+                    "+ ITER GRAPROES (Total del Municipio)."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando moldes socio_escolaridad (+ nacional)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_escolaridad_adapt import (
+            package_indicator_escolaridad,
+        )
+
+        pkg = package_indicator_escolaridad(force=bool(force_package))
+    elif kind == "indicator_analfabetismo":
+        _step(
+            "download",
+            "Descargando Educación entidad+EUM (latest) + alfabetismo prev…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_analfabetismo_fetch import (
+            download_cpv_analfabetismo_bundle,
+        )
+
+        dl = download_cpv_analfabetismo_bundle(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "year": dl.get("year"),
+                "latest_year": dl.get("latest_year"),
+                "prev_year": dl.get("prev_year"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Analfabetismo: Educación entidad+EUM hoja 04 "
+                    "(Total/Total) + prev alfabetismo estatal."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando moldes socio_analfabetismo (+ nacional)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_analfabetismo_adapt import (
+            package_indicator_analfabetismo,
+        )
+
+        pkg = package_indicator_analfabetismo(force=bool(force_package))
     else:
         _step(
             "download",
@@ -777,6 +1033,11 @@ def run_full_pipeline(
                 "indicator_poblacion",
                 "indicator_crecimiento",
                 "indicator_edad_mediana",
+                "indicator_nacimientos",
+                "indicator_defunciones",
+                "indicator_unidades_medicas",
+                "indicator_escolaridad",
+                "indicator_analfabetismo",
             )
             else "Aplicando a AMIGO (prepare+apply+bootstrap)…",
             progress=70,
@@ -817,6 +1078,61 @@ def run_full_pipeline(
             )
 
             deliver_result = deliver_indicator_edad_mediana(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_nacimientos":
+            from inegi_watcher.indicator_nacimientos_deliver import (
+                deliver_indicator_nacimientos,
+            )
+
+            deliver_result = deliver_indicator_nacimientos(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_defunciones":
+            from inegi_watcher.indicator_defunciones_deliver import (
+                deliver_indicator_defunciones,
+            )
+
+            deliver_result = deliver_indicator_defunciones(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_unidades_medicas":
+            from inegi_watcher.indicator_unidades_medicas_deliver import (
+                deliver_indicator_unidades_medicas,
+            )
+
+            deliver_result = deliver_indicator_unidades_medicas(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_escolaridad":
+            from inegi_watcher.indicator_escolaridad_deliver import (
+                deliver_indicator_escolaridad,
+            )
+
+            deliver_result = deliver_indicator_escolaridad(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_analfabetismo":
+            from inegi_watcher.indicator_analfabetismo_deliver import (
+                deliver_indicator_analfabetismo,
+            )
+
+            deliver_result = deliver_indicator_analfabetismo(
                 package_id=str(package_id) if package_id else None,
                 confirm=True,
                 cleanup=do_cleanup,
@@ -867,9 +1183,16 @@ def run_full_pipeline(
         if kind == "ageeml" and corte
         else (f" (UPC {upc})" if upc else "")
     )
-    deliver_report = (
-        (deliver_result or {}).get("deliver") if deliver_result else None
-    )
+    # Indicadores: el propio deliver_result ya es el resumen (kind=indicator_mold).
+    # SHP: a veces anida bajo .deliver.
+    deliver_report = None
+    if deliver_result:
+        if isinstance(deliver_result.get("deliver"), dict):
+            deliver_report = deliver_result.get("deliver")
+        elif str(deliver_result.get("kind") or "") == "indicator_mold":
+            deliver_report = deliver_result
+        elif deliver_result.get("layers_applied") or deliver_result.get("scopes"):
+            deliver_report = deliver_result
     derived = (
         deliver_report.get("derived")
         if isinstance(deliver_report, dict)
@@ -968,4 +1291,16 @@ def run_full_pipeline(
             "latest": latest_snap,
         }
     save_profile(profile)
+    try:
+        from inegi_watcher.run_history import append_run
+
+        hist = dict(summary)
+        if isinstance(deliver_result, dict) and deliver_result.get("data_year") is not None:
+            hist["data_year"] = deliver_result.get("data_year")
+        if isinstance(deliver_report, dict):
+            hist["deliver_package_id"] = deliver_report.get("package_id")
+            hist["deliver_totals"] = deliver_report.get("totals")
+        append_run(hist, source_id=sid)
+    except Exception:  # noqa: BLE001
+        logger.exception("run_history pipeline_done append failed")
     return {"ok": True, **summary, "progress": read_pipeline_progress()}

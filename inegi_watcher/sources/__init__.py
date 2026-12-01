@@ -10,8 +10,13 @@ from inegi_watcher.sources import (
     colonias_dcah,
     denue,
     indicadores_crecimiento,
+    indicadores_defunciones,
     indicadores_edad_mediana,
+    indicadores_escolaridad,
+    indicadores_analfabetismo,
+    indicadores_nacimientos,
     indicadores_poblacion,
+    indicadores_unidades_medicas,
     localidades_ageeml,
     marco_geoestadistico,
     red_nacional_caminos,
@@ -32,6 +37,11 @@ _SOURCES: Dict[str, Any] = {
     indicadores_poblacion.SOURCE_ID: indicadores_poblacion,
     indicadores_crecimiento.SOURCE_ID: indicadores_crecimiento,
     indicadores_edad_mediana.SOURCE_ID: indicadores_edad_mediana,
+    indicadores_escolaridad.SOURCE_ID: indicadores_escolaridad,
+    indicadores_analfabetismo.SOURCE_ID: indicadores_analfabetismo,
+    indicadores_nacimientos.SOURCE_ID: indicadores_nacimientos,
+    indicadores_defunciones.SOURCE_ID: indicadores_defunciones,
+    indicadores_unidades_medicas.SOURCE_ID: indicadores_unidades_medicas,
 }
 
 
@@ -104,6 +114,54 @@ def normalize_source_id(source_id: str | None) -> str:
         "indicator_edad_mediana",
     ):
         return indicadores_edad_mediana.SOURCE_ID
+    if sid in (
+        "indicadores_escolaridad",
+        "escolaridad",
+        "socio_escolaridad",
+        "grado_promedio_escolaridad",
+        "graproes",
+        "cpv_escolaridad",
+        "indicator_escolaridad",
+    ):
+        return indicadores_escolaridad.SOURCE_ID
+    if sid in (
+        "indicadores_analfabetismo",
+        "analfabetismo",
+        "socio_analfabetismo",
+        "tasa_analfabetismo",
+        "cpv_analfabetismo",
+        "indicator_analfabetismo",
+    ):
+        return indicadores_analfabetismo.SOURCE_ID
+    if sid in (
+        "indicadores_nacimientos",
+        "nacimientos",
+        "socio_nacimientos",
+        "enr",
+        "enr_nacimientos",
+        "indicator_nacimientos",
+        "natalidad",
+    ):
+        return indicadores_nacimientos.SOURCE_ID
+    if sid in (
+        "indicadores_defunciones",
+        "defunciones",
+        "socio_defunciones",
+        "edr",
+        "edr_defunciones",
+        "indicator_defunciones",
+        "mortalidad",
+    ):
+        return indicadores_defunciones.SOURCE_ID
+    if sid in (
+        "indicadores_unidades_medicas",
+        "unidades_medicas",
+        "socio_unidades_medicas",
+        "um",
+        "clues_indicador",
+        "indicator_unidades_medicas",
+    ):
+        return indicadores_unidades_medicas.SOURCE_ID
     if sid not in _SOURCES:
         return DEFAULT_SOURCE_ID
     return sid

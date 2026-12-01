@@ -105,53 +105,144 @@ def _zip_shp_to_rows(zip_path: Path) -> Tuple[List[str], List[List[Any]]]:
                 pass
 
 
+_INDICATOR_KINDS = frozenset(
+    {
+        "indicator_poblacion",
+        "indicator_crecimiento",
+        "indicator_edad_mediana",
+        "indicator_escolaridad",
+        "indicator_analfabetismo",
+        "indicator_nacimientos",
+        "indicator_defunciones",
+        "indicator_unidades_medicas",
+    }
+)
+
+
+def _normalize_mold_scope(mold: str) -> str:
+    scope = (mold or "municipal").strip().lower() or "municipal"
+    if scope in ("nacional", "national", "nat", "__nacional", "_nacional"):
+        return "nacional"
+    return "municipal"
+
+
+def _resolve_indicator_mold_path(
+    pkg_dir: Path, manifest: Dict[str, Any], *, mold: str = "municipal"
+) -> Path:
+    """Selecciona molde municipal (default) o nacional si el paquete lo trae."""
+    scope = _normalize_mold_scope(mold)
+    if scope == "nacional":
+        nat_name = str(manifest.get("mold_file_nacional") or "").strip()
+        if nat_name:
+            cand = pkg_dir / nat_name
+            if cand.is_file():
+                return cand
+        cands = list(pkg_dir.glob("molde_*__nacional.xlsx"))
+        if cands:
+            return cands[0]
+        raise ValueError(f"INDICATOR_MOLD_NACIONAL_MISSING:{pkg_dir}")
+
+    mold_name = str(manifest.get("mold_file") or "").strip()
+    mold_path = pkg_dir / (
+        mold_name or f"molde_{manifest.get('template_id') or 'socio_poblacion'}.xlsx"
+    )
+    if mold_path.is_file():
+        return mold_path
+    cands = [
+        p
+        for p in pkg_dir.glob("molde_*.xlsx")
+        if "__nacional" not in p.name.lower()
+    ]
+    if not cands:
+        raise ValueError(f"INDICATOR_MOLD_MISSING:{pkg_dir}")
+    return cands[0]
+
+
+def _xlsx_header_cells(path: Path) -> Tuple[str, ...]:
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path, read_only=True)
+    try:
+        row = next(wb.active.iter_rows(max_row=1, values_only=True), None)
+        return tuple(str(c or "").strip().lower() for c in (row or ()))
+    finally:
+        wb.close()
+
+
+def _export_cache_matches_mold(path: Path, *, mold_scope: str, kind: str) -> bool:
+    """Evita servir caché envenenada (p. ej. cve_mun bajo nombre __nacional)."""
+    if not path.is_file():
+        return False
+    if kind not in (
+        "indicator_nacimientos",
+        "indicator_defunciones",
+        "indicator_escolaridad",
+        "indicator_analfabetismo",
+    ):
+        return True
+    try:
+        headers = set(_xlsx_header_cells(path))
+    except Exception:  # noqa: BLE001
+        return False
+    if mold_scope == "nacional":
+        return "ent" in headers and "cve_mun" not in headers
+    return "cve_mun" in headers and "ent" not in headers
+
+
 def build_package_xlsx(
     *,
     package_id: Optional[str] = None,
     package_dir: Optional[str] = None,
     force: bool = False,
+    mold: str = "municipal",
 ) -> Dict[str, Any]:
     """
     Genera (o reutiliza) XLSX multi-hoja desde los ZIP del paquete.
     Una hoja por amigo_key. No toca el contenido del paquete.
+
+    Para indicadores ENR: ``mold=municipal|nacional`` elige cuál xlsx devolver.
     """
     pkg_dir = resolve_package_dir(package_id=package_id, package_dir=package_dir)
     manifest = load_local_manifest(pkg_dir)
     pid = str(manifest.get("package_id") or pkg_dir.name).strip() or pkg_dir.name
+    mold_scope = _normalize_mold_scope(mold)
+    mold_name = str(manifest.get("mold_file") or "").strip()
+    kind_m = str(manifest.get("kind") or "")
+    is_indicator = bool(mold_name) or kind_m in _INDICATOR_KINDS
 
     out_dir = exports_root()
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{pid}.xlsx"
+    suffix = "__nacional" if mold_scope == "nacional" else ""
+    out_path = out_dir / f"{pid}{suffix}.xlsx"
 
-    if out_path.is_file() and not force:
-        return {
-            "ok": True,
-            "status": "export_cached",
-            "package_id": pid,
-            "package_dir": str(pkg_dir),
-            "xlsx_path": str(out_path),
-            "bytes": out_path.stat().st_size,
-            "cached": True,
-            "message": "XLSX ya generado (caché). Use force=true para regenerar.",
-        }
-
-    # Paquete indicador: el molde ya es XLSX descargable.
-    mold_name = str(manifest.get("mold_file") or "").strip()
-    kind_m = str(manifest.get("kind") or "")
-    if mold_name or kind_m in (
-        "indicator_poblacion",
-        "indicator_crecimiento",
-        "indicator_edad_mediana",
-    ):
-        mold_path = pkg_dir / (
-            mold_name
-            or f"molde_{manifest.get('template_id') or 'socio_poblacion'}.xlsx"
-        )
-        if not mold_path.is_file():
-            cands = list(pkg_dir.glob("molde_*.xlsx"))
-            if not cands:
-                raise ValueError(f"INDICATOR_MOLD_MISSING:{pkg_dir}")
-            mold_path = cands[0]
+    # Indicadores: el molde del paquete es la fuente de verdad (archivos chicos).
+    # No reutilizar exports/*.xlsx a ciegas: un caché viejo puede mezclar municipal
+    # bajo nombre __nacional.
+    if is_indicator:
+        mold_path = _resolve_indicator_mold_path(pkg_dir, manifest, mold=mold_scope)
+        if (
+            not force
+            and out_path.is_file()
+            and _export_cache_matches_mold(
+                out_path, mold_scope=mold_scope, kind=kind_m
+            )
+            and out_path.stat().st_size == mold_path.stat().st_size
+        ):
+            return {
+                "ok": True,
+                "status": "export_cached",
+                "package_id": pid,
+                "package_dir": str(pkg_dir),
+                "xlsx_path": str(out_path),
+                "bytes": out_path.stat().st_size,
+                "cached": True,
+                "mold": mold_scope,
+                "source_mold": mold_path.name,
+                "sheets": [
+                    {"amigo_key": "molde", "sheet": "molde", "file": mold_path.name}
+                ],
+                "message": f"XLSX caché OK ({mold_path.name}).",
+            }
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(mold_path.read_bytes())
         return {
@@ -162,9 +253,24 @@ def build_package_xlsx(
             "xlsx_path": str(out_path),
             "bytes": out_path.stat().st_size,
             "cached": False,
+            "mold": mold_scope,
+            "source_mold": mold_path.name,
             "sheets": [{"amigo_key": "molde", "sheet": "molde", "file": mold_path.name}],
             "built_at": _utc_now_iso(),
             "message": f"Molde indicador listo desde {mold_path.name}.",
+        }
+
+    if out_path.is_file() and not force:
+        return {
+            "ok": True,
+            "status": "export_cached",
+            "package_id": pid,
+            "package_dir": str(pkg_dir),
+            "xlsx_path": str(out_path),
+            "bytes": out_path.stat().st_size,
+            "cached": True,
+            "mold": mold_scope,
+            "message": "XLSX ya generado (caché). Use force=true para regenerar.",
         }
 
     items = manifest.get("items") or []
@@ -240,10 +346,14 @@ def ensure_package_xlsx(
     package_id: Optional[str] = None,
     package_dir: Optional[str] = None,
     force: bool = False,
+    mold: str = "municipal",
 ) -> Path:
     """Devuelve Path al XLSX (genera si falta)."""
     payload = build_package_xlsx(
-        package_id=package_id, package_dir=package_dir, force=force
+        package_id=package_id,
+        package_dir=package_dir,
+        force=force,
+        mold=mold,
     )
     path = Path(str(payload["xlsx_path"]))
     if not path.is_file():

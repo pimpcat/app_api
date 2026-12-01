@@ -161,6 +161,20 @@ def build_escolaridad_response(
     out["states"] = states
     out["grap_nacional"] = grap_nacional
     out["grap_entidad"] = grap_entidad
+    if grap_nacional is not None:
+        out["tabla_nacional"] = {
+            "cve_mun": "00",
+            "nom_mun": "Estados Unidos Mexicanos",
+            "graproes": float(grap_nacional),
+            "highlight": False,
+        }
+    if grap_entidad is not None:
+        out["tabla_entidad"] = {
+            "cve_mun": "",
+            "nom_mun": "Entidad federativa",
+            "graproes": float(grap_entidad),
+            "highlight": False,
+        }
     return out
 
 

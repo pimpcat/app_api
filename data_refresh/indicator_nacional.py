@@ -564,6 +564,7 @@ def apply_nacional_job(
     *,
     user_id: Optional[int] = None,
     user: Optional[Dict[str, Any]] = None,
+    temporality: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     import time
     from contextlib import nullcontext
@@ -644,6 +645,17 @@ def apply_nacional_job(
         "skipped": True,
     }
 
+    def _periodo_from_temporality() -> Optional[str]:
+        if not isinstance(temporality, dict):
+            return None
+        for key in ("periodo", "reference_period_label"):
+            raw = str(temporality.get(key) or "").strip()
+            if re.fullmatch(r"20\d{2}", raw):
+                return raw
+        label = str(temporality.get("edition_label") or "")
+        m = re.search(r"(20\d{2})", label)
+        return m.group(1) if m else None
+
     def _do_amigo_write() -> Dict[str, Any]:
         from amigo.mold_maps import mold_spec_for_template
         from amigo.value_writer import (
@@ -667,6 +679,7 @@ def apply_nacional_job(
                 mapped_metrics=metrics,
                 cve_ent=home_ent,
                 connection_key=home_ck or None,
+                periodo_override=_periodo_from_temporality(),
             )
         out["mode"] = amigo_write_mode
         if out.get("skipped") and out.get("reason") == "sin_metricas_mapeadas":

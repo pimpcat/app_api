@@ -191,6 +191,23 @@ def reconcile_all(
         except Exception as exc:
             logger.warning("rebuild publication views: %s", exc)
             views_result = {"ok": False, "error": str(exc)}
+        # INV: c_inv_point / c_inv_polygon en IMPL + federadas (skip sin geo.c_inv)
+        try:
+            from amigo.martin.inv_tile_publication import (
+                rebuild_inv_publication_views_all,
+            )
+
+            inv_views = rebuild_inv_publication_views_all()
+            if views_result is None:
+                views_result = {}
+            if isinstance(views_result, dict):
+                views_result["inv_layers"] = inv_views
+            if not inv_views.get("ok"):
+                logger.warning("rebuild INV publication views: %s", inv_views)
+        except Exception as exc:
+            logger.warning("rebuild INV publication views: %s", exc)
+            if isinstance(views_result, dict):
+                views_result["inv_layers"] = {"ok": False, "error": str(exc)}
         # Vistas filtered (published_id ≠ tabla geo) según publication.tile_strategy
         try:
             from visor_catalog_loader import load_visor_catalog_raw

@@ -23,20 +23,28 @@ STATES_RANKING_SPECS: dict[str, dict[str, Any]] = {
     "socio_nacimientos": {
         "core_clave": "nacimientos",
         "variant": "nac_def",
-        "state_metric": "naci_24",
-        "share_key": "por_naci24",
-        "mun_sort_key": "por_naci_2024_redo",
-        "mun_metric_keys": ["por_naci_2024_redo"],
-        "state_metric_keys": ["naci_24", "por_naci24"],
+        "state_metric": "naci",
+        "share_key": "por_naci_ent",
+        "mun_sort_key": "por_naci_mun",
+        "mun_metric_keys": [
+            "por_naci_mun",
+            "por_naci_2024_redo",
+            "porc_naci_2024_redo",
+        ],
+        "state_metric_keys": ["naci", "naci_24", "por_naci_ent", "por_naci24"],
     },
     "socio_defunciones": {
         "core_clave": "defunciones",
         "variant": "nac_def",
         "state_metric": "defu",
         "share_key": "por_def_ent",
-        "mun_sort_key": "por_def_2024_redo",
-        "mun_metric_keys": ["por_def_2024_redo"],
-        "state_metric_keys": ["defu", "por_def_ent"],
+        "mun_sort_key": "por_def_mun",
+        "mun_metric_keys": [
+            "por_def_mun",
+            "por_def_2024_redo",
+            "porc_def_2024_redo",
+        ],
+        "state_metric_keys": ["defu", "por_def_ent", "defu_por", "por_def_24"],
     },
     "socio_escolaridad": {
         "core_clave": "grado_promedio_escolaridad",
@@ -260,8 +268,25 @@ def build_states_ranking_amigo(
         payload["por_entidad_guerrero"] = por
 
     elif variant == "escolaridad":
-        payload["grap_nacional"] = nat_metrics.get("graproes")
-        payload["grap_entidad"] = home_ent_metrics.get("graproes")
+        grap_nat = nat_metrics.get("graproes")
+        grap_ent = home_ent_metrics.get("graproes")
+        payload["grap_nacional"] = grap_nat
+        payload["grap_entidad"] = grap_ent
+        # Contexto arriba de rankings (como fuente INEGI / población ocupada).
+        if grap_nat is not None:
+            payload["tabla_nacional"] = {
+                "cve_mun": "00",
+                "nom_mun": "Estados Unidos Mexicanos",
+                "graproes": grap_nat,
+                "highlight": False,
+            }
+        if grap_ent is not None:
+            payload["tabla_entidad"] = {
+                "cve_mun": home_ent,
+                "nom_mun": "Entidad federativa",
+                "graproes": grap_ent,
+                "highlight": False,
+            }
 
     elif variant == "analfabetismo":
         payload["tasa_nacional_2010"] = nat_metrics.get("tasa_an2010")

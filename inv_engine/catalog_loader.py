@@ -139,7 +139,10 @@ def validate_inv_catalog(data: Dict[str, Any]) -> Dict[str, Any]:
     groups.sort(key=lambda g: (g.get("order", 0), g.get("label") or ""))
 
     inds_in = data.get("indicators")
-    if not isinstance(inds_in, list) or not inds_in:
+    if not isinstance(inds_in, list):
+        raise ValueError("indicators debe ser lista")
+    # Paquete stub multi-instancia: menu.enabled=false puede ir sin indicadores.
+    if not inds_in and menu.get("enabled") is not False:
         raise ValueError("Se requiere al menos un indicador en indicators")
 
     indicators: List[Dict[str, Any]] = []

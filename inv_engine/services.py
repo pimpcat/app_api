@@ -87,6 +87,17 @@ def _existing_c_inv_columns() -> Set[str]:
     }
 
 
+def _clamp_inv_bbox_limit(mode_l: str, limit: Optional[int]) -> int:
+    """Tope de features por request; el front envía un límite según zoom."""
+    hard_max = 8000 if mode_l == "polygon" else 12000
+    default = 2500 if mode_l == "polygon" else 4000
+    try:
+        n = int(limit) if limit is not None else default
+    except (TypeError, ValueError):
+        n = default
+    return max(100, min(n, hard_max))
+
+
 def query_inv_bbox(
     *,
     cve_mun: str,
@@ -96,6 +107,7 @@ def query_inv_bbox(
     xmax: float,
     ymax: float,
     mode: str = "point",
+    limit: Optional[int] = None,
 ) -> Dict[str, Any]:
     catalog = load_inv_catalog_raw()
     allowed_point, allowed_poly = whitelist_fields(catalog)
@@ -115,6 +127,7 @@ def query_inv_bbox(
     cve = norm_cve_mun(cve_mun)
     qf = quote_ident(field_l)
     where = mws("")
+    row_limit = _clamp_inv_bbox_limit(mode_l, limit)
 
     hover_cols = hover_property_fields(field_l, catalog)
     # No duplicar el campo principal (ya va como val)
@@ -135,6 +148,8 @@ def query_inv_bbox(
     features: List[Dict[str, Any]] = []
     with get_geo_db() as conn:
         with conn.cursor() as cur:
+            # row_limit ya está clampado a int [100, hard_max]; se interpola a propósito
+            # (algunos drivers no aceptan LIMIT parametrizado).
             if mode_l == "polygon":
                 sql = f"""
                   SELECT ST_AsGeoJSON(ST_Transform(the_geom, 4326), 6) AS geom_json,
@@ -144,7 +159,7 @@ def query_inv_bbox(
                    WHERE the_geom IS NOT NULL
                      AND the_geom && ST_MakeEnvelope(%(xmin)s, %(ymin)s, %(xmax)s, %(ymax)s, 900913)
                      AND {where}
-                   LIMIT 8000
+                   LIMIT {row_limit}
                 """
             else:
                 sql = f"""
@@ -156,7 +171,7 @@ def query_inv_bbox(
                    WHERE the_geom IS NOT NULL
                      AND the_geom && ST_MakeEnvelope(%(xmin)s, %(ymin)s, %(xmax)s, %(ymax)s, 900913)
                      AND {where}
-                   LIMIT 12000
+                   LIMIT {row_limit}
                 """
             cur.execute(
                 sql,
@@ -219,6 +234,7 @@ def query_inv_bbox(
         "field": field_l,
         "cve_mun": cve,
         "count": len(features),
+        "limit": row_limit,
         "hover_fields": hover_cols,
         "featureCollection": {
             "type": "FeatureCollection",

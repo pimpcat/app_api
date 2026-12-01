@@ -10,6 +10,7 @@ from amigo.martin.constants import (
     CORE_SOURCE_PHYSICAL,
     CORE_TABLE_OVERRIDES,
     GRO_TABLE_OVERRIDES,
+    INV_TILE_RESOURCES,
 )
 from amigo.martin.instances import (
     list_federated_martin_targets,
@@ -27,6 +28,19 @@ def _reload_interval_for_mode(mode: str) -> str:
     if mode == "manifest":
         return "0s"
     return "30s"
+
+
+def _inv_catalog_properties(source_id: str) -> dict[str, str]:
+    """Properties INV desde config/inv/catalog.json (point/polygon habilitados)."""
+    sid = (source_id or "").strip().lower()
+    if sid not in INV_TILE_RESOURCES:
+        return {}
+    try:
+        from amigo.martin.inv_tile_publication import inv_mvt_properties
+
+        return dict(inv_mvt_properties(sid) or {})
+    except Exception:
+        return {}
 
 
 def merge_mvt_properties(table: str, explicit: dict | None = None) -> dict[str, str]:
@@ -50,6 +64,11 @@ def merge_mvt_properties(table: str, explicit: dict | None = None) -> dict[str, 
     extra = load_extra_table_properties().get(table)
     if isinstance(extra, dict) and extra.get("properties"):
         props.update(dict(extra["properties"]))
+
+    # INV: catálogo Studio manda sobre semilla hardcodeada / extras / contrato visor.
+    inv_props = _inv_catalog_properties(table)
+    if inv_props:
+        props.update(inv_props)
 
     filtered = filter_properties_to_available(table, props)
     return filtered if filtered else props

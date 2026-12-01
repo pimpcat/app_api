@@ -95,6 +95,22 @@ def run_dry_run(*, force: bool = False, accept_latest: bool = False) -> Dict[str
         from inegi_watcher.indicator_edad_mediana_fetch import run_cpv_edad_mediana_dry_run
 
         return run_cpv_edad_mediana_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_escolaridad" or scrape_mode == "cpv_escolaridad":
+        from inegi_watcher.indicator_escolaridad_fetch import run_cpv_escolaridad_dry_run
+
+        return run_cpv_escolaridad_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_analfabetismo" or scrape_mode == "cpv_analfabetismo":
+        from inegi_watcher.indicator_analfabetismo_fetch import run_cpv_analfabetismo_dry_run
+
+        return run_cpv_analfabetismo_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_nacimientos" or scrape_mode == "enr_microdatos":
+        from inegi_watcher.indicator_nacimientos_fetch import run_enr_nacimientos_dry_run
+
+        return run_enr_nacimientos_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_defunciones" or scrape_mode == "edr_microdatos":
+        from inegi_watcher.indicator_defunciones_fetch import run_edr_defunciones_dry_run
+
+        return run_edr_defunciones_dry_run(force=force, accept_latest=accept_latest)
     if kind == "indicator_poblacion" or scrape_mode == "cpv_years":
         from inegi_watcher.indicator_poblacion_fetch import run_cpv_poblacion_dry_run
 

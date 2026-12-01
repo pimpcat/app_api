@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List, Optional, Set
 
 from database import get_geo_db
@@ -12,6 +13,8 @@ from inv_engine.catalog_loader import (
 )
 from inv_engine.catalog_writer import save_inv_catalog
 from tables import GEO_SCHEMA
+
+logger = logging.getLogger("inv_engine.admin_service")
 
 
 def list_c_inv_columns() -> List[Dict[str, str]]:
@@ -86,4 +89,21 @@ def save_admin_catalog(
             raise ValueError(
                 f"Indicador {ind.get('id')}: polygon solo con kind=entorno"
             )
-    return save_inv_catalog(catalog, user_id=user_id)
+    result = save_inv_catalog(catalog, user_id=user_id)
+    # Catálogo ya persistido; Martin es best-effort (no reconcile_all).
+    try:
+        from amigo.martin.inv_tile_publication import (
+            publish_inv_martin_after_catalog_save,
+        )
+
+        result["martin"] = publish_inv_martin_after_catalog_save()
+    except Exception as exc:
+        logger.exception("INV publish: gancho Martin")
+        result["martin"] = {
+            "ok": False,
+            "status": "MARTIN_HOOK_FAILED",
+            "error": str(exc)[:300],
+            "needs_martin_reload": False,
+            "needs_martin_thematic_restart": False,
+        }
+    return result

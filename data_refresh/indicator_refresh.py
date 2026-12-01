@@ -1027,7 +1027,9 @@ def apply_indicator_job(
     if tgt == T_TAB_NACIONAL or report.get("scope") == "nacional":
         from data_refresh.indicator_nacional import apply_nacional_job
 
-        return apply_nacional_job(job_id, user_id=user_id, user=user)
+        return apply_nacional_job(
+            job_id, user_id=user_id, user=user, temporality=temporality
+        )
 
     if (report.get("validation") or {}).get("level") == "block":
         raise ValueError("JOB_BLOCKED_VALIDATION")
@@ -1097,6 +1099,17 @@ def apply_indicator_job(
     special_updated = 0
     amigo_summary: Dict[str, Any] = {"ok": False, "mode": amigo_write_mode, "skipped": True}
 
+    def _periodo_from_temporality() -> Optional[str]:
+        if not isinstance(temporality, dict):
+            return None
+        for key in ("periodo", "reference_period_label"):
+            raw = str(temporality.get(key) or "").strip()
+            if re.fullmatch(r"20\d{2}", raw):
+                return raw
+        label = str(temporality.get("edition_label") or "")
+        m = re.search(r"(20\d{2})", label)
+        return m.group(1) if m else None
+
     def _do_amigo_write() -> Dict[str, Any]:
         from amigo.mold_maps import mold_spec_for_template
         from amigo.value_writer import fetch_staging_rows, write_valor_from_staging_rows
@@ -1117,6 +1130,7 @@ def apply_indicator_job(
                 mapped_metrics=metrics,
                 cve_ent=home_ent,
                 connection_key=home_ck or None,
+                periodo_override=_periodo_from_temporality(),
             )
         out["mode"] = amigo_write_mode
         # Plantilla mapeada pero sin columnas reconocidas → error visible

@@ -78,7 +78,7 @@ def test_normalize_compare_spec_states_ranking():
     spec = _normalize_compare_spec("socio_nacimientos")
     assert spec
     assert spec["core_clave"] == "nacimientos"
-    assert spec["sort_key"] == "por_naci_2024_redo"
+    assert spec["sort_key"] == "por_naci_mun"
 
 
 def test_normalize_compare_spec_national_state():

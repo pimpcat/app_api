@@ -61,12 +61,13 @@ SYSTEM_SOURCES: Dict[str, Dict[str, Any]] = {
         "format": "image/jpeg",
         "tileSize": 256,
         "minzoom": 0,
-        "maxzoom": 19,
+        "maxzoom": 17,
         "attribution": "© INEGI",
         "proxy": True,
         "proxy_path": "/api/inegi/wmts/tile?z={z}&x={x}&y={y}&v=gris",
         "note": "Mapa Digital de México v6.1 (Topográfico gris). INEGI no permite CORS: "
-        "pasa por el proxy de GroSIG. Requiere internet en el servidor.",
+        "pasa por el proxy de GroSIG (caché + tope de concurrencia). Maxzoom 17; "
+        "el front limita peticiones en paralelo para no saturar /api. Requiere internet en el servidor.",
     },
     "sat": {
         "type": "xyz",
