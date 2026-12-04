@@ -87,6 +87,21 @@ def run_dry_run(*, force: bool = False, accept_latest: bool = False) -> Dict[str
         from inegi_watcher.clues_fetch import run_clues_dry_run
 
         return run_clues_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_participacion_vivh":
+        from inegi_watcher.indicator_participacion_vivh_fetch import (
+            run_cpv_participacion_vivh_dry_run,
+        )
+
+        return run_cpv_participacion_vivh_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_servicios_vivh" or scrape_mode in (
+        "cpv_iter_servicios",
+        "cpv_olap_servicios_csv",
+    ):
+        from inegi_watcher.indicator_servicios_vivh_fetch import (
+            run_cpv_servicios_vivh_dry_run,
+        )
+
+        return run_cpv_servicios_vivh_dry_run(force=force, accept_latest=accept_latest)
     if kind == "indicator_crecimiento" or scrape_mode == "cpv_years_triple":
         from inegi_watcher.indicator_crecimiento_fetch import run_cpv_crecimiento_dry_run
 
@@ -103,6 +118,12 @@ def run_dry_run(*, force: bool = False, accept_latest: bool = False) -> Dict[str
         from inegi_watcher.indicator_analfabetismo_fetch import run_cpv_analfabetismo_dry_run
 
         return run_cpv_analfabetismo_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_poblacion_ocupada" or scrape_mode == "cpv_poblacion_ocupada":
+        from inegi_watcher.indicator_poblacion_ocupada_fetch import (
+            run_cpv_poblacion_ocupada_dry_run,
+        )
+
+        return run_cpv_poblacion_ocupada_dry_run(force=force, accept_latest=accept_latest)
     if kind == "indicator_nacimientos" or scrape_mode == "enr_microdatos":
         from inegi_watcher.indicator_nacimientos_fetch import run_enr_nacimientos_dry_run
 

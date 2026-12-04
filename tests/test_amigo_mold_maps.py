@@ -144,18 +144,69 @@ def test_mold_spec_from_catalog_refresh_mold(monkeypatch: pytest.MonkeyPatch):
     import indicators_catalog_loader as icl
 
     monkeypatch.setattr(icl, "load_indicators_catalog_raw", lambda: fake)
+    # Sin CORE en unit test: fuerza fallo de _spec_from_core_clave
+    monkeypatch.setattr(mold_maps, "_spec_from_core_clave", lambda *_a, **_k: None)
 
     assert "piloto_p5_demo" not in mold_maps.MOLD_TO_VALOR
     spec = mold_maps.mold_spec_for_template("piloto_p5_demo")
     assert spec is not None
     assert spec["scope"] == "municipal"
     assert spec["core_clave"] == "piloto_p5"
-    assert spec["source"] == "catalog_mold"
+    assert "catalog" in str(spec.get("source") or "")
     assert mold_maps.resolve_metric_clave("valor_demo", spec) == ("valor_demo", "2024")
 
     nat = mold_maps.mold_spec_for_template("piloto_p5_demo__nacional")
     assert nat is not None
     assert nat["scope"] == "nacional"
+
+
+def test_role_metric_keys_prefers_core_order(monkeypatch: pytest.MonkeyPatch):
+    from amigo import mold_maps
+
+    monkeypatch.setattr(
+        mold_maps,
+        "mold_spec_for_template",
+        lambda *_a, **_k: {
+            "core_clave": "participacion_viviendas",
+            "metrics": {
+                "part_x": {"periodo": "2020"},
+                "cagr_a": {"periodo": "2010"},
+                "cagr_b": {"periodo": "2020"},
+            },
+            "source": "core",
+        },
+    )
+
+    class _FakeRepo:
+        def get_indicator_metrics(self, _clave):
+            return [
+                {"metrica_clave": "cagr_a", "principal": False, "orden": 2},
+                {"metrica_clave": "part_x", "principal": True, "orden": 1},
+                {"metrica_clave": "cagr_b", "principal": False, "orden": 3},
+            ]
+
+    monkeypatch.setattr(
+        "amigo.catalog_repository.CatalogRepository",
+        lambda: _FakeRepo(),
+    )
+    keys = mold_maps.role_metric_keys(
+        "viv_participacion_vivh",
+        defaults=("part_por_vivh", "creci_viv_pp_prev", "creci_viv_prev_latest"),
+        min_roles=3,
+    )
+    assert keys == ("part_x", "cagr_a", "cagr_b")
+
+
+def test_role_metric_keys_fallback_defaults(monkeypatch: pytest.MonkeyPatch):
+    from amigo import mold_maps
+
+    monkeypatch.setattr(mold_maps, "mold_spec_for_template", lambda *_a, **_k: None)
+    keys = mold_maps.role_metric_keys(
+        "viv_participacion_vivh",
+        defaults=("part_por_vivh", "creci_viv_pp_prev", "creci_viv_prev_latest"),
+        min_roles=3,
+    )
+    assert keys == ("part_por_vivh", "creci_viv_pp_prev", "creci_viv_prev_latest")
 
 
 @pytest.mark.parametrize(

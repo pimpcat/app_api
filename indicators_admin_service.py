@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -539,6 +540,93 @@ def patch_indicator_escolaridad_presentation(
     return result
 
 
+def patch_indicator_poblacion_ocupada_presentation(
+    indicator_id: str,
+    *,
+    data_year: int,
+    published_at: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Watcher Población ocupada (CPV):
+    subtitle/footer/ficha con año del censo + ultima_actualizacion.
+    """
+    year = int(data_year)
+    if year < 1900 or year > 2100:
+        raise ValueError(f"data_year inválido: {data_year}")
+    iid = (indicator_id or "").strip() or "eco_poblacion_ocupada"
+    pub = (
+        _clean_meta_text(published_at, "ultima_actualizacion") if published_at else ""
+    )
+    fuente = (
+        f"INEGI. Censo de Población y Vivienda {year}. "
+        "Tabulados del Cuestionario Básico. Características económicas 4."
+    )
+    subtitle = f"Por escolaridad y municipio (INEGI {year})"
+    title_table = (
+        "Población ocupada por entidad federativa según escolaridad "
+        f"y municipios seleccionados {year}"
+    )
+    footer = f"Fuente: {fuente}"
+
+    catalog = json.loads(json.dumps(load_indicators_catalog_raw()))
+    indicators = catalog.get("indicators") or []
+    idx = next((i for i, ind in enumerate(indicators) if ind.get("id") == iid), None)
+    if idx is None:
+        raise LookupError(f"Indicador no encontrado: {iid}")
+    before_entry = indicators[idx]
+    entry = json.loads(json.dumps(before_entry))
+
+    entry["subtitle"] = subtitle
+    presentation = (
+        entry.get("presentation") if isinstance(entry.get("presentation"), dict) else {}
+    )
+    presentation["title"] = title_table
+    presentation["footer"] = footer
+    presentation["sort_by"] = presentation.get("sort_by") or "ocupada"
+    entry["presentation"] = presentation
+
+    md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    md["enabled"] = True
+    md["title"] = md.get("title") or "Población ocupada"
+    md["periodicidad"] = md.get("periodicidad") or "Decenal"
+    md["unidad_medida"] = md.get("unidad_medida") or "Personas"
+    md["fuente"] = fuente
+    md["fecha_final"] = str(year)
+    if pub:
+        md["ultima_actualizacion"] = pub
+    if not md.get("nota_general"):
+        md["nota_general"] = (
+            "Esta información se actualiza cada diez años mediante los "
+            "Censos de población y vivienda."
+        )
+    entry["metadata"] = md
+
+    export = entry.get("export") if isinstance(entry.get("export"), dict) else {}
+    export["footer"] = footer
+    entry["export"] = export
+
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    indicators[idx] = entry
+    catalog["indicators"] = indicators
+    result = save_indicators_catalog(catalog)
+    result["ok"] = True
+    result["indicator_id"] = iid
+    result["subtitle"] = subtitle
+    result["fuente"] = fuente
+    result["periodo"] = str(year)
+    result["published_at"] = pub or None
+    if user_id is not None:
+        record_audit(
+            int(user_id),
+            "update_indicator",
+            iid,
+            _indicator_audit_snapshot(before_entry),
+            _indicator_audit_snapshot(entry),
+        )
+    return result
+
+
 def patch_indicator_analfabetismo_presentation(
     indicator_id: str,
     *,
@@ -625,6 +713,196 @@ def patch_indicator_analfabetismo_presentation(
     result["periodo"] = str(year)
     result["prev_year"] = prev
     result["published_at"] = pub or None
+    if user_id is not None:
+        record_audit(
+            int(user_id),
+            "update_indicator",
+            iid,
+            _indicator_audit_snapshot(before_entry),
+            _indicator_audit_snapshot(entry),
+        )
+    return result
+
+
+def patch_indicator_participacion_vivh_presentation(
+    indicator_id: str,
+    *,
+    latest_year: int,
+    prev_year: int,
+    prev_prev_year: int,
+    published_at: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Watcher Participación vivh (CPV triple):
+    labels de tasas con años reales (prev_prev–prev / prev–latest) + ficha/footer.
+    """
+    ly = int(latest_year)
+    py = int(prev_year)
+    ppy = int(prev_prev_year)
+    for name, y in (("latest_year", ly), ("prev_year", py), ("prev_prev_year", ppy)):
+        if y < 1900 or y > 2100:
+            raise ValueError(f"{name} inválido: {y}")
+    iid = (indicator_id or "").strip() or "viv_participacion_vivh"
+    pub = (
+        _clean_meta_text(published_at, "ultima_actualizacion") if published_at else ""
+    )
+    span_older = f"{ppy}–{py}"
+    span_newer = f"{py}–{ly}"
+    years_fuente = f"{ppy}, {py} y {ly}"
+    fuente = (
+        f"INEGI. XII Censo General de Población y Vivienda {ppy}. "
+        f"Censos de Población y Vivienda {py} y {ly}. "
+        "Tabulados del Cuestionario Básico. Vivienda."
+    )
+    subtitle = f"Participación % y tasas de crecimiento ({span_older} / {span_newer})"
+    footer = f"Fuente: {fuente}"
+    label_older = f"Tasa crecimiento viviendas {span_older}"
+    label_newer = f"Tasa crecimiento viviendas {span_newer}"
+
+    catalog = json.loads(json.dumps(load_indicators_catalog_raw()))
+    indicators = catalog.get("indicators") or []
+    idx = next((i for i, ind in enumerate(indicators) if ind.get("id") == iid), None)
+    if idx is None:
+        raise LookupError(f"Indicador no encontrado: {iid}")
+    before_entry = indicators[idx]
+    entry = json.loads(json.dumps(before_entry))
+
+    entry["subtitle"] = subtitle
+    fields = entry.get("fields") if isinstance(entry.get("fields"), list) else []
+    for f in fields:
+        if not isinstance(f, dict):
+            continue
+        key = str(f.get("key") or "")
+        if key == "creci_viv_pp_prev":
+            f["label"] = label_older
+        elif key == "creci_viv_prev_latest":
+            f["label"] = label_newer
+    entry["fields"] = fields
+
+    presentation = (
+        entry.get("presentation") if isinstance(entry.get("presentation"), dict) else {}
+    )
+    presentation["footer"] = footer
+    presentation["table_title"] = presentation.get("table_title") or (
+        "Tasa de crecimiento (viviendas)"
+    )
+    entry["presentation"] = presentation
+
+    md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    md["enabled"] = True
+    md["title"] = md.get("title") or "Participación viviendas particulares habitadas"
+    md["periodicidad"] = md.get("periodicidad") or "Decenal"
+    md["unidad_medida"] = md.get("unidad_medida") or "%"
+    md["fuente"] = fuente
+    md["fecha_final"] = str(ly)
+    if pub:
+        md["ultima_actualizacion"] = pub
+    if not md.get("nota_general"):
+        md["nota_general"] = (
+            "Esta información se actualiza cada diez años mediante los "
+            "Censos de población y vivienda."
+        )
+    entry["metadata"] = md
+
+    export = entry.get("export") if isinstance(entry.get("export"), dict) else {}
+    export["footer"] = footer
+    entry["export"] = export
+
+    # Contrato molde / Studio «Datos del indicador» (periodos + nombres con años).
+    entry["core_indicator_key"] = entry.get("core_indicator_key") or "participacion_viviendas"
+    amigo = entry.get("amigo") if isinstance(entry.get("amigo"), dict) else {}
+    amigo["core_clave"] = amigo.get("core_clave") or "participacion_viviendas"
+    entry["amigo"] = amigo
+    label_part = "Participación porcentual de viviendas particulares"
+    entry["refresh_mold"] = {
+        "core_clave": "participacion_viviendas",
+        "metrics": {
+            "part_por_vivh": {
+                "periodo": str(ly),
+                "metrica_clave": "part_por_vivh",
+                "nombre": label_part,
+                "niveles": ["ENTIDAD", "MUNICIPIO"],
+            },
+            "creci_viv_pp_prev": {
+                "periodo": str(py),
+                "metrica_clave": "creci_viv_pp_prev",
+                "nombre": label_older,
+                "niveles": ["ENTIDAD", "MUNICIPIO"],
+            },
+            "creci_viv_prev_latest": {
+                "periodo": str(ly),
+                "metrica_clave": "creci_viv_prev_latest",
+                "nombre": label_newer,
+                "niveles": ["ENTIDAD", "MUNICIPIO"],
+            },
+        },
+    }
+
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    indicators[idx] = entry
+    catalog["indicators"] = indicators
+    result = save_indicators_catalog(catalog)
+    result["ok"] = True
+    result["indicator_id"] = iid
+    result["subtitle"] = subtitle
+    result["fuente"] = fuente
+    result["label_creci_viv_pp_prev"] = label_older
+    result["label_creci_viv_prev_latest"] = label_newer
+    result["years"] = {"latest": ly, "prev": py, "prev_prev": ppy}
+    result["periodo"] = years_fuente
+    result["published_at"] = pub or None
+
+    # Sync AMIGO-00-CORE (Indicators Studio lee de aquí).
+    core_sync: Dict[str, Any]
+    try:
+        from amigo.core_indicator_writer import upsert_core_indicator
+
+        core_sync = upsert_core_indicator(
+            {
+                "clave": "participacion_viviendas",
+                "nombre": md.get("title")
+                or "Participación viviendas particulares habitadas",
+                "tema": "viv",
+                "descripcion": (
+                    "Participación % municipal y tasas de crecimiento de viviendas (CPV)"
+                ),
+                "activo": True,
+                "replace_metrics": True,
+                "metrics": [
+                    {
+                        "clave": "part_por_vivh",
+                        "nombre": label_part,
+                        "principal": True,
+                        "orden": 1,
+                        "niveles": ["ENTIDAD", "MUNICIPIO"],
+                        "periodo": str(ly),
+                    },
+                    {
+                        "clave": "creci_viv_pp_prev",
+                        "nombre": label_older,
+                        "principal": False,
+                        "orden": 2,
+                        "niveles": ["ENTIDAD", "MUNICIPIO"],
+                        "periodo": str(py),
+                    },
+                    {
+                        "clave": "creci_viv_prev_latest",
+                        "nombre": label_newer,
+                        "principal": False,
+                        "orden": 3,
+                        "niveles": ["ENTIDAD", "MUNICIPIO"],
+                        "periodo": str(ly),
+                    },
+                ],
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger = logging.getLogger(__name__)
+        logger.warning("upsert CORE participacion_viviendas falló: %s", exc)
+        core_sync = {"ok": False, "error": str(exc)}
+    result["core_sync"] = core_sync
+
     if user_id is not None:
         record_audit(
             int(user_id),

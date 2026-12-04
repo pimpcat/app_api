@@ -15,7 +15,10 @@ from inegi_watcher.sources import (
     indicadores_escolaridad,
     indicadores_analfabetismo,
     indicadores_nacimientos,
+    indicadores_participacion_vivh,
     indicadores_poblacion,
+    indicadores_poblacion_ocupada,
+    indicadores_servicios_vivh,
     indicadores_unidades_medicas,
     localidades_ageeml,
     marco_geoestadistico,
@@ -42,6 +45,9 @@ _SOURCES: Dict[str, Any] = {
     indicadores_nacimientos.SOURCE_ID: indicadores_nacimientos,
     indicadores_defunciones.SOURCE_ID: indicadores_defunciones,
     indicadores_unidades_medicas.SOURCE_ID: indicadores_unidades_medicas,
+    indicadores_participacion_vivh.SOURCE_ID: indicadores_participacion_vivh,
+    indicadores_servicios_vivh.SOURCE_ID: indicadores_servicios_vivh,
+    indicadores_poblacion_ocupada.SOURCE_ID: indicadores_poblacion_ocupada,
 }
 
 
@@ -162,6 +168,36 @@ def normalize_source_id(source_id: str | None) -> str:
         "indicator_unidades_medicas",
     ):
         return indicadores_unidades_medicas.SOURCE_ID
+    if sid in (
+        "indicadores_participacion_vivh",
+        "participacion_vivh",
+        "participacion_viviendas",
+        "viv_participacion_vivh",
+        "part_por_vivh",
+        "cpv_vivienda",
+        "indicator_participacion_vivh",
+    ):
+        return indicadores_participacion_vivh.SOURCE_ID
+    if sid in (
+        "indicadores_servicios_vivh",
+        "servicios_vivh",
+        "servicios_viviendas",
+        "viv_servicios_vivh",
+        "por_redo_ener",
+        "cpv_servicios_vivh",
+        "indicator_servicios_vivh",
+    ):
+        return indicadores_servicios_vivh.SOURCE_ID
+    if sid in (
+        "indicadores_poblacion_ocupada",
+        "poblacion_ocupada",
+        "eco_poblacion_ocupada",
+        "pea_ocup",
+        "cpv_poblacion_ocupada",
+        "indicator_poblacion_ocupada",
+        "ocupada",
+    ):
+        return indicadores_poblacion_ocupada.SOURCE_ID
     if sid not in _SOURCES:
         return DEFAULT_SOURCE_ID
     return sid

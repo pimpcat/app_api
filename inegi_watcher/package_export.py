@@ -112,6 +112,7 @@ _INDICATOR_KINDS = frozenset(
         "indicator_edad_mediana",
         "indicator_escolaridad",
         "indicator_analfabetismo",
+        "indicator_poblacion_ocupada",
         "indicator_nacimientos",
         "indicator_defunciones",
         "indicator_unidades_medicas",
@@ -178,6 +179,7 @@ def _export_cache_matches_mold(path: Path, *, mold_scope: str, kind: str) -> boo
         "indicator_defunciones",
         "indicator_escolaridad",
         "indicator_analfabetismo",
+        "indicator_poblacion_ocupada",
     ):
         return True
     try:

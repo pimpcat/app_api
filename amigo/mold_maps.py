@@ -104,10 +104,14 @@ MOLD_TO_VALOR: dict[str, dict[str, Any]] = {
     },
     "viv_participacion_vivh": {
         "core_clave": "participacion_viviendas",
+        # Tasas propias (no reutilizar creci_00_10/creci_10_20 de población).
         "metrics": {
             "part_por_vivh": _m("2020"),
-            "creci_00_10": _m("2010"),
-            "creci_10_20": _m("2020"),
+            "creci_viv_pp_prev": _m("2010"),
+            "creci_viv_prev_latest": _m("2020"),
+            # Aliases legacy de molde viejo → mismas métricas nuevas si aún llegan.
+            "creci_00_10": _m("2010", clave="creci_viv_pp_prev"),
+            "creci_10_20": _m("2020", clave="creci_viv_prev_latest"),
         },
     },
     "viv_servicios_vivh": {
@@ -285,10 +289,58 @@ def _spec_from_catalog(template_id: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def _core_clave_hint(base: str) -> Optional[str]:
+    """core_clave desde mapa estático o catalog (sin armar metrics)."""
+    static = MOLD_TO_VALOR.get(base)
+    if static and static.get("core_clave"):
+        return str(static["core_clave"])
+    try:
+        from indicators_catalog_loader import load_indicators_catalog_raw
+
+        for ind in load_indicators_catalog_raw().get("indicators") or []:
+            if str(ind.get("id") or "") != base:
+                continue
+            amigo = ind.get("amigo") if isinstance(ind.get("amigo"), dict) else {}
+            return str(
+                ind.get("core_indicator_key")
+                or amigo.get("core_clave")
+                or (ind.get("refresh_mold") or {}).get("core_clave")
+                or ""
+            ).strip() or None
+    except Exception:
+        return None
+    return None
+
+
+def _merge_static_aliases(
+    preferred: dict[str, Any], static: Optional[dict[str, Any]]
+) -> dict[str, Any]:
+    """Conserva columnas alias del mapa fijo (moldes viejos) sin pisar claves Studio/CORE."""
+    if not static or not isinstance(static.get("metrics"), dict):
+        return preferred
+    merged = dict(preferred.get("metrics") or {})
+    for col, meta in static["metrics"].items():
+        if col not in merged:
+            merged[col] = meta
+    out = dict(preferred)
+    out["metrics"] = merged
+    src = str(preferred.get("source") or "dynamic")
+    if "static_aliases" not in src:
+        out["source"] = f"{src}+static_aliases"
+    if not out.get("core_clave") and static.get("core_clave"):
+        out["core_clave"] = static["core_clave"]
+    return out
+
+
 def mold_spec_for_template(template_id: str) -> Optional[dict[str, Any]]:
     """
     Acepta id municipal (`socio_poblacion`) o nacional (`socio_nacimientos__nacional`).
-    Orden: mapa fijo 17 → catalog/CORE dinámico (P5) → None.
+
+    Orden (Studio manda sobre el mapa fijo):
+      1) CORE (métricas actuales del Indicators Studio)
+      2) catalog.json refresh_mold / fields
+      3) MOLD_TO_VALOR estático
+    Los alias del mapa fijo se mezclan al final para moldes legacy.
     """
     tid = (template_id or "").strip()
     if not tid:
@@ -299,25 +351,86 @@ def mold_spec_for_template(template_id: str) -> Optional[dict[str, Any]]:
         scope = "nacional"
         base = tid[: -len("__nacional")]
 
-    if base in MOLD_TO_VALOR:
-        spec = dict(MOLD_TO_VALOR[base])
+    static = MOLD_TO_VALOR.get(base)
+    core_clave = _core_clave_hint(base)
+
+    dyn = _spec_from_core_clave(core_clave) if core_clave else None
+    if not (dyn and dyn.get("metrics")):
+        dyn = _spec_from_catalog(base)
+    if not (dyn and dyn.get("metrics")) and not core_clave:
+        dyn = _spec_from_core_clave(base)
+
+    if dyn and dyn.get("metrics"):
+        spec = _merge_static_aliases(dict(dyn), static)
+        spec["scope"] = scope
+        return spec
+
+    if static:
+        spec = dict(static)
         spec["scope"] = scope
         spec["source"] = "static_map"
         return spec
-
-    dyn = _spec_from_catalog(base)
-    if dyn:
-        dyn = dict(dyn)
-        dyn["scope"] = scope
-        return dyn
-
-    # Último intento: template_id == clave CORE
-    dyn = _spec_from_core_clave(base)
-    if dyn:
-        dyn = dict(dyn)
-        dyn["scope"] = scope
-        return dyn
     return None
+
+
+def role_metric_keys(
+    template_id: str,
+    *,
+    defaults: tuple[str, ...],
+    min_roles: int | None = None,
+) -> tuple[str, ...]:
+    """
+    Claves de molde por rol: principal primero, luego orden CORE.
+
+    Sirve a watchers (p. ej. vivh: part + 2 CAGR) para que un rename en
+    Indicators Studio se refleje al armar el XLSX sin hardcode.
+    """
+    needed = int(min_roles or len(defaults))
+    fallback = tuple(defaults[:needed]) if defaults else tuple()
+    try:
+        spec = mold_spec_for_template(template_id) or {}
+        core = str(spec.get("core_clave") or "").strip()
+        rows: list[dict[str, Any]] = []
+        if core:
+            from amigo.catalog_repository import CatalogRepository
+
+            rows = list(CatalogRepository().get_indicator_metrics(core) or [])
+        if len(rows) >= needed:
+            principal = next((r for r in rows if r.get("principal")), None)
+            others = [r for r in rows if not r.get("principal")]
+            others.sort(
+                key=lambda r: (
+                    int(r.get("orden") or 99),
+                    str(r.get("metrica_clave") or ""),
+                )
+            )
+            ordered: list[str] = []
+            if principal and principal.get("metrica_clave"):
+                ordered.append(str(principal["metrica_clave"]))
+            for r in others:
+                mk = str(r.get("metrica_clave") or "").strip()
+                if mk and mk not in ordered:
+                    ordered.append(mk)
+                if len(ordered) >= needed:
+                    break
+            if len(ordered) >= needed:
+                return tuple(ordered[:needed])
+
+        # Spec metrics 1:1 (sin alias) en orden de aparición
+        cols: list[str] = []
+        for col, meta in (spec.get("metrics") or {}).items():
+            if not isinstance(meta, dict):
+                continue
+            target = str(meta.get("metrica_clave") or col).strip()
+            if target != col:
+                continue  # alias legacy
+            if col not in cols:
+                cols.append(col)
+            if len(cols) >= needed:
+                return tuple(cols[:needed])
+    except Exception:
+        pass
+    return fallback
 
 
 def resolve_metric_clave(column: str, spec: dict[str, Any]) -> Optional[tuple[str, str]]:

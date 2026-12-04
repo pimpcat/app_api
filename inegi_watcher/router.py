@@ -353,6 +353,18 @@ def inegi_watcher_download(
                 from inegi_watcher.indicator_crecimiento_fetch import download_cpv_triple
 
                 return download_cpv_triple(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_participacion_vivh":
+                from inegi_watcher.indicator_participacion_vivh_fetch import (
+                    download_cpv_vivh_triple,
+                )
+
+                return download_cpv_vivh_triple(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_servicios_vivh":
+                from inegi_watcher.indicator_servicios_vivh_fetch import (
+                    download_cpv_servicios_iter_pair,
+                )
+
+                return download_cpv_servicios_iter_pair(force=bool(body.force))
             if pipeline_kind(source_id) == "indicator_edad_mediana":
                 from inegi_watcher.indicator_edad_mediana_fetch import download_cpv_latest
 
@@ -377,6 +389,12 @@ def inegi_watcher_download(
                 )
 
                 return download_cpv_analfabetismo_bundle(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_poblacion_ocupada":
+                from inegi_watcher.indicator_poblacion_ocupada_fetch import (
+                    download_cpv_poblacion_ocupada_pair,
+                )
+
+                return download_cpv_poblacion_ocupada_pair(force=bool(body.force))
             return download_state_zip(
                 upc=body.upc,
                 dry_run=bool(body.dry_run),
@@ -523,6 +541,26 @@ def inegi_watcher_inventory(
                     ),
                     "source_id": source_id,
                 }
+            if pipeline_kind(source_id) == "indicator_participacion_vivh":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Participación vivh: sin inventario SHP. "
+                        "Descargue CPV latest+prev+prev_prev (vivienda) y arme el molde."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_servicios_vivh":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Servicios vivh: sin inventario SHP. "
+                        "Descargue ITER entidad+00 y arme el molde."
+                    ),
+                    "source_id": source_id,
+                }
             if pipeline_kind(source_id) == "indicator_edad_mediana":
                 return {
                     "ok": True,
@@ -593,6 +631,17 @@ def inegi_watcher_inventory(
                         "Indicador Analfabetismo: sin inventario SHP. "
                         "Descargue Educación entidad+EUM (hoja 04) + prev alfabetismo "
                         "estatal y arme moldes municipal+nacional."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_poblacion_ocupada":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Población ocupada: sin inventario SHP. "
+                        "Descargue Características económicas entidad+EUM (hoja 04) "
+                        "y arme moldes municipal+nacional."
                     ),
                     "source_id": source_id,
                 }
@@ -717,6 +766,35 @@ async def inegi_watcher_clues_upload(
         raise http_error(500, str(exc), error="INEGI_WATCHER_CLUES_UPLOAD") from exc
 
 
+@router.post("/api/admin/inegi-watcher/servicios-vivh/upload")
+async def inegi_watcher_servicios_vivh_upload(
+    file: UploadFile = File(...),
+    service: str = Query(..., description="energia|agua|drenaje"),
+    source_id: str = Depends(_source_dep),
+    _user: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Fallback opcional: CSV/TSV OLAP. El flujo normal descarga ITER automático."""
+    sid = normalize_source_id(source_id or "indicadores_servicios_vivh")
+    if pipeline_kind(sid) != "indicator_servicios_vivh":
+        sid = "indicadores_servicios_vivh"
+    try:
+        content = await file.read()
+        with source_context(sid):
+            from inegi_watcher.indicator_servicios_vivh_fetch import (
+                save_uploaded_servicios_csv,
+            )
+
+            return save_uploaded_servicios_csv(
+                service=service,
+                filename=file.filename or f"{service}.csv",
+                content=content,
+            )
+    except ValueError as exc:
+        raise http_error(400, str(exc), error="INEGI_WATCHER_SERVICIOS_UPLOAD") from exc
+    except Exception as exc:
+        raise http_error(500, str(exc), error="INEGI_WATCHER_SERVICIOS_UPLOAD") from exc
+
+
 @router.post("/api/admin/inegi-watcher/rnc/upload")
 async def inegi_watcher_rnc_upload(
     file: UploadFile = File(...),
@@ -811,6 +889,18 @@ def _dispatch_package(body: PackageBody) -> Dict[str, Any]:
         )
 
         return package_indicator_crecimiento(force=bool(body.force))
+    if kind == "indicator_participacion_vivh":
+        from inegi_watcher.indicator_participacion_vivh_adapt import (
+            package_indicator_participacion_vivh,
+        )
+
+        return package_indicator_participacion_vivh(force=bool(body.force))
+    if kind == "indicator_servicios_vivh":
+        from inegi_watcher.indicator_servicios_vivh_adapt import (
+            package_indicator_servicios_vivh,
+        )
+
+        return package_indicator_servicios_vivh(force=bool(body.force))
     if kind == "indicator_edad_mediana":
         from inegi_watcher.indicator_edad_mediana_adapt import (
             package_indicator_edad_mediana,
@@ -847,6 +937,12 @@ def _dispatch_package(body: PackageBody) -> Dict[str, Any]:
         )
 
         return package_indicator_analfabetismo(force=bool(body.force))
+    if kind == "indicator_poblacion_ocupada":
+        from inegi_watcher.indicator_poblacion_ocupada_adapt import (
+            package_indicator_poblacion_ocupada,
+        )
+
+        return package_indicator_poblacion_ocupada(force=bool(body.force))
     return package_visor_for_bandeja(
         upc=body.upc, zip_path=body.zip_path, force=bool(body.force)
     )
@@ -1100,6 +1196,28 @@ def inegi_watcher_deliver(
                     cleanup=False,
                     user=user,
                 )
+            if pipeline_kind(source_id) == "indicator_participacion_vivh":
+                from inegi_watcher.indicator_participacion_vivh_deliver import (
+                    deliver_indicator_participacion_vivh,
+                )
+
+                return deliver_indicator_participacion_vivh(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_servicios_vivh":
+                from inegi_watcher.indicator_servicios_vivh_deliver import (
+                    deliver_indicator_servicios_vivh,
+                )
+
+                return deliver_indicator_servicios_vivh(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
             if pipeline_kind(source_id) == "indicator_edad_mediana":
                 from inegi_watcher.indicator_edad_mediana_deliver import (
                     deliver_indicator_edad_mediana,
@@ -1150,6 +1268,17 @@ def inegi_watcher_deliver(
                 )
 
                 return deliver_indicator_analfabetismo(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_poblacion_ocupada":
+                from inegi_watcher.indicator_poblacion_ocupada_deliver import (
+                    deliver_indicator_poblacion_ocupada,
+                )
+
+                return deliver_indicator_poblacion_ocupada(
                     package_id=body.package_id,
                     confirm=bool(body.confirm),
                     cleanup=False,

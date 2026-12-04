@@ -138,13 +138,36 @@ def upsert_core_indicator(payload: dict[str, Any]) -> dict[str, Any]:
                         (m_nombre, metrica_id),
                     )
                 else:
+                    # tipo_dato es NOT NULL en CORE: clonar de métrica plantilla.
                     cur.execute(
                         """
-                        INSERT INTO indicadores.metrica (clave, nombre)
-                        VALUES (%s, %s)
+                        INSERT INTO indicadores.metrica (clave, nombre, tipo_dato)
+                        SELECT %s, %s, COALESCE(
+                          (
+                            SELECT tipo_dato FROM indicadores.metrica
+                             WHERE clave = %s LIMIT 1
+                          ),
+                          (
+                            SELECT tipo_dato FROM indicadores.metrica
+                             WHERE clave IN (
+                               'creci_00_10', 'creci_10_20', 'part_por_vivh',
+                               'dist_porc', 'pob_tot'
+                             )
+                               AND tipo_dato IS NOT NULL
+                             ORDER BY CASE clave
+                               WHEN 'creci_00_10' THEN 1
+                               WHEN 'creci_10_20' THEN 2
+                               WHEN 'part_por_vivh' THEN 3
+                               WHEN 'dist_porc' THEN 4
+                               ELSE 5
+                             END
+                             LIMIT 1
+                          ),
+                          'numeric'
+                        )
                         RETURNING metrica_id
                         """,
-                        (m_clave, m_nombre),
+                        (m_clave, m_nombre, m_clave),
                     )
                     metrica_id = int((cur.fetchone() or {})["metrica_id"])
 

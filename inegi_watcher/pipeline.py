@@ -699,6 +699,95 @@ def run_full_pipeline(
         )
 
         pkg = package_indicator_crecimiento(force=bool(force_package))
+    elif kind == "indicator_participacion_vivh":
+        _step(
+            "download",
+            "Descargando tabulados CPV vivienda (latest + prev + prev_prev)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_participacion_vivh_fetch import download_cpv_vivh_triple
+
+        dl = download_cpv_vivh_triple(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": "Indicador Participación vivh: receta Excel → molde (sin inventario SHP).",
+            }
+        )
+
+        _step(
+            "package",
+            "Armando molde_viv_participacion_vivh.xlsx…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_participacion_vivh_adapt import (
+            package_indicator_participacion_vivh,
+        )
+
+        pkg = package_indicator_participacion_vivh(force=bool(force_package))
+    elif kind == "indicator_servicios_vivh":
+        _step(
+            "download",
+            "Descargando ITER CPV (entidad activa + nacional) servicios vivh…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_servicios_vivh_fetch import (
+            download_cpv_servicios_iter_pair,
+        )
+
+        dl = download_cpv_servicios_iter_pair(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition") or dl.get("year"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Servicios vivh: ITER entidad+00 → "
+                    "VPH_*/VIVPARH_CV (sin inventario SHP)."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando molde_viv_servicios_vivh.xlsx…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_servicios_vivh_adapt import (
+            package_indicator_servicios_vivh,
+        )
+
+        pkg = package_indicator_servicios_vivh(force=bool(force_package))
     elif kind == "indicator_edad_mediana":
         _step(
             "download",
@@ -975,6 +1064,54 @@ def run_full_pipeline(
         )
 
         pkg = package_indicator_analfabetismo(force=bool(force_package))
+    elif kind == "indicator_poblacion_ocupada":
+        _step(
+            "download",
+            "Descargando Características económicas entidad+EUM…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_poblacion_ocupada_fetch import (
+            download_cpv_poblacion_ocupada_pair,
+        )
+
+        dl = download_cpv_poblacion_ocupada_pair(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "year": dl.get("year"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Población ocupada: Características económicas hoja 04 "
+                    "(entidad mun×escolaridad + EUM pea_ocup)."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando moldes eco_poblacion_ocupada (+ nacional)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_poblacion_ocupada_adapt import (
+            package_indicator_poblacion_ocupada,
+        )
+
+        pkg = package_indicator_poblacion_ocupada(force=bool(force_package))
     else:
         _step(
             "download",
@@ -1038,6 +1175,9 @@ def run_full_pipeline(
                 "indicator_unidades_medicas",
                 "indicator_escolaridad",
                 "indicator_analfabetismo",
+                "indicator_participacion_vivh",
+                "indicator_servicios_vivh",
+                "indicator_poblacion_ocupada",
             )
             else "Aplicando a AMIGO (prepare+apply+bootstrap)…",
             progress=70,
@@ -1067,6 +1207,28 @@ def run_full_pipeline(
             )
 
             deliver_result = deliver_indicator_crecimiento(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_participacion_vivh":
+            from inegi_watcher.indicator_participacion_vivh_deliver import (
+                deliver_indicator_participacion_vivh,
+            )
+
+            deliver_result = deliver_indicator_participacion_vivh(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_servicios_vivh":
+            from inegi_watcher.indicator_servicios_vivh_deliver import (
+                deliver_indicator_servicios_vivh,
+            )
+
+            deliver_result = deliver_indicator_servicios_vivh(
                 package_id=str(package_id) if package_id else None,
                 confirm=True,
                 cleanup=do_cleanup,
@@ -1133,6 +1295,17 @@ def run_full_pipeline(
             )
 
             deliver_result = deliver_indicator_analfabetismo(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_poblacion_ocupada":
+            from inegi_watcher.indicator_poblacion_ocupada_deliver import (
+                deliver_indicator_poblacion_ocupada,
+            )
+
+            deliver_result = deliver_indicator_poblacion_ocupada(
                 package_id=str(package_id) if package_id else None,
                 confirm=True,
                 cleanup=do_cleanup,

@@ -22,7 +22,11 @@ NATIONAL_STATE_SPECS: dict[str, dict[str, Any]] = {
     "viv_participacion_vivh": {
         "core_clave": "participacion_viviendas",
         "sort_key": "part_por_vivh",
-        "metric_keys": ["part_por_vivh", "creci_00_10", "creci_10_20"],
+        "metric_keys": [
+            "part_por_vivh",
+            "creci_viv_pp_prev",
+            "creci_viv_prev_latest",
+        ],
         "variant": "vivienda_participacion",
         "cve_max": 85,
     },
@@ -213,8 +217,11 @@ def build_national_state_amigo(
         payload["nacional"] = (
             {
                 "nom_mun": "Nacional",
-                "creci_00_10": nat_metrics.get("creci_00_10"),
-                "creci_10_20": nat_metrics.get("creci_10_20"),
+                "creci_viv_pp_prev": nat_metrics.get("creci_viv_pp_prev"),
+                "creci_viv_prev_latest": nat_metrics.get("creci_viv_prev_latest"),
+                # compat lectura UI legacy
+                "creci_00_10": nat_metrics.get("creci_viv_pp_prev"),
+                "creci_10_20": nat_metrics.get("creci_viv_prev_latest"),
             }
             if nat_metrics
             else None
@@ -222,8 +229,10 @@ def build_national_state_amigo(
         payload["estatal"] = (
             {
                 "nom_mun": "Estatal",
-                "creci_00_10": ent_metrics.get("creci_00_10"),
-                "creci_10_20": ent_metrics.get("creci_10_20"),
+                "creci_viv_pp_prev": ent_metrics.get("creci_viv_pp_prev"),
+                "creci_viv_prev_latest": ent_metrics.get("creci_viv_prev_latest"),
+                "creci_00_10": ent_metrics.get("creci_viv_pp_prev"),
+                "creci_10_20": ent_metrics.get("creci_viv_prev_latest"),
             }
             if ent_metrics
             else None

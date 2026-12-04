@@ -96,7 +96,8 @@ def _merge_defaults(
     base = default_profile(sid)
     out = {**base, **(raw or {})}
     lk = raw.get("last_known") if isinstance(raw.get("last_known"), dict) else {}
-    out["last_known"] = {**base["last_known"], **(lk or {})}
+    base_lk = base.get("last_known") if isinstance(base.get("last_known"), dict) else {}
+    out["last_known"] = {**(base_lk or {}), **(lk or {})}
     out["source_id"] = sid
     out["source_key"] = str(out.get("source_key") or sid).strip() or sid
     # Recurrencia calendar (común a todas las fuentes; no requiere estar en cada default_profile).
@@ -331,7 +332,7 @@ def public_profile_view(
         "denue_edition_hint": p.get("denue_edition_hint"),
         "cve_ent": p.get("cve_ent"),
         "slug": p.get("slug"),
-        # Solo relevantes en indicadores_crecimiento (ignorados en otros perfiles).
+        # Relevantes en crecimiento y participación vivh (ignorados en otros perfiles).
         "period_years_prev_prev_to_prev": p.get("period_years_prev_prev_to_prev"),
         "period_years_prev_to_latest": p.get("period_years_prev_to_latest"),
         "template_id": p.get("template_id"),

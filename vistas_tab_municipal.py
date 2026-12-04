@@ -168,10 +168,32 @@ def build_vivienda_participacion_response(
 ) -> Dict[str, Any]:
     metrics: Sequence[MetricSpec] = [
         ("part_por_vivh", ("part_por_vivh", "PART_POR_VIVH", "partporvivh"), "float"),
-        ("creci_00_10", ("creci_00_10", "CRECI_00_10", "pcreci_00_10", "PCRECI_00_10", "creci_0010"), "float"),
-        ("creci_10_20", ("creci_10_20", "CRECI_10_20", "pcreci_10_20", "PCRECI_10_20", "creci_1020"), "float"),
+        (
+            "creci_viv_pp_prev",
+            (
+                "creci_viv_pp_prev",
+                "creci_00_10",
+                "CRECI_00_10",
+                "pcreci_00_10",
+                "PCRECI_00_10",
+                "creci_0010",
+            ),
+            "float",
+        ),
+        (
+            "creci_viv_prev_latest",
+            (
+                "creci_viv_prev_latest",
+                "creci_10_20",
+                "CRECI_10_20",
+                "pcreci_10_20",
+                "PCRECI_10_20",
+                "creci_1020",
+            ),
+            "float",
+        ),
     ]
-    fields = ("part_por_vivh", "creci_00_10", "creci_10_20")
+    fields = ("part_por_vivh", "creci_viv_pp_prev", "creci_viv_prev_latest")
     db_rows = _load_tab_municipal(conn, metrics)
     parsers = {a: p for a, _, p in metrics}
     nacional, estatal, municipios = _split_municipal_rows(
@@ -189,16 +211,20 @@ def build_vivienda_participacion_response(
     if nacional:
         out["nacional"] = {
             "nom_mun": nacional.get("nom_mun") or "Nacional",
-            "creci_00_10": nacional.get("creci_00_10"),
-            "creci_10_20": nacional.get("creci_10_20"),
+            "creci_viv_pp_prev": nacional.get("creci_viv_pp_prev"),
+            "creci_viv_prev_latest": nacional.get("creci_viv_prev_latest"),
+            "creci_00_10": nacional.get("creci_viv_pp_prev"),
+            "creci_10_20": nacional.get("creci_viv_prev_latest"),
         }
     else:
         out["nacional"] = None
     if estatal:
         out["estatal"] = {
             "nom_mun": estatal.get("nom_mun") or "Estatal",
-            "creci_00_10": estatal.get("creci_00_10"),
-            "creci_10_20": estatal.get("creci_10_20"),
+            "creci_viv_pp_prev": estatal.get("creci_viv_pp_prev"),
+            "creci_viv_prev_latest": estatal.get("creci_viv_prev_latest"),
+            "creci_00_10": estatal.get("creci_viv_pp_prev"),
+            "creci_10_20": estatal.get("creci_viv_prev_latest"),
         }
     else:
         out["estatal"] = None
