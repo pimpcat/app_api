@@ -9,6 +9,7 @@ from inegi_watcher.sources import (
     clues,
     colonias_dcah,
     denue,
+    indicadores_caracteristicas_economicas,
     indicadores_crecimiento,
     indicadores_defunciones,
     indicadores_edad_mediana,
@@ -19,6 +20,11 @@ from inegi_watcher.sources import (
     indicadores_poblacion,
     indicadores_poblacion_ocupada,
     indicadores_servicios_vivh,
+    indicadores_habitantes_por_policia,
+    indicadores_instituciones_admin,
+    indicadores_inversion_publica,
+    indicadores_superficie_agricultura,
+    indicadores_unidades_economicas,
     indicadores_unidades_medicas,
     localidades_ageeml,
     marco_geoestadistico,
@@ -45,9 +51,15 @@ _SOURCES: Dict[str, Any] = {
     indicadores_nacimientos.SOURCE_ID: indicadores_nacimientos,
     indicadores_defunciones.SOURCE_ID: indicadores_defunciones,
     indicadores_unidades_medicas.SOURCE_ID: indicadores_unidades_medicas,
+    indicadores_unidades_economicas.SOURCE_ID: indicadores_unidades_economicas,
     indicadores_participacion_vivh.SOURCE_ID: indicadores_participacion_vivh,
     indicadores_servicios_vivh.SOURCE_ID: indicadores_servicios_vivh,
     indicadores_poblacion_ocupada.SOURCE_ID: indicadores_poblacion_ocupada,
+    indicadores_caracteristicas_economicas.SOURCE_ID: indicadores_caracteristicas_economicas,
+    indicadores_superficie_agricultura.SOURCE_ID: indicadores_superficie_agricultura,
+    indicadores_inversion_publica.SOURCE_ID: indicadores_inversion_publica,
+    indicadores_instituciones_admin.SOURCE_ID: indicadores_instituciones_admin,
+    indicadores_habitantes_por_policia.SOURCE_ID: indicadores_habitantes_por_policia,
 }
 
 
@@ -60,7 +72,7 @@ def normalize_source_id(source_id: str | None) -> str:
         return colonias_dcah.SOURCE_ID
     if sid in ("ageeml", "localidades", "loc_punto", "c_loc_punto", "locs"):
         return localidades_ageeml.SOURCE_ID
-    if sid in ("denue", "c_denue", "directorio", "ue"):
+    if sid in ("denue", "c_denue", "directorio"):
         return denue.SOURCE_ID
     if sid in (
         "aps",
@@ -169,6 +181,16 @@ def normalize_source_id(source_id: str | None) -> str:
     ):
         return indicadores_unidades_medicas.SOURCE_ID
     if sid in (
+        "indicadores_unidades_economicas",
+        "unidades_economicas",
+        "eco_unidades_economicas",
+        "ue_den",
+        "ue",
+        "denue_indicador",
+        "indicator_unidades_economicas",
+    ):
+        return indicadores_unidades_economicas.SOURCE_ID
+    if sid in (
         "indicadores_participacion_vivh",
         "participacion_vivh",
         "participacion_viviendas",
@@ -198,6 +220,56 @@ def normalize_source_id(source_id: str | None) -> str:
         "ocupada",
     ):
         return indicadores_poblacion_ocupada.SOURCE_ID
+    if sid in (
+        "indicadores_caracteristicas_economicas",
+        "caracteristicas_economicas",
+        "eco_caracteristicas_economicas",
+        "ce_caracteristicas",
+        "ce_datos_abiertos",
+        "indicator_caracteristicas_economicas",
+        "pers_ocup",
+        "prod_brut",
+    ):
+        return indicadores_caracteristicas_economicas.SOURCE_ID
+    if sid in (
+        "indicadores_superficie_agricultura",
+        "superficie_agricultura",
+        "eco_superficie_agricultura",
+        "amca",
+        "amca_2016",
+        "amca_superficie",
+        "sup_cieloabtot",
+        "sup_sembrieg",
+        "indicator_superficie_agricultura",
+    ):
+        return indicadores_superficie_agricultura.SOURCE_ID
+    if sid in (
+        "indicadores_inversion_publica",
+        "inversion_publica",
+        "gov_inversion_publica",
+        "inv_publica",
+        "indicator_inversion_publica",
+        "total_inv",
+    ):
+        return indicadores_inversion_publica.SOURCE_ID
+    if sid in (
+        "indicadores_instituciones_admin",
+        "instituciones_admin",
+        "gov_instituciones_admin_publica",
+        "inst_admin",
+        "indicator_instituciones_admin",
+        "total_inst",
+    ):
+        return indicadores_instituciones_admin.SOURCE_ID
+    if sid in (
+        "indicadores_habitantes_por_policia",
+        "habitantes_por_policia",
+        "gov_habitantes_por_policia",
+        "hab_policia",
+        "habxpol",
+        "indicator_habitantes_por_policia",
+    ):
+        return indicadores_habitantes_por_policia.SOURCE_ID
     if sid not in _SOURCES:
         return DEFAULT_SOURCE_ID
     return sid

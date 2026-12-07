@@ -83,6 +83,15 @@ def run_dry_run(*, force: bool = False, accept_latest: bool = False) -> Dict[str
         from inegi_watcher.denue_fetch import run_denue_dry_run
 
         return run_denue_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_unidades_economicas" or scrape_mode in (
+        "denue_ue_indicator",
+        "denue_indicator",
+    ):
+        from inegi_watcher.indicator_unidades_economicas_fetch import (
+            run_ue_denue_dry_run,
+        )
+
+        return run_ue_denue_dry_run(force=force, accept_latest=accept_latest)
     if kind == "clues" or scrape_mode == "clues":
         from inegi_watcher.clues_fetch import run_clues_dry_run
 
@@ -124,6 +133,55 @@ def run_dry_run(*, force: bool = False, accept_latest: bool = False) -> Dict[str
         )
 
         return run_cpv_poblacion_ocupada_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_caracteristicas_economicas" or scrape_mode in (
+        "ce_datos_abiertos",
+        "ce_caracteristicas",
+    ):
+        from inegi_watcher.indicator_caracteristicas_economicas_fetch import (
+            run_ce_caracteristicas_dry_run,
+        )
+
+        return run_ce_caracteristicas_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_superficie_agricultura" or scrape_mode in (
+        "amca_tabulado",
+        "amca_2016",
+        "amca",
+    ):
+        from inegi_watcher.indicator_superficie_agricultura_fetch import (
+            run_amca_superficie_dry_run,
+        )
+
+        return run_amca_superficie_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_inversion_publica" or scrape_mode in (
+        "mec_integracion_24_10",
+        "mec_24_10",
+        "inversion_publica",
+    ):
+        from inegi_watcher.indicator_inversion_publica_fetch import (
+            run_inversion_publica_dry_run,
+        )
+
+        return run_inversion_publica_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_instituciones_admin" or scrape_mode in (
+        "cngmd_est_org_rec",
+        "cngmd_instituciones",
+        "instituciones_admin",
+    ):
+        from inegi_watcher.indicator_instituciones_admin_fetch import (
+            run_instituciones_admin_dry_run,
+        )
+
+        return run_instituciones_admin_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_habitantes_por_policia" or scrape_mode in (
+        "cngmd_rec_huma_sp",
+        "cngmd_habitantes_policia",
+        "habitantes_por_policia",
+    ):
+        from inegi_watcher.indicator_habitantes_por_policia_fetch import (
+            run_habitantes_por_policia_dry_run,
+        )
+
+        return run_habitantes_por_policia_dry_run(force=force, accept_latest=accept_latest)
     if kind == "indicator_nacimientos" or scrape_mode == "enr_microdatos":
         from inegi_watcher.indicator_nacimientos_fetch import run_enr_nacimientos_dry_run
 

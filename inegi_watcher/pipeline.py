@@ -1112,6 +1112,293 @@ def run_full_pipeline(
         )
 
         pkg = package_indicator_poblacion_ocupada(force=bool(force_package))
+    elif kind == "indicator_caracteristicas_economicas":
+        _step(
+            "download",
+            "Descargando Censos Económicos entidad+nacional (datos abiertos)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_caracteristicas_economicas_fetch import (
+            download_ce_caracteristicas_pair,
+        )
+
+        dl = download_ce_caracteristicas_pair(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "year": dl.get("year"),
+                "program_year": dl.get("program_year"),
+                "data_year": dl.get("data_year"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Características económicas: CE datos abiertos "
+                    "(CODIGO=TOTAL DE SECTOR, ID_ESTRATO vacío; UE/H001A/A111A)."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando molde eco_caracteristicas_economicas…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_caracteristicas_economicas_adapt import (
+            package_indicator_caracteristicas_economicas,
+        )
+
+        pkg = package_indicator_caracteristicas_economicas(force=bool(force_package))
+    elif kind == "indicator_unidades_economicas":
+        _step(
+            "download",
+            "Reusando/descargando ZIP DENUE estatal…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_unidades_economicas_fetch import (
+            download_ue_denue_zip,
+        )
+
+        dl = download_ue_denue_zip(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "path": dl.get("path"),
+                "reused_from": dl.get("reused_from"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Unidades económicas: conteo DENUE "
+                    "(geo.c_denue o ZIP) → ue_den."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando molde eco_unidades_economicas…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_unidades_economicas_adapt import (
+            package_indicator_unidades_economicas,
+        )
+
+        pkg = package_indicator_unidades_economicas(force=bool(force_package))
+    elif kind == "indicator_superficie_agricultura":
+        _step(
+            "download",
+            "Descargando AMCA cuadro 07 (XLSX)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_superficie_agricultura_fetch import (
+            download_amca_superficie_xlsx,
+        )
+
+        dl = download_amca_superficie_xlsx(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Superficie con agricultura: AMCA cuadro 07 → "
+                    "sup_cieloabtot / sembrada total·temporal·riego (entidad activa)."
+                ),
+            }
+        )
+
+        _step(
+            "package",
+            "Armando molde eco_superficie_agricultura…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_superficie_agricultura_adapt import (
+            package_indicator_superficie_agricultura,
+        )
+
+        pkg = package_indicator_superficie_agricultura(force=bool(force_package))
+    elif kind == "indicator_inversion_publica":
+        _step(
+            "download",
+            "Descargando cuadro 24.10 de la entidad activa…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_inversion_publica_fetch import (
+            download_inversion_publica_xls,
+        )
+
+        dl = download_inversion_publica_xls(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("data_year") or dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador Inversión pública: cuadro 24.10 → "
+                    "total_inv / gob_inv / desoc_inv / desec_inv / otras_inv "
+                    "(claves CORE por nombre; entidad activa)."
+                ),
+            }
+        )
+        _step(
+            "package",
+            "Armando molde gov_inversion_publica…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_inversion_publica_adapt import (
+            package_indicator_inversion_publica,
+        )
+
+        pkg = package_indicator_inversion_publica(force=bool(force_package))
+    elif kind == "indicator_instituciones_admin":
+        _step(
+            "download",
+            "Descargando tabulado CNGMD de estructura organizacional…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_instituciones_admin_fetch import (
+            download_instituciones_admin_xlsx,
+        )
+
+        dl = download_instituciones_admin_xlsx(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("data_year") or dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador instituciones admin: hojas 1 y 4 → "
+                    "total_inst / inst_central / inst_parampal / personal "
+                    "(entidad activa; nacional 00000; estatal CVE_MUN 000)."
+                ),
+            }
+        )
+        _step(
+            "package",
+            "Armando molde gov_instituciones_admin_publica…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_instituciones_admin_adapt import (
+            package_indicator_instituciones_admin,
+        )
+
+        pkg = package_indicator_instituciones_admin(force=bool(force_package))
+    elif kind == "indicator_habitantes_por_policia":
+        _step(
+            "download",
+            "Descargando Recursos humanos de Seguridad pública…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_habitantes_por_policia_fetch import (
+            download_habitantes_por_policia,
+        )
+
+        dl = download_habitantes_por_policia(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("data_year") or dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Indicador habitantes por policía: suma sexostt por municipio "
+                    "y población del censo latest (entidad activa)."
+                ),
+            }
+        )
+        _step(
+            "package",
+            "Armando molde gov_habitantes_por_policia…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_habitantes_por_policia_adapt import (
+            package_indicator_habitantes_por_policia,
+        )
+
+        pkg = package_indicator_habitantes_por_policia(force=bool(force_package))
     else:
         _step(
             "download",
@@ -1178,6 +1465,12 @@ def run_full_pipeline(
                 "indicator_participacion_vivh",
                 "indicator_servicios_vivh",
                 "indicator_poblacion_ocupada",
+                "indicator_caracteristicas_economicas",
+                "indicator_unidades_economicas",
+                "indicator_superficie_agricultura",
+                "indicator_inversion_publica",
+                "indicator_instituciones_admin",
+                "indicator_habitantes_por_policia",
             )
             else "Aplicando a AMIGO (prepare+apply+bootstrap)…",
             progress=70,
@@ -1306,6 +1599,72 @@ def run_full_pipeline(
             )
 
             deliver_result = deliver_indicator_poblacion_ocupada(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_caracteristicas_economicas":
+            from inegi_watcher.indicator_caracteristicas_economicas_deliver import (
+                deliver_indicator_caracteristicas_economicas,
+            )
+
+            deliver_result = deliver_indicator_caracteristicas_economicas(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_unidades_economicas":
+            from inegi_watcher.indicator_unidades_economicas_deliver import (
+                deliver_indicator_unidades_economicas,
+            )
+
+            deliver_result = deliver_indicator_unidades_economicas(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_superficie_agricultura":
+            from inegi_watcher.indicator_superficie_agricultura_deliver import (
+                deliver_indicator_superficie_agricultura,
+            )
+
+            deliver_result = deliver_indicator_superficie_agricultura(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_inversion_publica":
+            from inegi_watcher.indicator_inversion_publica_deliver import (
+                deliver_indicator_inversion_publica,
+            )
+
+            deliver_result = deliver_indicator_inversion_publica(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_instituciones_admin":
+            from inegi_watcher.indicator_instituciones_admin_deliver import (
+                deliver_indicator_instituciones_admin,
+            )
+
+            deliver_result = deliver_indicator_instituciones_admin(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_habitantes_por_policia":
+            from inegi_watcher.indicator_habitantes_por_policia_deliver import (
+                deliver_indicator_habitantes_por_policia,
+            )
+
+            deliver_result = deliver_indicator_habitantes_por_policia(
                 package_id=str(package_id) if package_id else None,
                 confirm=True,
                 cleanup=do_cleanup,

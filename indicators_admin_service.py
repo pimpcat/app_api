@@ -540,6 +540,532 @@ def patch_indicator_escolaridad_presentation(
     return result
 
 
+def patch_indicator_caracteristicas_economicas_presentation(
+    indicator_id: str,
+    *,
+    program_year: int,
+    data_year: int,
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Watcher Características económicas (CE): ficha/fuente con program_year + data_year."""
+    py = int(program_year)
+    dy = int(data_year)
+    if py < 1990 or py > 2100 or dy < 1990 or dy > 2100:
+        raise ValueError(f"años inválidos: program={program_year} data={data_year}")
+    iid = (indicator_id or "").strip() or "eco_caracteristicas_economicas"
+    fuente = (
+        f"INEGI. Censos Económicos {py}. Datos abiertos "
+        f"(referencia {dy}). https://www.inegi.org.mx/programas/ce/{py}/"
+    )
+    subtitle = f"UE, empleo y producción bruta (INEGI · Censos Económicos {py})"
+    title_table = f"Características económicas por municipios seleccionados {dy}"
+    footer = f"Fuente: {fuente}"
+
+    catalog = json.loads(json.dumps(load_indicators_catalog_raw()))
+    indicators = catalog.get("indicators") or []
+    idx = next((i for i, ind in enumerate(indicators) if ind.get("id") == iid), None)
+    if idx is None:
+        raise LookupError(f"Indicador no encontrado: {iid}")
+    before_entry = indicators[idx]
+    entry = json.loads(json.dumps(before_entry))
+
+    entry["subtitle"] = subtitle
+    presentation = (
+        entry.get("presentation") if isinstance(entry.get("presentation"), dict) else {}
+    )
+    presentation["title"] = title_table
+    presentation["footer"] = footer
+    presentation["sort_by"] = presentation.get("sort_by") or "prod_brut"
+    entry["presentation"] = presentation
+
+    md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    md["enabled"] = True
+    md["title"] = md.get("title") or "Características económicas"
+    md["periodicidad"] = md.get("periodicidad") or "Quinquenal"
+    md["unidad_medida"] = md.get("unidad_medida") or ""
+    md["fuente"] = fuente
+    md["fecha_final"] = str(dy)
+    if not md.get("nota_general"):
+        md["nota_general"] = (
+            "Los Censos Económicos se realizan cada cinco años (años terminados en 4 y 9). "
+            f"El programa {py} reporta la actividad económica del año {dy}."
+        )
+    entry["metadata"] = md
+
+    export = entry.get("export") if isinstance(entry.get("export"), dict) else {}
+    export["footer"] = footer
+    entry["export"] = export
+
+    entry["core_indicator_key"] = entry.get("core_indicator_key") or "caracteristicas_economicas"
+    amigo = entry.get("amigo") if isinstance(entry.get("amigo"), dict) else {}
+    amigo["core_clave"] = "caracteristicas_economicas"
+    entry["amigo"] = amigo
+    entry["refresh_mold"] = {
+        "core_clave": "caracteristicas_economicas",
+        "metrics": {
+            "ue": {"metrica_clave": "ue", "periodo": str(dy)},
+            "pers_ocup": {"metrica_clave": "pers_ocup", "periodo": str(dy)},
+            "prod_brut": {"metrica_clave": "prod_brut", "periodo": str(dy)},
+        },
+    }
+
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    indicators[idx] = entry
+    catalog["indicators"] = indicators
+    result = save_indicators_catalog(catalog)
+    result["ok"] = True
+    result["indicator_id"] = iid
+    result["subtitle"] = subtitle
+    result["fuente"] = fuente
+    result["periodo"] = str(dy)
+    result["program_year"] = py
+    result["data_year"] = dy
+    if user_id is not None:
+        record_audit(
+            int(user_id),
+            "update_indicator",
+            iid,
+            _indicator_audit_snapshot(before_entry),
+            _indicator_audit_snapshot(entry),
+        )
+    return result
+
+
+def patch_indicator_unidades_economicas_presentation(
+    indicator_id: str,
+    *,
+    label_corto: str,
+    label_largo: str,
+    periodo: str,
+    edition: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Watcher Unidades económicas (DENUE): ficha/fuente con edición YYYY/MM."""
+    iid = (indicator_id or "").strip() or "eco_unidades_economicas"
+    corto = _clean_meta_text(label_corto, "label_corto") or "DENUE"
+    largo = _clean_meta_text(label_largo, "label_largo") or corto
+    year = str(periodo or "").strip()
+    ed = _clean_meta_text(edition, "edition") if edition else ""
+    pub = largo
+    fuente = (
+        f"INEGI. Directorio Estadístico Nacional de Unidades Económicas (DENUE) "
+        f"Interactivo, {largo.lower()}."
+    )
+    subtitle = f"DENUE por municipio · {corto}"
+    title_table = (
+        f"Unidades económicas por municipios seleccionados {year or corto}"
+    )
+
+    catalog = json.loads(json.dumps(load_indicators_catalog_raw()))
+    indicators = catalog.get("indicators") or []
+    idx = next((i for i, ind in enumerate(indicators) if ind.get("id") == iid), None)
+    if idx is None:
+        raise LookupError(f"Indicador no encontrado: {iid}")
+    before_entry = indicators[idx]
+    entry = json.loads(json.dumps(before_entry))
+
+    entry["subtitle"] = subtitle
+    presentation = (
+        entry.get("presentation") if isinstance(entry.get("presentation"), dict) else {}
+    )
+    presentation["title"] = title_table
+    presentation["footer"] = f"Fuente: {fuente}"
+    presentation["sort_by"] = presentation.get("sort_by") or "ue_den"
+    entry["presentation"] = presentation
+
+    md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    md["enabled"] = True
+    md["title"] = md.get("title") or "Unidades económicas"
+    md["periodicidad"] = md.get("periodicidad") or "Semestral"
+    md["unidad_medida"] = md.get("unidad_medida") or "Unidades económicas"
+    md["fuente"] = fuente
+    if year:
+        md["fecha_final"] = year
+    md["ultima_actualizacion"] = pub
+    if not md.get("nota_general"):
+        md["nota_general"] = (
+            "Conteo de establecimientos DENUE por municipio "
+            f"(edición {ed or corto}). Nacional no aplica (ZIP estatal)."
+        )
+    entry["metadata"] = md
+
+    export = entry.get("export") if isinstance(entry.get("export"), dict) else {}
+    export["footer"] = f"Fuente: {fuente}"
+    entry["export"] = export
+
+    entry["core_indicator_key"] = entry.get("core_indicator_key") or "unidades_economicas"
+    amigo = entry.get("amigo") if isinstance(entry.get("amigo"), dict) else {}
+    amigo["core_clave"] = "unidades_economicas"
+    entry["amigo"] = amigo
+    entry["refresh_mold"] = {
+        "core_clave": "unidades_economicas",
+        "metrics": {
+            "ue_den": {"metrica_clave": "ue_den", "periodo": year or ""},
+        },
+    }
+
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    indicators[idx] = entry
+    catalog["indicators"] = indicators
+    result = save_indicators_catalog(catalog)
+    result["ok"] = True
+    result["indicator_id"] = iid
+    result["subtitle"] = subtitle
+    result["fuente"] = fuente
+    result["periodo"] = year or None
+    result["edition"] = ed or None
+    result["published_at"] = pub or None
+    if user_id is not None:
+        record_audit(
+            int(user_id),
+            "update_indicator",
+            iid,
+            _indicator_audit_snapshot(before_entry),
+            _indicator_audit_snapshot(entry),
+        )
+    return result
+
+
+def patch_indicator_superficie_agricultura_presentation(
+    indicator_id: str,
+    *,
+    periodo: str,
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Watcher Superficie con agricultura (AMCA): ficha/fuente cuadro 07."""
+    iid = (indicator_id or "").strip() or "eco_superficie_agricultura"
+    year = str(periodo or "").strip() or "2016"
+    fuente = (
+        "INEGI. Actualización del marco censal agropecuario "
+        f"{year}. Cuadro AMCA_{year}_07."
+    )
+    subtitle = f"AMCA {year} · hectáreas"
+    title_table = "Superficie con agricultura por municipios seleccionados"
+
+    catalog = json.loads(json.dumps(load_indicators_catalog_raw()))
+    indicators = catalog.get("indicators") or []
+    idx = next((i for i, ind in enumerate(indicators) if ind.get("id") == iid), None)
+    if idx is None:
+        raise LookupError(f"Indicador no encontrado: {iid}")
+    before_entry = indicators[idx]
+    entry = json.loads(json.dumps(before_entry))
+
+    entry["subtitle"] = subtitle
+    presentation = (
+        entry.get("presentation") if isinstance(entry.get("presentation"), dict) else {}
+    )
+    presentation["title"] = title_table
+    presentation["footer"] = f"Fuente: {fuente}"
+    presentation["sort_by"] = presentation.get("sort_by") or "sup_sembrieg"
+    entry["presentation"] = presentation
+
+    md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    md["enabled"] = True
+    md["title"] = md.get("title") or "Superficie con agricultura"
+    md["periodicidad"] = md.get("periodicidad") or "Por evento"
+    md["unidad_medida"] = md.get("unidad_medida") or "Hectáreas"
+    md["fuente"] = fuente
+    md["fecha_final"] = year
+    md["ultima_actualizacion"] = f"AMCA {year}"
+    if not md.get("nota_general"):
+        md["nota_general"] = (
+            "Superficie a cielo abierto y sembrada estimada (temporal/riego) "
+            f"según AMCA {year} cuadro 07. La sembrada estimada corresponde a "
+            "cultivos del cuadro (no inventar día de corte)."
+        )
+    entry["metadata"] = md
+
+    export = entry.get("export") if isinstance(entry.get("export"), dict) else {}
+    export["footer"] = f"Fuente: {fuente}"
+    entry["export"] = export
+
+    entry["core_indicator_key"] = entry.get("core_indicator_key") or "superficie_agricultura"
+    amigo = entry.get("amigo") if isinstance(entry.get("amigo"), dict) else {}
+    amigo["core_clave"] = "superficie_agricultura"
+    entry["amigo"] = amigo
+    entry["refresh_mold"] = {
+        "core_clave": "superficie_agricultura",
+        "metrics": {
+            "sup_cieloabtot": {"metrica_clave": "sup_cieloabtot", "periodo": year},
+            "sup_sembtot": {"metrica_clave": "sup_sembtot", "periodo": year},
+            "sup_sembtemp": {"metrica_clave": "sup_sembtemp", "periodo": year},
+            "sup_sembrieg": {"metrica_clave": "sup_sembrieg", "periodo": year},
+        },
+    }
+
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    indicators[idx] = entry
+    catalog["indicators"] = indicators
+    result = save_indicators_catalog(catalog)
+    result["ok"] = True
+    result["indicator_id"] = iid
+    result["subtitle"] = subtitle
+    result["fuente"] = fuente
+    result["periodo"] = year
+    result["published_at"] = f"AMCA {year}"
+    if user_id is not None:
+        record_audit(
+            int(user_id),
+            "update_indicator",
+            iid,
+            _indicator_audit_snapshot(before_entry),
+            _indicator_audit_snapshot(entry),
+        )
+    return result
+
+
+def patch_indicator_inversion_publica_presentation(
+    indicator_id: str,
+    *,
+    periodo: str,
+    folder_year: str = "",
+    municipal_breakdown: bool = False,
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Ficha Inversión pública: año del dato y nota si no hay desglose municipal."""
+    iid = (indicator_id or "").strip() or "gov_inversion_publica"
+    year = str(periodo or "").strip()
+    edition = str(folder_year or year).strip()
+    fuente = (
+        "INEGI. México en cifras, Tabulados de Integración, "
+        f"{edition}. Cuadro 24.10."
+    )
+    subtitle = f"Miles de pesos · INEGI {year}" if year else "Miles de pesos"
+    nota = (
+        "Incluye el monto ejercido por municipio según finalidad."
+        if municipal_breakdown
+        else (
+            "Este apartado se refiere a la inversión con cobertura estatal "
+            "y no se muestra el desglose para cada municipio."
+        )
+    )
+    catalog = json.loads(json.dumps(load_indicators_catalog_raw()))
+    indicators = catalog.get("indicators") or []
+    idx = next((i for i, ind in enumerate(indicators) if ind.get("id") == iid), None)
+    if idx is None:
+        raise LookupError(f"Indicador no encontrado: {iid}")
+    before_entry = indicators[idx]
+    entry = json.loads(json.dumps(before_entry))
+    entry["subtitle"] = subtitle
+    presentation = entry.get("presentation") if isinstance(entry.get("presentation"), dict) else {}
+    presentation["footer"] = f"Fuente: {fuente}"
+    entry["presentation"] = presentation
+    md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    md["enabled"] = True
+    md["fuente"] = fuente
+    md["unidad_medida"] = md.get("unidad_medida") or "Miles de pesos"
+    md["fecha_final"] = year
+    md["ultima_actualizacion"] = f"INEGI {year}" if year else edition
+    md["nota_general"] = nota
+    md["notas"] = [{"periodo": year, "texto": nota}]
+    entry["metadata"] = md
+    export = entry.get("export") if isinstance(entry.get("export"), dict) else {}
+    export["footer"] = f"Fuente: {fuente}"
+    entry["export"] = export
+    if year:
+        entry["refresh_mold"] = {
+            "core_clave": "inversion_publica",
+            "metrics": {
+                key: {"metrica_clave": key, "periodo": year}
+                for key in (
+                    "total_inv",
+                    "gob_inv",
+                    "desoc_inv",
+                    "desec_inv",
+                    "otras_inv",
+                )
+            },
+        }
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    indicators[idx] = entry
+    catalog["indicators"] = indicators
+    result = save_indicators_catalog(catalog)
+    result["ok"] = True
+    result["indicator_id"] = iid
+    result["subtitle"] = subtitle
+    result["fuente"] = fuente
+    result["periodo"] = year
+    if user_id is not None:
+        record_audit(
+            int(user_id),
+            "update_indicator",
+            iid,
+            _indicator_audit_snapshot(before_entry),
+            _indicator_audit_snapshot(entry),
+        )
+    return result
+
+
+def patch_indicator_instituciones_admin_presentation(
+    indicator_id: str,
+    *,
+    periodo: str,
+    program_year: str = "",
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Ficha instituciones admin: pie de fuente, metadato y periodo del dato."""
+    iid = (indicator_id or "").strip() or "gov_instituciones_admin_publica"
+    year = str(periodo or "").strip()
+    program = str(program_year or year).strip()
+    fuente = (
+        "INEGI. Censo Nacional de Gobiernos Municipales y Demarcaciones "
+        f"Territoriales de la Ciudad de México {program}. Tabulados básicos, "
+        f"estructura organizacional y recursos. Cifras {year}."
+    )
+    subtitle = (
+        f"CNGMD {program} · instituciones y personal · {year}"
+        if program and year
+        else "Instituciones y personal"
+    )
+    nota = (
+        "Total, centralizada y paraestatal cuentan instituciones. "
+        f"Personal son personas adscritas. Referencia {year} (CNGMD {program}). "
+        "El nacional es CVE_GEO 00000 y el estatal es CVE_MUN 000 de la entidad."
+    )
+    catalog = json.loads(json.dumps(load_indicators_catalog_raw()))
+    indicators = catalog.get("indicators") or []
+    idx = next((i for i, ind in enumerate(indicators) if ind.get("id") == iid), None)
+    if idx is None:
+        raise LookupError(f"Indicador no encontrado: {iid}")
+    before_entry = indicators[idx]
+    entry = json.loads(json.dumps(before_entry))
+    entry["subtitle"] = subtitle
+    presentation = entry.get("presentation") if isinstance(entry.get("presentation"), dict) else {}
+    presentation["footer"] = f"Fuente: {fuente}"
+    entry["presentation"] = presentation
+    md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    md["enabled"] = True
+    md["fuente"] = fuente
+    md["unidad_medida"] = md.get("unidad_medida") or "Instituciones y personas"
+    md["fecha_final"] = year
+    md["ultima_actualizacion"] = f"CNGMD {program}" if program else year
+    md["nota_general"] = nota
+    md["notas"] = [{"periodo": year, "texto": nota}]
+    entry["metadata"] = md
+    export = entry.get("export") if isinstance(entry.get("export"), dict) else {}
+    export["footer"] = f"Fuente: {fuente}"
+    entry["export"] = export
+    if year:
+        entry["refresh_mold"] = {
+            "core_clave": "instituciones_administracion_publica",
+            "metrics": {
+                key: {"metrica_clave": key, "periodo": year}
+                for key in (
+                    "total_inst",
+                    "inst_central",
+                    "inst_parampal",
+                    "personal",
+                )
+            },
+        }
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    indicators[idx] = entry
+    catalog["indicators"] = indicators
+    result = save_indicators_catalog(catalog)
+    result["ok"] = True
+    result["indicator_id"] = iid
+    result["subtitle"] = subtitle
+    result["fuente"] = fuente
+    result["periodo"] = year
+    if user_id is not None:
+        record_audit(
+            int(user_id),
+            "update_indicator",
+            iid,
+            _indicator_audit_snapshot(before_entry),
+            _indicator_audit_snapshot(entry),
+        )
+    return result
+
+
+def patch_indicator_habitantes_por_policia_presentation(
+    indicator_id: str,
+    *,
+    periodo: str,
+    program_year: str = "",
+    census_year: str = "",
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Ficha habitantes por policía: pie, metadato, botón y periodos del dato."""
+    iid = (indicator_id or "").strip() or "gov_habitantes_por_policia"
+    year = str(periodo or "").strip()
+    program = str(program_year or year).strip()
+    census = str(census_year or "").strip()
+    fuente = (
+        "INEGI. Censo Nacional de Gobiernos Municipales y Demarcaciones "
+        f"Territoriales de la Ciudad de México {program}. Datos abiertos, "
+        f"Seguridad pública, Recursos humanos. Cifras {year}. "
+        f"Censo de Población y Vivienda {census}."
+    )
+    subtitle = (
+        f"CNGMD {program} · habitantes por policía · {year}"
+        if program and year
+        else "Habitantes por policía"
+    )
+    nota = (
+        f"Habitantes por policía = población del Censo {census} entre policías "
+        f"preventivos (suma de sexostt) con corte {year} (CNGMD {program}), "
+        "redondeado sin decimales. Si el municipio no reporta policías, "
+        "el valor es la población total."
+    )
+    catalog = json.loads(json.dumps(load_indicators_catalog_raw()))
+    indicators = catalog.get("indicators") or []
+    idx = next((i for i, ind in enumerate(indicators) if ind.get("id") == iid), None)
+    if idx is None:
+        raise LookupError(f"Indicador no encontrado: {iid}")
+    before_entry = indicators[idx]
+    entry = json.loads(json.dumps(before_entry))
+    entry["subtitle"] = subtitle
+    presentation = entry.get("presentation") if isinstance(entry.get("presentation"), dict) else {}
+    presentation["footer"] = f"Fuente: {fuente}"
+    if year:
+        presentation["title"] = (
+            f"Número de habitantes por policía en municipios seleccionados {year}"
+        )
+    entry["presentation"] = presentation
+    md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    md["enabled"] = True
+    md["fuente"] = fuente
+    md["unidad_medida"] = md.get("unidad_medida") or "Habitantes por policía"
+    md["fecha_final"] = year
+    md["ultima_actualizacion"] = f"CNGMD {program}" if program else year
+    md["nota_general"] = nota
+    md["notas"] = [{"periodo": year, "texto": nota}]
+    entry["metadata"] = md
+    export = entry.get("export") if isinstance(entry.get("export"), dict) else {}
+    export["footer"] = f"Fuente: {fuente}"
+    entry["export"] = export
+    if year:
+        pob_periodo = census or year
+        entry["refresh_mold"] = {
+            "core_clave": "habitantes_por_policia",
+            "metrics": {
+                "habxpol": {"metrica_clave": "habxpol", "periodo": year},
+                "pob_tot": {"metrica_clave": "pob_tot", "periodo": pob_periodo},
+                "pol_prev": {"metrica_clave": "pol_prev", "periodo": year},
+            },
+        }
+    validate_indicator_entry(entry, catalog.get("groups") or [])
+    indicators[idx] = entry
+    catalog["indicators"] = indicators
+    result = save_indicators_catalog(catalog)
+    result["ok"] = True
+    result["indicator_id"] = iid
+    result["subtitle"] = subtitle
+    result["fuente"] = fuente
+    result["periodo"] = year
+    result["census_year"] = census
+    if user_id is not None:
+        record_audit(
+            int(user_id),
+            "update_indicator",
+            iid,
+            _indicator_audit_snapshot(before_entry),
+            _indicator_audit_snapshot(entry),
+        )
+    return result
+
+
 def patch_indicator_poblacion_ocupada_presentation(
     indicator_id: str,
     *,

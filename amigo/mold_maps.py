@@ -152,37 +152,37 @@ MOLD_TO_VALOR: dict[str, dict[str, Any]] = {
     "eco_superficie_agricultura": {
         "core_clave": "superficie_agricultura",
         "metrics": {
-            "sup_cieloabtot": _m("2022"),
-            "sup_sembtot": _m("2022"),
-            "sup_sembtemp": _m("2022"),
-            "sup_sembrieg": _m("2022"),
+            "sup_cieloabtot": _m("2016"),
+            "sup_sembtot": _m("2016"),
+            "sup_sembtemp": _m("2016"),
+            "sup_sembrieg": _m("2016"),
         },
     },
     "gov_inversion_publica": {
         "core_clave": "inversion_publica",
         "metrics": {
-            "total_inv": _m("2022"),
-            "gob_inv": _m("2022"),
-            "desoc_inv": _m("2022"),
-            "desec_inv": _m("2022"),
-            "otras_inv": _m("2022"),
+            "total_inv": _m("2025"),
+            "gob_inv": _m("2025"),
+            "desoc_inv": _m("2025"),
+            "desec_inv": _m("2025"),
+            "otras_inv": _m("2025"),
         },
     },
     "gov_instituciones_admin_publica": {
         "core_clave": "instituciones_administracion_publica",
         "metrics": {
-            "total_inst": _m("2022"),
-            "inst_central": _m("2022"),
-            "inst_parampal": _m("2022"),
-            "personal": _m("2022"),
+            "total_inst": _m("2024"),
+            "inst_central": _m("2024"),
+            "inst_parampal": _m("2024"),
+            "personal": _m("2024"),
         },
     },
     "gov_habitantes_por_policia": {
         "core_clave": "habitantes_por_policia",
         "metrics": {
-            "habxpol": _m("2022"),
+            "habxpol": _m("2024"),
             "pob_tot": _m("2020"),
-            "pol_prev": _m("2022"),
+            "pol_prev": _m("2024"),
         },
     },
     # Solo panel Inicio (no hay vista de indicador dedicada).

@@ -395,6 +395,57 @@ def inegi_watcher_download(
                 )
 
                 return download_cpv_poblacion_ocupada_pair(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_caracteristicas_economicas":
+                from inegi_watcher.indicator_caracteristicas_economicas_fetch import (
+                    download_ce_caracteristicas_pair,
+                )
+
+                return download_ce_caracteristicas_pair(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
+            if pipeline_kind(source_id) == "indicator_unidades_economicas":
+                from inegi_watcher.indicator_unidades_economicas_fetch import (
+                    download_ue_denue_zip,
+                )
+
+                return download_ue_denue_zip(force=bool(body.force))
+            if pipeline_kind(source_id) == "indicator_superficie_agricultura":
+                from inegi_watcher.indicator_superficie_agricultura_fetch import (
+                    download_amca_superficie_xlsx,
+                )
+
+                return download_amca_superficie_xlsx(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
+            if pipeline_kind(source_id) == "indicator_inversion_publica":
+                from inegi_watcher.indicator_inversion_publica_fetch import (
+                    download_inversion_publica_xls,
+                )
+
+                return download_inversion_publica_xls(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
+            if pipeline_kind(source_id) == "indicator_instituciones_admin":
+                from inegi_watcher.indicator_instituciones_admin_fetch import (
+                    download_instituciones_admin_xlsx,
+                )
+
+                return download_instituciones_admin_xlsx(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
+            if pipeline_kind(source_id) == "indicator_habitantes_por_policia":
+                from inegi_watcher.indicator_habitantes_por_policia_fetch import (
+                    download_habitantes_por_policia,
+                )
+
+                return download_habitantes_por_policia(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
             return download_state_zip(
                 upc=body.upc,
                 dry_run=bool(body.dry_run),
@@ -581,6 +632,26 @@ def inegi_watcher_inventory(
                     ),
                     "source_id": source_id,
                 }
+            if pipeline_kind(source_id) == "indicator_instituciones_admin":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Instituciones administración pública: sin inventario SHP. "
+                        "Descargue el tabulado CNGMD y arme molde gov_instituciones_admin_publica."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_habitantes_por_policia":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Habitantes por policía: sin inventario SHP. "
+                        "Descargue Recursos humanos y arme molde gov_habitantes_por_policia."
+                    ),
+                    "source_id": source_id,
+                }
             if pipeline_kind(source_id) == "indicator_defunciones":
                 return {
                     "ok": True,
@@ -642,6 +713,48 @@ def inegi_watcher_inventory(
                         "Indicador Población ocupada: sin inventario SHP. "
                         "Descargue Características económicas entidad+EUM (hoja 04) "
                         "y arme moldes municipal+nacional."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_caracteristicas_economicas":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Características económicas: sin inventario SHP. "
+                        "Descargue ZIPs CE datos abiertos (entidad + nacional) "
+                        "y arme molde eco_caracteristicas_economicas."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_unidades_economicas":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Unidades económicas: sin inventario SHP. "
+                        "Reutilice ZIP/capa DENUE y arme molde eco_unidades_economicas."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_superficie_agricultura":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Superficie con agricultura: sin inventario SHP. "
+                        "Descargue AMCA cuadro 07 y arme molde eco_superficie_agricultura."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_inversion_publica":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Indicador Inversión pública: sin inventario SHP. "
+                        "Descargue el cuadro 24.10 de la entidad activa y arme "
+                        "molde gov_inversion_publica."
                     ),
                     "source_id": source_id,
                 }
@@ -943,6 +1056,42 @@ def _dispatch_package(body: PackageBody) -> Dict[str, Any]:
         )
 
         return package_indicator_poblacion_ocupada(force=bool(body.force))
+    if kind == "indicator_caracteristicas_economicas":
+        from inegi_watcher.indicator_caracteristicas_economicas_adapt import (
+            package_indicator_caracteristicas_economicas,
+        )
+
+        return package_indicator_caracteristicas_economicas(force=bool(body.force))
+    if kind == "indicator_unidades_economicas":
+        from inegi_watcher.indicator_unidades_economicas_adapt import (
+            package_indicator_unidades_economicas,
+        )
+
+        return package_indicator_unidades_economicas(force=bool(body.force))
+    if kind == "indicator_superficie_agricultura":
+        from inegi_watcher.indicator_superficie_agricultura_adapt import (
+            package_indicator_superficie_agricultura,
+        )
+
+        return package_indicator_superficie_agricultura(force=bool(body.force))
+    if kind == "indicator_inversion_publica":
+        from inegi_watcher.indicator_inversion_publica_adapt import (
+            package_indicator_inversion_publica,
+        )
+
+        return package_indicator_inversion_publica(force=bool(body.force))
+    if kind == "indicator_instituciones_admin":
+        from inegi_watcher.indicator_instituciones_admin_adapt import (
+            package_indicator_instituciones_admin,
+        )
+
+        return package_indicator_instituciones_admin(force=bool(body.force))
+    if kind == "indicator_habitantes_por_policia":
+        from inegi_watcher.indicator_habitantes_por_policia_adapt import (
+            package_indicator_habitantes_por_policia,
+        )
+
+        return package_indicator_habitantes_por_policia(force=bool(body.force))
     return package_visor_for_bandeja(
         upc=body.upc, zip_path=body.zip_path, force=bool(body.force)
     )
@@ -1279,6 +1428,72 @@ def inegi_watcher_deliver(
                 )
 
                 return deliver_indicator_poblacion_ocupada(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_caracteristicas_economicas":
+                from inegi_watcher.indicator_caracteristicas_economicas_deliver import (
+                    deliver_indicator_caracteristicas_economicas,
+                )
+
+                return deliver_indicator_caracteristicas_economicas(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_unidades_economicas":
+                from inegi_watcher.indicator_unidades_economicas_deliver import (
+                    deliver_indicator_unidades_economicas,
+                )
+
+                return deliver_indicator_unidades_economicas(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_superficie_agricultura":
+                from inegi_watcher.indicator_superficie_agricultura_deliver import (
+                    deliver_indicator_superficie_agricultura,
+                )
+
+                return deliver_indicator_superficie_agricultura(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_inversion_publica":
+                from inegi_watcher.indicator_inversion_publica_deliver import (
+                    deliver_indicator_inversion_publica,
+                )
+
+                return deliver_indicator_inversion_publica(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_instituciones_admin":
+                from inegi_watcher.indicator_instituciones_admin_deliver import (
+                    deliver_indicator_instituciones_admin,
+                )
+
+                return deliver_indicator_instituciones_admin(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_habitantes_por_policia":
+                from inegi_watcher.indicator_habitantes_por_policia_deliver import (
+                    deliver_indicator_habitantes_por_policia,
+                )
+
+                return deliver_indicator_habitantes_por_policia(
                     package_id=body.package_id,
                     confirm=bool(body.confirm),
                     cleanup=False,
