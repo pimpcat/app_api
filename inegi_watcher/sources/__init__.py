@@ -22,6 +22,12 @@ from inegi_watcher.sources import (
     indicadores_servicios_vivh,
     indicadores_habitantes_por_policia,
     indicadores_instituciones_admin,
+    iter_localidades,
+    inv_manzanas,
+    indicadores_viviendas_particulares,
+    explorador_pobreza,
+    explorador_rezago,
+    explorador_marginacion,
     indicadores_inversion_publica,
     indicadores_superficie_agricultura,
     indicadores_unidades_economicas,
@@ -60,6 +66,12 @@ _SOURCES: Dict[str, Any] = {
     indicadores_inversion_publica.SOURCE_ID: indicadores_inversion_publica,
     indicadores_instituciones_admin.SOURCE_ID: indicadores_instituciones_admin,
     indicadores_habitantes_por_policia.SOURCE_ID: indicadores_habitantes_por_policia,
+    iter_localidades.SOURCE_ID: iter_localidades,
+    inv_manzanas.SOURCE_ID: inv_manzanas,
+    indicadores_viviendas_particulares.SOURCE_ID: indicadores_viviendas_particulares,
+    explorador_pobreza.SOURCE_ID: explorador_pobreza,
+    explorador_rezago.SOURCE_ID: explorador_rezago,
+    explorador_marginacion.SOURCE_ID: explorador_marginacion,
 }
 
 
@@ -270,6 +282,61 @@ def normalize_source_id(source_id: str | None) -> str:
         "indicator_habitantes_por_policia",
     ):
         return indicadores_habitantes_por_policia.SOURCE_ID
+    if sid in (
+        "iter_localidades",
+        "iter_localidad",
+        "iter",
+        "geo_iter",
+        "cpv_iter_localidades",
+    ):
+        return iter_localidades.SOURCE_ID
+    if sid in (
+        "inv_manzanas",
+        "inv_manzana",
+        "c_inv",
+        "manzanas_inv",
+        "inv",
+    ):
+        return inv_manzanas.SOURCE_ID
+    if sid in (
+        "indicadores_viviendas_particulares",
+        "viviendas_particulares",
+        "home_kpi_viviendas",
+        "vivpar_hab",
+        "tvivpar",
+        "cpv_iter_viviendas",
+    ):
+        return indicadores_viviendas_particulares.SOURCE_ID
+    if sid in (
+        "explorador_pobreza",
+        "pobreza",
+        "pobreza_poblacion",
+        "home_kpi_pobreza",
+        "pob_pobre",
+        "coneval_pobreza_municipal",
+    ):
+        return explorador_pobreza.SOURCE_ID
+    if sid in (
+        "explorador_rezago",
+        "rezago",
+        "rezago_social",
+        "grado_rezago_social",
+        "grad_rezsoc",
+        "grs",
+        "coneval_rezago_municipal",
+        "municipio_resumen_rezago",
+    ):
+        return explorador_rezago.SOURCE_ID
+    if sid in (
+        "explorador_marginacion",
+        "marginacion",
+        "grado_marginacion",
+        "grad_marg",
+        "gm_2020",
+        "conapo_marginacion_municipal",
+        "municipio_resumen_marginacion",
+    ):
+        return explorador_marginacion.SOURCE_ID
     if sid not in _SOURCES:
         return DEFAULT_SOURCE_ID
     return sid

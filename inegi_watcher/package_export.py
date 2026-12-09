@@ -6,8 +6,10 @@ staging/exports/{package_id}.xlsx. Fuera del pipe «Correr todo».
 
 from __future__ import annotations
 
+import csv
 import re
 import tempfile
+import threading
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +27,18 @@ def exports_root() -> Path:
     return staging_root() / "exports"
 
 
+def _csv_to_rows(path: Path) -> Tuple[List[str], List[List[str]]]:
+    """Lee el CSV del paquete como texto, para no perder ceros en las claves."""
+    with path.open(encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh)
+        try:
+            header = next(reader)
+        except StopIteration as exc:
+            raise ValueError(f"CSV_VACIO:{path.name}") from exc
+        rows = [list(row) for row in reader]
+    return [str(col) for col in header], rows
+
+
 def _safe_sheet_name(name: str, used: set) -> str:
     raw = re.sub(r"[\[\]\*\/\\\?\:]", "_", str(name or "capa").strip()) or "capa"
     base = raw[:31]
@@ -38,21 +52,41 @@ def _safe_sheet_name(name: str, used: set) -> str:
     return candidate
 
 
+# Punto / multipunto. Polígono y línea no se recorren: el XLSX es de atributos.
+_POINT_TYPES = {1, 8, 11, 18, 21, 28}
+_ILLEGAL_XLSX = re.compile(r"[\000-\010\013\014\016-\037]")
+_EXPORT_LOCK = threading.Lock()
+
+
 def _shape_xy(shape) -> Tuple[Optional[float], Optional[float]]:
-    """Centroide simple / punto: útil sin inflar el XLSX con WKT."""
+    """Solo capas de puntos: la primera coordenada, sin recorrer anillos."""
     try:
         points = getattr(shape, "points", None) or []
         if not points:
             return None, None
-        xs = [p[0] for p in points]
-        ys = [p[1] for p in points]
-        return (sum(xs) / len(xs), sum(ys) / len(ys))
+        x, y = points[0][0], points[0][1]
+        return (float(x), float(y))
     except Exception:  # noqa: BLE001
         return None, None
 
 
+def _xlsx_cell(value: Any, encoding: str) -> Any:
+    if isinstance(value, bytes):
+        try:
+            value = value.decode(encoding, errors="replace")
+        except Exception:  # noqa: BLE001
+            value = value.decode("latin-1", errors="replace")
+    if isinstance(value, str):
+        return _ILLEGAL_XLSX.sub("", value)
+    return value
+
+
 def _zip_shp_to_rows(zip_path: Path) -> Tuple[List[str], List[List[Any]]]:
-    """Lee un amigo_key.zip (SHP+sidecars) → headers + filas (attrs + x/y)."""
+    """Lee un amigo_key.zip.
+
+    Polígono y línea: todas las columnas del DBF, sin geometría.
+    Punto: las mismas columnas más x/y del punto.
+    """
     import shapefile  # pyshp
 
     with tempfile.TemporaryDirectory(prefix="iw_pkg_xlsx_") as tmp:
@@ -69,7 +103,6 @@ def _zip_shp_to_rows(zip_path: Path) -> Tuple[List[str], List[List[Any]]]:
                 encoding = cpg.read_text(encoding="ascii", errors="ignore").strip() or "utf-8"
             except Exception:  # noqa: BLE001
                 encoding = "utf-8"
-        # pyshp: stem sin extensión; encoding del .cpg si existe
         try:
             reader = shapefile.Reader(
                 str(shp.with_suffix("")),
@@ -77,26 +110,22 @@ def _zip_shp_to_rows(zip_path: Path) -> Tuple[List[str], List[List[Any]]]:
                 encodingErrors="replace",
             )
         except TypeError:
-            # pyshp antiguo sin encodingErrors
             reader = shapefile.Reader(str(shp.with_suffix("")), encoding=encoding)
         try:
-            field_names = [f[0] for f in reader.fields[1:]]  # skip DeletionFlag
-            headers = list(field_names) + ["x", "y"]
+            field_names = [str(f[0]).strip() for f in reader.fields[1:]]
+            is_point = int(getattr(reader, "shapeType", 0) or 0) in _POINT_TYPES
+            headers = list(field_names) + (["x", "y"] if is_point else [])
             rows: List[List[Any]] = []
-            for sr in reader.iterShapeRecords():
-                attrs = list(sr.record)
-                flat = []
-                for v in attrs:
-                    if isinstance(v, bytes):
-                        try:
-                            flat.append(v.decode(encoding, errors="replace"))
-                        except Exception:  # noqa: BLE001
-                            flat.append(v.decode("latin-1", errors="replace"))
-                    else:
-                        flat.append(v)
-                x, y = _shape_xy(sr.shape)
-                flat.extend([x, y])
-                rows.append(flat)
+            if is_point:
+                for sr in reader.iterShapeRecords():
+                    flat = [_xlsx_cell(v, encoding) for v in sr.record]
+                    x, y = _shape_xy(sr.shape)
+                    flat.extend([x, y])
+                    rows.append(flat)
+            else:
+                # iterRecords no abre los anillos del polígono.
+                for rec in reader.iterRecords():
+                    rows.append([_xlsx_cell(v, encoding) for v in rec])
             return headers, rows
         finally:
             try:
@@ -281,6 +310,37 @@ def build_package_xlsx(
             "message": "XLSX ya generado (caché). Use force=true para regenerar.",
         }
 
+    # Un solo armado a la vez: varios clics no vuelven a leer el mismo shape.
+    with _EXPORT_LOCK:
+        if out_path.is_file() and not force:
+            return {
+                "ok": True,
+                "status": "export_cached",
+                "package_id": pid,
+                "package_dir": str(pkg_dir),
+                "xlsx_path": str(out_path),
+                "bytes": out_path.stat().st_size,
+                "cached": True,
+                "mold": mold_scope,
+                "message": "XLSX ya generado (caché). Use force=true para regenerar.",
+            }
+        return _write_package_xlsx(
+            pkg_dir=pkg_dir,
+            manifest=manifest,
+            pid=pid,
+            out_path=out_path,
+            mold_scope=mold_scope,
+        )
+
+
+def _write_package_xlsx(
+    *,
+    pkg_dir: Path,
+    manifest: Dict[str, Any],
+    pid: str,
+    out_path: Path,
+    mold_scope: str,
+) -> Dict[str, Any]:
     items = manifest.get("items") or []
     if not isinstance(items, list) or not items:
         raise ValueError("MANIFEST_EMPTY_ITEMS")
@@ -309,7 +369,10 @@ def build_package_xlsx(
                 raise ValueError(f"PACKAGE_ZIP_MISSING:{file_name}")
             zip_path = alt
 
-        headers, rows = _zip_shp_to_rows(zip_path)
+        if zip_path.suffix.lower() == ".csv":
+            headers, rows = _csv_to_rows(zip_path)
+        else:
+            headers, rows = _zip_shp_to_rows(zip_path)
         sheet_name = _safe_sheet_name(amigo_key or zip_path.stem, used_sheets)
         ws = wb.create_sheet(title=sheet_name)
         ws.append(headers)
@@ -343,6 +406,7 @@ def build_package_xlsx(
         "xlsx_path": str(out_path),
         "bytes": out_path.stat().st_size,
         "cached": False,
+        "mold": mold_scope,
         "sheets": sheets_meta,
         "built_at": _utc_now_iso(),
         "message": f"XLSX listo ({len(sheets_meta)} hoja(s)) desde paquete {pid}.",

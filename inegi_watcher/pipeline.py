@@ -293,7 +293,11 @@ def run_full_pipeline(
         else (
             "Dry-run / probe ZIP DENUE…"
             if kind == "denue"
-            else "Dry-run / scrape latest canónico…"
+            else (
+                "Dry-run / manzanas INV…"
+                if kind == "inv_manzana"
+                else "Dry-run / scrape latest canónico…"
+            )
         ),
         progress=5,
         trigger=trigger,
@@ -1399,6 +1403,272 @@ def run_full_pipeline(
         )
 
         pkg = package_indicator_habitantes_por_policia(force=bool(force_package))
+    elif kind == "indicator_viviendas_particulares":
+        _step(
+            "download",
+            "Descargando ITER de viviendas de la entidad…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.indicator_viviendas_particulares_fetch import (
+            download_viviendas_particulares,
+        )
+
+        dl = download_viviendas_particulares(force=bool(force_download), background=False)
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(
+                "DOWNLOAD_FAILED:" + str(dl.get("message") or dl.get("status"))
+            )
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Viviendas particulares: totales municipales del ITER "
+                    "(VIVPAR_HAB y TVIVPAR) de la entidad activa."
+                ),
+            }
+        )
+        _step(
+            "package",
+            "Armando molde home_kpi_viviendas…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.indicator_viviendas_particulares_adapt import (
+            package_indicator_viviendas_particulares,
+        )
+
+        pkg = package_indicator_viviendas_particulares(force=bool(force_package))
+    elif kind == "indicator_pobreza":
+        _step(
+            "download",
+            "Descargando CSV completo de pobreza municipal…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.explorador_pobreza_fetch import download_pobreza
+
+        dl = download_pobreza(force=bool(force_download), background=False)
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(
+                "DOWNLOAD_FAILED:" + str(dl.get("message") or dl.get("status"))
+            )
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Población en pobreza: CSV nacional, año más reciente, "
+                    "pobreza_poblacion de la entidad activa."
+                ),
+            }
+        )
+        _step(
+            "package",
+            "Armando molde home_kpi_pobreza…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.explorador_pobreza_adapt import package_explorador_pobreza
+
+        pkg = package_explorador_pobreza(force=bool(force_package))
+    elif kind == "resumen_rezago":
+        _step(
+            "download",
+            "Descargando CSV de rezago social municipal 2020…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.explorador_rezago_fetch import download_rezago
+
+        dl = download_rezago(force=bool(force_download), background=False)
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(
+                "DOWNLOAD_FAILED:" + str(dl.get("message") or dl.get("status"))
+            )
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Rezago social: CSV nacional IRS 2020, "
+                    "grs de la entidad activa → municipio_resumen."
+                ),
+            }
+        )
+        _step(
+            "package",
+            "Armando molde municipio_resumen (grado_rezago_social)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.explorador_rezago_adapt import package_explorador_rezago
+
+        pkg = package_explorador_rezago(force=bool(force_package))
+    elif kind == "resumen_marginacion":
+        _step(
+            "download",
+            "Descargando base municipal de marginación (CONAPO)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.explorador_marginacion_fetch import download_marginacion
+
+        dl = download_marginacion(force=bool(force_download), background=False)
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(
+                "DOWNLOAD_FAILED:" + str(dl.get("message") or dl.get("status"))
+            )
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "Marginación: base nacional IMM, "
+                    "GM_YYYY de la entidad activa → municipio_resumen."
+                ),
+            }
+        )
+        _step(
+            "package",
+            "Armando molde municipio_resumen (grado_marginacion)…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.explorador_marginacion_adapt import (
+            package_explorador_marginacion,
+        )
+
+        pkg = package_explorador_marginacion(force=bool(force_package))
+    elif kind == "iter_localidad":
+        _step(
+            "download",
+            "Descargando ITER por localidad (XLSX)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.iter_localidad_fetch import download_iter_localidades
+
+        dl = download_iter_localidades(force=bool(force_download))
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "ITER por localidad: XLSX de la entidad, sin totales de "
+                    "entidad ni municipio, hacia geo.iter."
+                ),
+            }
+        )
+        _step(
+            "package",
+            "Armando paquete de localidades ITER…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.iter_localidad_adapt import package_iter_localidades
+
+        pkg = package_iter_localidades(force=bool(force_package))
+    elif kind == "inv_manzana":
+        _step(
+            "download",
+            "Descargando manzanas INV (SHP)…",
+            progress=20,
+            trigger=trigger,
+            upc=upc,
+        )
+        from inegi_watcher.inv_manzana_fetch import download_inv_manzanas
+
+        dl = download_inv_manzanas(force=bool(force_download), background=False)
+        steps.append(
+            {
+                "step": "download",
+                "status": dl.get("status"),
+                "ok": bool(dl.get("ok")),
+                "edition": dl.get("edition"),
+                "path": dl.get("path"),
+            }
+        )
+        if not dl.get("ok"):
+            raise RuntimeError(f"DOWNLOAD_FAILED:{dl.get('message') or dl.get('status')}")
+        steps.append(
+            {
+                "step": "inventory",
+                "status": "skipped_indicator",
+                "ok": True,
+                "message": (
+                    "INV manzanas: SHP de la entidad activa, sin frentes ni SCINCE, "
+                    "hacia geo.c_inv."
+                ),
+            }
+        )
+        _step(
+            "package",
+            "Empaquetando c_inv…",
+            progress=55,
+            trigger=trigger,
+        )
+        from inegi_watcher.inv_manzana_adapt import package_inv_manzanas
+
+        pkg = package_inv_manzanas(force=bool(force_package))
     else:
         _step(
             "download",
@@ -1451,7 +1721,11 @@ def run_full_pipeline(
     if deliver:
         _step(
             "deliver",
-            "Aplicando indicador (Data Refresh)…"
+            "Aplicando localidades ITER a geo.iter…"
+            if kind == "iter_localidad"
+            else "Aplicando manzanas INV a geo.c_inv…"
+            if kind == "inv_manzana"
+            else "Aplicando indicador (Data Refresh)…"
             if kind
             in (
                 "indicator_poblacion",
@@ -1471,6 +1745,10 @@ def run_full_pipeline(
                 "indicator_inversion_publica",
                 "indicator_instituciones_admin",
                 "indicator_habitantes_por_policia",
+                "indicator_viviendas_particulares",
+                "indicator_pobreza",
+                "resumen_rezago",
+                "resumen_marginacion",
             )
             else "Aplicando a AMIGO (prepare+apply+bootstrap)…",
             progress=70,
@@ -1670,6 +1948,55 @@ def run_full_pipeline(
                 cleanup=do_cleanup,
                 user=user_snap,
             )
+        elif kind == "indicator_viviendas_particulares":
+            from inegi_watcher.indicator_viviendas_particulares_deliver import (
+                deliver_indicator_viviendas_particulares,
+            )
+
+            deliver_result = deliver_indicator_viviendas_particulares(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "indicator_pobreza":
+            from inegi_watcher.explorador_pobreza_deliver import deliver_explorador_pobreza
+
+            deliver_result = deliver_explorador_pobreza(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "resumen_rezago":
+            from inegi_watcher.explorador_rezago_deliver import deliver_explorador_rezago
+
+            deliver_result = deliver_explorador_rezago(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "resumen_marginacion":
+            from inegi_watcher.explorador_marginacion_deliver import (
+                deliver_explorador_marginacion,
+            )
+
+            deliver_result = deliver_explorador_marginacion(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
+        elif kind == "iter_localidad":
+            from inegi_watcher.iter_localidad_deliver import deliver_iter_localidades
+
+            deliver_result = deliver_iter_localidades(
+                package_id=str(package_id) if package_id else None,
+                confirm=True,
+                cleanup=do_cleanup,
+                user=user_snap,
+            )
         else:
             deliver_result = deliver_local_package(
                 package_id=str(package_id) if package_id else None,
@@ -1721,9 +2048,14 @@ def run_full_pipeline(
     if deliver_result:
         if isinstance(deliver_result.get("deliver"), dict):
             deliver_report = deliver_result.get("deliver")
-        elif str(deliver_result.get("kind") or "") == "indicator_mold":
+        elif str(deliver_result.get("kind") or "") in (
+            "indicator_mold",
+            "resumen_mold",
+        ):
             deliver_report = deliver_result
         elif deliver_result.get("layers_applied") or deliver_result.get("scopes"):
+            deliver_report = deliver_result
+        elif deliver_result.get("ok") and deliver_result.get("apply"):
             deliver_report = deliver_result
     derived = (
         deliver_report.get("derived")

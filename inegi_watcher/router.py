@@ -446,6 +446,52 @@ def inegi_watcher_download(
                     force=bool(body.force),
                     background=bool(body.background) if not body.dry_run else False,
                 )
+            if pipeline_kind(source_id) == "iter_localidad":
+                from inegi_watcher.iter_localidad_fetch import download_iter_localidades
+
+                return download_iter_localidades(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
+            if pipeline_kind(source_id) == "inv_manzana":
+                from inegi_watcher.inv_manzana_fetch import download_inv_manzanas
+
+                return download_inv_manzanas(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
+            if pipeline_kind(source_id) == "indicator_viviendas_particulares":
+                from inegi_watcher.indicator_viviendas_particulares_fetch import (
+                    download_viviendas_particulares,
+                )
+
+                return download_viviendas_particulares(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
+            if pipeline_kind(source_id) == "indicator_pobreza":
+                from inegi_watcher.explorador_pobreza_fetch import download_pobreza
+
+                return download_pobreza(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
+            if pipeline_kind(source_id) == "resumen_rezago":
+                from inegi_watcher.explorador_rezago_fetch import download_rezago
+
+                return download_rezago(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
+            if pipeline_kind(source_id) == "resumen_marginacion":
+                from inegi_watcher.explorador_marginacion_fetch import (
+                    download_marginacion,
+                )
+
+                return download_marginacion(
+                    force=bool(body.force),
+                    background=bool(body.background) if not body.dry_run else False,
+                )
             return download_state_zip(
                 upc=body.upc,
                 dry_run=bool(body.dry_run),
@@ -649,6 +695,66 @@ def inegi_watcher_inventory(
                     "message": (
                         "Indicador Habitantes por policía: sin inventario SHP. "
                         "Descargue Recursos humanos y arme molde gov_habitantes_por_policia."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "iter_localidad":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "ITER por localidad: sin inventario SHP. "
+                        "Descargue el XLSX y arme el paquete de geo.iter."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "inv_manzana":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "INV manzanas: el empaquetado arma c_inv.zip directo. "
+                        "Descargue el shape de la pestaña INV."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_viviendas_particulares":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Viviendas particulares: sin inventario SHP. "
+                        "Descargue el ITER de la entidad y arme el molde de Inicio."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "indicator_pobreza":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Población en pobreza: sin inventario SHP. "
+                        "Descargue el CSV completo y arme el molde de Inicio."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "resumen_rezago":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Rezago social: sin inventario SHP. "
+                        "Descargue el CSV IRS 2020 y arme el molde de Inicio."
+                    ),
+                    "source_id": source_id,
+                }
+            if pipeline_kind(source_id) == "resumen_marginacion":
+                return {
+                    "ok": True,
+                    "status": "skipped_indicator",
+                    "message": (
+                        "Marginación: sin inventario SHP. "
+                        "Descargue la base municipal CONAPO (IMM) y arme el molde de Inicio."
                     ),
                     "source_id": source_id,
                 }
@@ -1092,6 +1198,34 @@ def _dispatch_package(body: PackageBody) -> Dict[str, Any]:
         )
 
         return package_indicator_habitantes_por_policia(force=bool(body.force))
+    if kind == "iter_localidad":
+        from inegi_watcher.iter_localidad_adapt import package_iter_localidades
+
+        return package_iter_localidades(force=bool(body.force))
+    if kind == "inv_manzana":
+        from inegi_watcher.inv_manzana_adapt import package_inv_manzanas
+
+        return package_inv_manzanas(force=bool(body.force))
+    if kind == "indicator_viviendas_particulares":
+        from inegi_watcher.indicator_viviendas_particulares_adapt import (
+            package_indicator_viviendas_particulares,
+        )
+
+        return package_indicator_viviendas_particulares(force=bool(body.force))
+    if kind == "indicator_pobreza":
+        from inegi_watcher.explorador_pobreza_adapt import package_explorador_pobreza
+
+        return package_explorador_pobreza(force=bool(body.force))
+    if kind == "resumen_rezago":
+        from inegi_watcher.explorador_rezago_adapt import package_explorador_rezago
+
+        return package_explorador_rezago(force=bool(body.force))
+    if kind == "resumen_marginacion":
+        from inegi_watcher.explorador_marginacion_adapt import (
+            package_explorador_marginacion,
+        )
+
+        return package_explorador_marginacion(force=bool(body.force))
     return package_visor_for_bandeja(
         upc=body.upc, zip_path=body.zip_path, force=bool(body.force)
     )
@@ -1494,6 +1628,59 @@ def inegi_watcher_deliver(
                 )
 
                 return deliver_indicator_habitantes_por_policia(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_viviendas_particulares":
+                from inegi_watcher.indicator_viviendas_particulares_deliver import (
+                    deliver_indicator_viviendas_particulares,
+                )
+
+                return deliver_indicator_viviendas_particulares(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "indicator_pobreza":
+                from inegi_watcher.explorador_pobreza_deliver import (
+                    deliver_explorador_pobreza,
+                )
+
+                return deliver_explorador_pobreza(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "resumen_rezago":
+                from inegi_watcher.explorador_rezago_deliver import (
+                    deliver_explorador_rezago,
+                )
+
+                return deliver_explorador_rezago(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "resumen_marginacion":
+                from inegi_watcher.explorador_marginacion_deliver import (
+                    deliver_explorador_marginacion,
+                )
+
+                return deliver_explorador_marginacion(
+                    package_id=body.package_id,
+                    confirm=bool(body.confirm),
+                    cleanup=False,
+                    user=user,
+                )
+            if pipeline_kind(source_id) == "iter_localidad":
+                from inegi_watcher.iter_localidad_deliver import deliver_iter_localidades
+
+                return deliver_iter_localidades(
                     package_id=body.package_id,
                     confirm=bool(body.confirm),
                     cleanup=False,

@@ -260,6 +260,9 @@ def apply_resumen_upload(
             "grad_marg",
             "grado_marg",
             "marginacion",
+            "gm_2020",
+            "gm2020",
+            "gm",
         ),
         "grado_rezago_social": (
             "grado_rezago_social",
@@ -267,6 +270,7 @@ def apply_resumen_upload(
             "grado_rezsoc",
             "rezago_social",
             "rezago",
+            "grs",
         ),
     }
     for field, als in aliases.items():

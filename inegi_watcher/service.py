@@ -182,6 +182,53 @@ def run_dry_run(*, force: bool = False, accept_latest: bool = False) -> Dict[str
         )
 
         return run_habitantes_por_policia_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "iter_localidad" or scrape_mode in (
+        "cpv_iter_localidades",
+        "iter_localidades",
+        "iter_localidad",
+    ):
+        from inegi_watcher.iter_localidad_fetch import run_iter_localidades_dry_run
+
+        return run_iter_localidades_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "inv_manzana" or scrape_mode in (
+        "inv_manzanas",
+        "inv_manzana",
+    ):
+        from inegi_watcher.inv_manzana_fetch import run_inv_manzanas_dry_run
+
+        return run_inv_manzanas_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "indicator_viviendas_particulares" or scrape_mode in (
+        "cpv_iter_viviendas",
+        "viviendas_particulares",
+    ):
+        from inegi_watcher.indicator_viviendas_particulares_fetch import (
+            run_viviendas_particulares_dry_run,
+        )
+
+        return run_viviendas_particulares_dry_run(
+            force=force, accept_latest=accept_latest
+        )
+    if kind == "indicator_pobreza" or scrape_mode in (
+        "coneval_pobreza_municipal",
+        "explorador_pobreza",
+    ):
+        from inegi_watcher.explorador_pobreza_fetch import run_pobreza_dry_run
+
+        return run_pobreza_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "resumen_rezago" or scrape_mode in (
+        "coneval_rezago_municipal",
+        "explorador_rezago",
+    ):
+        from inegi_watcher.explorador_rezago_fetch import run_rezago_dry_run
+
+        return run_rezago_dry_run(force=force, accept_latest=accept_latest)
+    if kind == "resumen_marginacion" or scrape_mode in (
+        "conapo_marginacion_municipal",
+        "explorador_marginacion",
+    ):
+        from inegi_watcher.explorador_marginacion_fetch import run_marginacion_dry_run
+
+        return run_marginacion_dry_run(force=force, accept_latest=accept_latest)
     if kind == "indicator_nacimientos" or scrape_mode == "enr_microdatos":
         from inegi_watcher.indicator_nacimientos_fetch import run_enr_nacimientos_dry_run
 

@@ -14,6 +14,12 @@ SPATIAL_TARGETS: Dict[str, Dict[str, str]] = {
         "label": "DENUE (unidades económicas)",
         "group": "Servicios e instalaciones",
     },
+    "c_inv": {
+        "target_table": "c_inv",
+        "kind": "spatial_shp",
+        "label": "Manzanas INV",
+        "group": "Análisis",
+    },
     "c_clues": {
         "target_table": "c_clues",
         "kind": "spatial_shp",

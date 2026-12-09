@@ -140,7 +140,10 @@ def ensure_staging_schema() -> None:
 def list_indicator_templates() -> List[Dict[str, Any]]:
     """Plantillas: una entrada por (indicador × tabla destino municipal|nacional)."""
     from data_refresh.indicator_nacional import build_nacional_template_entry
-    from data_refresh.template_columns import build_metric_entries
+    from data_refresh.template_columns import (
+        build_metric_entries,
+        resolve_template_metric_column,
+    )
 
     cat = load_indicators_catalog_raw()
     out: List[Dict[str, Any]] = []
@@ -216,7 +219,25 @@ def list_indicator_templates() -> List[Dict[str, Any]]:
     ):
         if tid in seen:
             continue
-        headers = ["cve_mun", "nom_mun"] + [m["column"] for m in metrics]
+        resolved_metrics: List[Dict[str, Any]] = []
+        for m in metrics:
+            col = str(m.get("column") or m.get("key") or "").strip()
+            resolved, ok = resolve_template_metric_column(
+                T_TAB_MUNICIPAL, [col, str(m.get("key") or col)], col
+            )
+            resolved_metrics.append(
+                {
+                    **m,
+                    "column": col,
+                    "resolved_column": resolved if ok else None,
+                    "aliases": [col],
+                    "type": m.get("type") or "float",
+                    "in_database": ok,
+                }
+            )
+        headers = ["cve_mun", "nom_mun"] + [
+            m["column"] for m in resolved_metrics if m.get("in_database")
+        ]
         out.append(
             {
                 "id": tid,
@@ -228,9 +249,11 @@ def list_indicator_templates() -> List[Dict[str, Any]]:
                 "target_table": T_TAB_MUNICIPAL,
                 "scope": "municipal",
                 "key_columns": ["cve_mun", "nom_mun"],
-                "metrics": metrics,
+                "metrics": resolved_metrics,
                 "csv_headers_hint": ";".join(headers),
-                "metrics_in_db": len(metrics),
+                "metrics_in_db": sum(
+                    1 for m in resolved_metrics if m.get("in_database")
+                ),
             }
         )
 
@@ -773,18 +796,29 @@ def create_indicator_job_from_csv(
     nom_col = _find_csv_col(header_map, ("nom_mun", "municipio", "nombre", "NOM_MUN"))
 
     mapped_metrics: List[Dict[str, Any]] = []
+    present_without_column: List[str] = []
     for m in template.get("metrics") or []:
-        if not m.get("in_database") or not m.get("resolved_column"):
+        if not m.get("in_database"):
             continue
         csv_h = _find_csv_col(
             header_map,
             [m["column"], m.get("key") or "", *(m.get("aliases") or [])],
         )
+        if not m.get("resolved_column"):
+            if csv_h:
+                present_without_column.append(str(m.get("column") or m.get("key") or csv_h))
+            continue
         if not csv_h:
             continue
         mapped_metrics.append({**m, "csv_header": csv_h})
 
     if not mapped_metrics:
+        if present_without_column:
+            raise ValueError(
+                "CSV_METRICAS_SIN_COLUMNA: el archivo sí trae "
+                + ", ".join(present_without_column)
+                + ", pero la plantilla no tiene columna de destino resuelta."
+            )
         raise ValueError(
             "CSV_SIN_METRICAS: ninguna columna de la plantilla está en el archivo "
             f"(esperadas: {template.get('csv_headers_hint')})"
