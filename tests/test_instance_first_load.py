@@ -81,6 +81,13 @@ def test_only_if_new_retries_until_delivered():
     assert _delivered_edition(mark, "2025", None) is False
 
 
+def test_run_all_elapsed_seconds():
+    from inegi_watcher.run_all import _elapsed_seconds
+
+    assert _elapsed_seconds(None) is None
+    assert _elapsed_seconds("2026-12-11T12:00:00Z", "2026-12-11T12:05:30Z") == 330
+
+
 def test_run_all_state_shared_on_disk_and_interrupted_after_restart(tmp_path, monkeypatch):
     from inegi_watcher import download, run_all
 

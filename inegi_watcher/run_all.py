@@ -32,6 +32,25 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _elapsed_seconds(started_at: Optional[str], finished_at: Optional[str] = None) -> Optional[int]:
+    if not started_at:
+        return None
+    try:
+        t0 = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
+        t1 = (
+            datetime.fromisoformat(str(finished_at).replace("Z", "+00:00"))
+            if finished_at
+            else datetime.now(timezone.utc)
+        )
+        if t0.tzinfo is None:
+            t0 = t0.replace(tzinfo=timezone.utc)
+        if t1.tzinfo is None:
+            t1 = t1.replace(tzinfo=timezone.utc)
+        return max(0, int((t1 - t0).total_seconds()))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _run_key() -> str:
     from amigo.session_instance import get_instance_key
 
@@ -93,7 +112,13 @@ def run_all_status() -> Dict[str, Any]:
     st = _load(key)
     if not st:
         return {"ok": True, "status": "idle", "instance_key": key}
-    return {"ok": True, **st}
+    out = {**st}
+    if out.get("status") == "running":
+        out["elapsed_seconds"] = _elapsed_seconds(out.get("started_at"))
+        out["current_elapsed_seconds"] = _elapsed_seconds(out.get("current_started_at"))
+    elif out.get("elapsed_seconds") is None:
+        out["elapsed_seconds"] = _elapsed_seconds(out.get("started_at"), out.get("finished_at"))
+    return {"ok": True, **out}
 
 
 def start_run_all(
@@ -162,6 +187,7 @@ def start_run_all(
             except Exception as exc:  # noqa: BLE001
                 logger.exception("run_all %s source=%s", key, sid)
                 ok, status, msg = False, "error", str(exc)[:300]
+            finished = _now()
             state["results"].append(
                 {
                     "source_id": sid,
@@ -169,15 +195,19 @@ def start_run_all(
                     "status": status,
                     "message": msg,
                     "started_at": started,
-                    "finished_at": _now(),
+                    "finished_at": finished,
+                    "elapsed_seconds": _elapsed_seconds(started, finished),
                 }
             )
             state["done"] += 1
+            state["elapsed_seconds"] = _elapsed_seconds(state.get("started_at"), finished)
             _save(state)
+        finished_at = _now()
         state.update(
             current=None,
             status="finished",
-            finished_at=_now(),
+            finished_at=finished_at,
+            elapsed_seconds=_elapsed_seconds(state.get("started_at"), finished_at),
             failed=[r["source_id"] for r in state["results"] if not r["ok"]],
         )
         _save(state)
