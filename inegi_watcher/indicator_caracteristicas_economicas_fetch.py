@@ -583,8 +583,10 @@ def download_ce_caracteristicas_pair(
                         }
                     )
 
-        t = threading.Thread(
-            target=_worker, name=f"inegi-watcher-ce-{sid}", daemon=True
+        from inegi_watcher.context import context_thread
+
+        t = context_thread(
+            _worker, name=f"inegi-watcher-ce-{sid}", daemon=True
         )
         _ce_download_thread = t
         t.start()

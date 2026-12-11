@@ -683,8 +683,10 @@ def download_state_zip(
                         }
                     )
 
-        t = threading.Thread(
-            target=_denue_worker, name=f"inegi-watcher-denue-{sid}", daemon=True
+        from inegi_watcher.context import context_thread
+
+        t = context_thread(
+            _denue_worker, name=f"inegi-watcher-denue-{sid}", daemon=True
         )
         t.start()
         write_progress(
@@ -801,8 +803,10 @@ def download_state_zip(
                             }
                         )
 
-            t = threading.Thread(
-                target=_worker, name=f"inegi-watcher-ageeml-{sid}", daemon=True
+            from inegi_watcher.context import context_thread
+
+            t = context_thread(
+                _worker, name=f"inegi-watcher-ageeml-{sid}", daemon=True
             )
             _download_threads[sid] = t
             t.start()
@@ -914,8 +918,10 @@ def download_state_zip(
                         }
                     )
 
-        t = threading.Thread(
-            target=_worker, name=f"inegi-watcher-download-{sid}", daemon=True
+        from inegi_watcher.context import context_thread
+
+        t = context_thread(
+            _worker, name=f"inegi-watcher-download-{sid}", daemon=True
         )
         _download_threads[sid] = t
         t.start()

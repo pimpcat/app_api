@@ -8,12 +8,15 @@ se prefieren los nombres físicos reales de `tab_*`.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, List, Optional, Sequence, Tuple
 
 from column_resolver import resolve_column
 from tables import SCHEMA, T_TAB_MUNICIPAL, T_TAB_NACIONAL
 
 logger = logging.getLogger("data_refresh.template_columns")
+
+_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 
 
 def resolve_template_metric_column(
@@ -34,11 +37,15 @@ def resolve_template_metric_column(
     except Exception as exc:
         logger.debug("resolve legacy %s.%s: %s", table, col, exc)
 
-    # Contrato catálogo (amigo_only / GRO sin tab_*)
-    fallback = (col or (alias_list[0] if alias_list else "")).strip()
-    if not fallback:
-        return "", False
-    return fallback, True
+    # Contrato catálogo (amigo_only / GRO sin tab_*): el nombre va a una columna de staging.
+    for cand in [col, *alias_list]:
+        name = (cand or "").strip().lower()
+        if _IDENT_RE.match(name):
+            return name, True
+    slug = re.sub(r"[^a-z0-9]+", "_", (col or "").strip().lower()).strip("_")
+    if _IDENT_RE.match(slug):
+        return slug, True
+    return "", False
 
 
 def build_metric_entries(
@@ -63,6 +70,8 @@ def build_metric_entries(
         if not col:
             continue
         aliases = [col] + list(f.get("column_aliases") or [])
+        if f.get("key"):
+            aliases.append(str(f["key"]))
         resolved, ok = resolve_template_metric_column(table, aliases, col)
         out.append(
             {

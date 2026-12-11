@@ -65,6 +65,19 @@ def pipeline_busy(source_id: Optional[str] = None) -> bool:
     return bool(t and t.is_alive())
 
 
+def pipeline_busy_any_worker(source_id: Optional[str] = None) -> bool:
+    """Como pipeline_busy, pero también ve el «Correr todo» que corre en otro worker."""
+    sid = source_id or get_source_id()
+    if pipeline_busy(sid):
+        return True
+    try:
+        from inegi_watcher.run_all import run_all_current_source
+
+        return run_all_current_source() == sid
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _progress_age_seconds(progress: Dict[str, Any]) -> Optional[float]:
     raw = str(progress.get("updated_at") or "").strip()
     if not raw:
@@ -80,11 +93,26 @@ def _progress_age_seconds(progress: Dict[str, Any]) -> Optional[float]:
         return None
 
 
+def _delivered_edition(profile: Dict[str, Any], upc: Optional[str], corte: Optional[str]) -> bool:
+    """True si el último pipe completo con entrega fue de esta edición (no solo aceptada)."""
+    mark = profile.get("last_pipeline_delivered")
+    if not isinstance(mark, dict):
+        last = profile.get("last_pipeline")
+        if not (isinstance(last, dict) and last.get("status") == "pipeline_done"):
+            return False
+        mark = last
+    for want, key in ((upc, "upc"), (corte, "corte")):
+        got = str(mark.get(key) or "").strip()
+        if want and got and got != str(want).strip():
+            return False
+    return True
+
+
 def last_pipeline_payload() -> Dict[str, Any]:
     profile = load_profile()
     last = profile.get("last_pipeline") if isinstance(profile.get("last_pipeline"), dict) else None
     progress = read_pipeline_progress()
-    busy = pipeline_busy()
+    busy = pipeline_busy_any_worker()
     # Progreso huérfano solo si lleva rato sin hilo vivo.
     # Importante: no marcar al instante (carrera con multi-worker / poll GET).
     stale_statuses = (
@@ -260,8 +288,10 @@ def run_full_pipeline(
                     "progress": read_pipeline_progress(),
                     "async": True,
                 }
-            t = threading.Thread(
-                target=_worker, name=f"inegi-watcher-pipeline-{sid}", daemon=True
+            from inegi_watcher.context import context_thread
+
+            t = context_thread(
+                _worker, name=f"inegi-watcher-pipeline-{sid}", daemon=True
             )
             _pipe_threads[sid] = t
             t.start()
@@ -312,6 +342,14 @@ def run_full_pipeline(
         (latest or {}).get("corte") or (latest or {}).get("edition") or ""
     ).strip() or None
 
+    if only_if_new and not is_new and not _delivered_edition(load_profile(), upc, corte):
+        is_new = True
+        _step(
+            "dry_run",
+            "Edición conocida pero sin entrega completa en esta instancia; se reintenta…",
+            progress=8,
+            trigger=trigger,
+        )
     if only_if_new and not is_new:
         msg = "Sin novedad vs last_known; pipe detenido (only_if_new)."
         summary = {
@@ -2153,6 +2191,12 @@ def run_full_pipeline(
             "is_new": False,
             "accepted_latest": True,
             "latest": latest_snap,
+        }
+    if deliver:
+        profile["last_pipeline_delivered"] = {
+            "upc": upc,
+            "corte": corte,
+            "finished_at": summary["finished_at"],
         }
     save_profile(profile)
     try:

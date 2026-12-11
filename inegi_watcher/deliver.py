@@ -220,10 +220,44 @@ def load_deliver_report(package_id: Optional[str] = None) -> Optional[Dict[str, 
         return None
 
 
+_RUNNING_DELIVER = ("queued", "starting", "preparing", "comparing", "applying", "bootstrap", "derived")
+# Sin hilo vivo (deliver ni pipe) y sin latido: la API se reinició a media entrega.
+_STALE_DELIVER_SEC = 300
+
+
+def _mark_stale_deliver(progress: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(progress, dict) or str(progress.get("status") or "") not in _RUNNING_DELIVER:
+        return progress
+    from inegi_watcher.pipeline import _progress_age_seconds, pipeline_busy_any_worker
+
+    if _deliver_busy() or pipeline_busy_any_worker():
+        return progress
+    age = _progress_age_seconds(progress)
+    if age is None or age < _STALE_DELIVER_SEC:
+        return progress
+    stale = {
+        **progress,
+        "status": "error",
+        "phase": "error",
+        "label": (
+            "Entrega interrumpida (la API se reinició o el hilo murió). "
+            "Vuelva a pulsar «Aplicar a AMIGO» o «Correr todo»."
+        ),
+        "error": "STALE_DELIVER_PROGRESS",
+        "stale_after_seconds": int(age),
+        "updated_at": _utc_now_iso(),
+    }
+    try:
+        write_deliver_progress(stale)
+    except Exception:  # noqa: BLE001
+        logger.warning("no se pudo marcar deliver huérfano")
+    return stale
+
+
 def last_deliver_payload() -> Dict[str, Any]:
     profile = load_profile()
     last = profile.get("last_deliver") if isinstance(profile.get("last_deliver"), dict) else None
-    progress = read_deliver_progress()
+    progress = _mark_stale_deliver(read_deliver_progress())
     # Preferir reporte en disco (más completo); enriquecer jobs si hace falta
     report = None
     pid = None
@@ -342,6 +376,28 @@ def load_local_manifest(pkg_dir: Path) -> Dict[str, Any]:
     return data
 
 
+def assert_package_matches_instance(
+    manifest: Dict[str, Any], *, user: Optional[Dict[str, Any]] = None
+) -> None:
+    """Un paquete de la entidad X nunca se aplica en la instancia de la entidad Y."""
+    from amigo.session_instance import ent_from_connection_key
+    from inegi_watcher.territory import session_instance_ent
+
+    pkg_ent = str((manifest or {}).get("cve_ent") or "").strip()
+    if not pkg_ent:
+        return
+    pkg_ent = pkg_ent.zfill(2)[-2:]
+    if pkg_ent == "00":
+        return
+    ck = str((user or {}).get("connection_key") or "").strip()
+    dest = ent_from_connection_key(ck) or session_instance_ent()
+    if dest and dest != pkg_ent:
+        raise ValueError(
+            f"INSTANCE_MISMATCH: el paquete es de la entidad {pkg_ent} y la instancia "
+            f"destino es {dest}; no se aplica."
+        )
+
+
 def _apply_one_layer(
     *,
     pkg_dir: Path,
@@ -384,7 +440,9 @@ def _apply_one_layer(
 
     from amigo.session_instance import instance_scope
 
-    ck = str((user or {}).get("connection_key") or "").strip()
+    from amigo.session_instance import get_instance_key
+
+    ck = str((user or {}).get("connection_key") or get_instance_key() or "").strip()
     scope = instance_scope(ck) if ck else nullcontext()
     with scope:
         job = enqueue_job_from_upload(
@@ -842,6 +900,7 @@ def deliver_local_package(
 
     pkg_dir = resolve_package_dir(package_id=package_id, package_dir=package_dir)
     manifest = load_local_manifest(pkg_dir)
+    assert_package_matches_instance(manifest, user=user)
     items = [x for x in (manifest.get("items") or []) if isinstance(x, dict)]
     if amigo_keys:
         wanted = {str(k).strip().lower() for k in amigo_keys if str(k).strip()}
@@ -901,8 +960,10 @@ def deliver_local_package(
                     "progress": read_deliver_progress(),
                     "async": True,
                 }
-            t = threading.Thread(
-                target=_worker,
+            from inegi_watcher.context import context_thread
+
+            t = context_thread(
+                _worker,
                 name=f"inegi-watcher-deliver-{sid}",
                 daemon=True,
             )

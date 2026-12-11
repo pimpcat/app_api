@@ -127,6 +127,7 @@ def fetch_postgis_vector_table_ids() -> List[str]:
                             f_table_name LIKE 'c\\_%%' ESCAPE '\\'
                          OR f_table_name LIKE 'v\\_c\\_%%' ESCAPE '\\'
                        )
+                       AND f_table_name NOT LIKE '%%\\_\\_dr\\_%%' ESCAPE '\\'
                     """,
                     (schema,),
                 )
@@ -1151,6 +1152,8 @@ def _rebuild_tiles_view_now(entry: Dict[str, Any]) -> Dict[str, Any]:
         "columns": cols,
         "schema": PUBLICATION_SCHEMA,
         "where_sql": spec.where_sql,
+        "filter_mode": spec.filter_mode,
+        "warnings": spec.warnings,
     }
 
 

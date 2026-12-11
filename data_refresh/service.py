@@ -893,6 +893,10 @@ def enqueue_job_from_upload(
     """Acepta el archivo, crea el job y deja el trabajo pesado para ``run_job_pipeline``."""
     target = assert_table_name(target_table)
     if not _table_exists(GEO_SCHEMA, target):
+        from data_refresh.target_skeleton import ensure_geo_target
+
+        ensure_geo_target(target)
+    if not _table_exists(GEO_SCHEMA, target):
         raise ValueError(f"TARGET_NOT_FOUND:{target}")
     if not content:
         raise ValueError("EMPTY_FILE")
@@ -1175,7 +1179,14 @@ def _apply_job_inner(
 ) -> Dict[str, Any]:
     import time
 
-    from data_refresh.versions import register_version, version_backup_name
+    from data_refresh.versions import (
+        VERSIONS_SCHEMA,
+        ensure_versions_store,
+        move_table_to_schema,
+        register_version,
+        repoint_dependent_views,
+        version_backup_name,
+    )
 
     target = assert_table_name(job["target_table"])
     vigencia_payload = None
@@ -1213,6 +1224,7 @@ def _apply_job_inner(
     t0 = time.monotonic()
     indexes_ok = False
     indexes_note = "Sin recrear"
+    views_repoint: Dict[str, List[str]] = {"repointed": [], "failed": []}
 
     try:
         with get_geo_db() as conn:
@@ -1220,6 +1232,10 @@ def _apply_job_inner(
                 cur.execute("SET LOCAL lock_timeout = '45s'")
                 cur.execute("SET LOCAL statement_timeout = '180s'")
                 cur.execute(f'DROP TABLE IF EXISTS "{GEO_SCHEMA}"."{bak}" CASCADE')
+                cur.execute(
+                    f'SELECT EXISTS (SELECT 1 FROM "{GEO_SCHEMA}"."{target}") AS has_rows'
+                )
+                prev_has_rows = bool((cur.fetchone() or {}).get("has_rows"))
                 cur.execute(f'ALTER TABLE "{GEO_SCHEMA}"."{target}" RENAME TO "{bak}"')
                 cur.execute(
                     f'ALTER TABLE "{STAGING_SCHEMA}"."{stg}" SET SCHEMA "{GEO_SCHEMA}"'
@@ -1233,22 +1249,36 @@ def _apply_job_inner(
                     f"{len(cloned['skipped'])} ya existían, {len(cloned['errors'])} con error"
                 )
                 cur.execute(f'ANALYZE "{GEO_SCHEMA}"."{target}"')
-                # Retener versión (no DROP): renombrar bak → nombre estable
+                # Retener versión (no DROP) fuera de geo: bak → dr_versiones.<ver_name>
+                ensure_versions_store(cur)
                 cur.execute(f'DROP TABLE IF EXISTS "{GEO_SCHEMA}"."{ver_name}" CASCADE')
+                cur.execute(
+                    f'DROP TABLE IF EXISTS "{VERSIONS_SCHEMA}"."{ver_name}" CASCADE'
+                )
                 cur.execute(f'ALTER TABLE "{GEO_SCHEMA}"."{bak}" RENAME TO "{ver_name}"')
+                move_table_to_schema(cur, GEO_SCHEMA, ver_name, VERSIONS_SCHEMA)
+                views_repoint = repoint_dependent_views(
+                    cur, VERSIONS_SCHEMA, ver_name, GEO_SCHEMA, target
+                )
+                keep_version = prev_has_rows or bool(views_repoint.get("failed"))
+                if not keep_version:
+                    # Primera carga (tabla nacida vacía): no hay nada que restaurar.
+                    cur.execute(f'DROP TABLE "{VERSIONS_SCHEMA}"."{ver_name}"')
             conn.commit()
 
         version_row = None
-        try:
-            version_row = register_version(
-                table_name=target,
-                backup_table=ver_name,
-                job_id=jid,
-                kind="spatial",
-                schema_name=GEO_SCHEMA,
-            )
-        except Exception as ver_exc:
-            logger.warning("No se registró versión %s: %s", ver_name, ver_exc)
+        if keep_version:
+            try:
+                version_row = register_version(
+                    table_name=target,
+                    backup_table=ver_name,
+                    job_id=jid,
+                    kind="spatial",
+                    schema_name=GEO_SCHEMA,
+                    backup_schema=VERSIONS_SCHEMA,
+                )
+            except Exception as ver_exc:
+                logger.warning("No se registró versión %s: %s", ver_name, ver_exc)
 
         version_id = None
         if version_row and version_row.get("id") is not None:
@@ -1272,11 +1302,20 @@ def _apply_job_inner(
 
         try:
             cat_idx = _ensure_catalog_indexes(target)
-            n_err = len(cat_idx.get("errors") or [])
+            errs = cat_idx.get("errors") or []
+            n_err = len(errs)
+            skipped_all = cat_idx.get("skipped") or []
+            missing = [s["column"] for s in skipped_all if s.get("missing_column")]
             indexes_note += (
                 f"; por configuración del visor: {len(cat_idx.get('created') or [])} creados, "
-                f"{len(cat_idx.get('skipped') or [])} ya existían, {n_err} con error"
+                f"{len(skipped_all) - len(missing)} ya existían, {n_err} con error"
             )
+            if errs:
+                indexes_note += " (" + ", ".join(
+                    f"{e.get('column')}: {str(e.get('message') or '')[:60]}" for e in errs[:4]
+                ) + ")"
+            if missing:
+                indexes_note += f"; columnas del catálogo ausentes en la tabla: {', '.join(missing)}"
             if n_err:
                 indexes_ok = False
         except Exception as cat_exc:  # noqa: BLE001 — el swap ya quedó aplicado
@@ -1295,10 +1334,14 @@ def _apply_job_inner(
         report["final_count"] = final_count
         report["martin"] = martin
         report["version_id"] = version_id
-        report["backup_table"] = ver_name
+        report["backup_table"] = ver_name if keep_version else None
+        report["backup_schema"] = VERSIONS_SCHEMA
+        report["views_repointed"] = views_repoint
+        report["needs_reconcile"] = bool(views_repoint.get("failed"))
         report["apply_summary"] = {
             "table_replaced": True,
-            "backup_table": ver_name,
+            "backup_table": ver_name if keep_version else None,
+            "backup_schema": VERSIONS_SCHEMA,
             "version_id": version_id,
             "indexes_ok": indexes_ok,
             "indexes_note": indexes_note,
@@ -1309,10 +1352,14 @@ def _apply_job_inner(
             "checks": [
                 {"ok": True, "label": "Tabla reemplazada"},
                 {
-                    "ok": bool(version_id),
+                    "ok": bool(version_id) or not keep_version,
                     "label": (
-                        f"Versión retenida: {ver_name}"
-                        + (f" (id={version_id})" if version_id else " — no registrada en catálogo")
+                        (
+                            f"Versión retenida: {ver_name}"
+                            + (f" (id={version_id})" if version_id else " — no registrada en catálogo")
+                        )
+                        if keep_version
+                        else "Primera carga: la tabla estaba vacía; sin versión que retener"
                     ),
                 },
                 {
@@ -1320,6 +1367,18 @@ def _apply_job_inner(
                     "label": "Índices: " + indexes_note,
                 },
                 {"ok": True, "label": "Estadísticas actualizadas (ANALYZE)"},
+                {
+                    "ok": not views_repoint.get("failed"),
+                    "label": (
+                        f"Vistas publicadas apuntan a la tabla nueva: "
+                        f"{len(views_repoint.get('repointed') or [])}"
+                        + (
+                            f"; {len(views_repoint['failed'])} requieren reconcile"
+                            if views_repoint.get("failed")
+                            else ""
+                        )
+                    ),
+                },
                 {
                     "ok": martin_ok,
                     "label": (
@@ -1368,6 +1427,13 @@ def _apply_job_inner(
                                 f'ALTER TABLE "{GEO_SCHEMA}"."{bak}" RENAME TO "{target}"'
                             )
                         elif _table_exists(GEO_SCHEMA, ver_name):
+                            cur.execute(
+                                f'ALTER TABLE "{GEO_SCHEMA}"."{ver_name}" RENAME TO "{target}"'
+                            )
+                        elif _table_exists(VERSIONS_SCHEMA, ver_name):
+                            move_table_to_schema(
+                                cur, VERSIONS_SCHEMA, ver_name, GEO_SCHEMA
+                            )
                             cur.execute(
                                 f'ALTER TABLE "{GEO_SCHEMA}"."{ver_name}" RENAME TO "{target}"'
                             )

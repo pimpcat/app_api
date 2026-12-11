@@ -62,7 +62,7 @@ def educacion_xlsx_url(profile: Dict[str, Any], year: int) -> str:
 
 def iter_zip_url(profile: Dict[str, Any], year: int, *, cve_ent: Optional[str] = None) -> str:
     y = int(year)
-    cve = (cve_ent or cve_ent_from_profile(profile) or "12").zfill(2)
+    cve = (cve_ent or cve_ent_from_profile(profile)).zfill(2)
     tpl = str(
         profile.get("cpv_iter_zip_url_template")
         or (

@@ -47,6 +47,8 @@ class PublicationViewSpec:
     where_sql: str | None = None
     where_params: dict[str, Any] = field(default_factory=dict)
     tile_strategy: str = "shared"
+    filter_mode: str = ""
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +61,8 @@ class PublicationViewSpec:
             "errors": self.errors,
             "where_sql": self.where_sql,
             "tile_strategy": self.tile_strategy,
+            "filter_mode": self.filter_mode,
+            "warnings": self.warnings,
         }
 
 
@@ -522,12 +526,79 @@ def psycopg_connect(**kwargs):
     return psycopg.connect(**kwargs, autocommit=False)
 
 
+def _first_value(row: Any) -> Any:
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return next(iter(row.values()), None)
+    return row[0]
+
+
+def codigo_act_profile(
+    conn,
+    schema: str,
+    table: str,
+    cache: dict | None = None,
+) -> dict[str, bool]:
+    """¿``codigo_act`` tiene solo dígitos y btree en esta BD?
+
+    ``digits_only`` habilita el predicado directo (equivalente al normalizado).
+    Cualquier duda → False (camino normalizado, mismo resultado que antes).
+    """
+    sch = (schema or "geo").strip()
+    tn = (table or "").strip().lower()
+    key: tuple | None = None
+    if cache is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database()")
+                db = _first_value(cur.fetchone())
+        except Exception:
+            db = ""
+        key = (db, sch, tn)
+        if key in cache:
+            return cache[key]
+
+    out = {"digits_only": False, "has_index": False}
+    if "codigo_act" in _relation_columns(conn, sch, tn):
+        with conn.cursor() as cur:
+            cur.execute("SAVEPOINT tf_codigo_act")
+            try:
+                cur.execute(
+                    sql.SQL(
+                        "SELECT NOT EXISTS (SELECT 1 FROM {}.{} "
+                        "WHERE codigo_act IS NOT NULL AND codigo_act::text !~ '^[0-9]+$')"
+                    ).format(sql.Identifier(sch), sql.Identifier(tn))
+                )
+                out["digits_only"] = bool(_first_value(cur.fetchone()))
+                cur.execute(
+                    """
+                    SELECT EXISTS (
+                      SELECT 1 FROM pg_indexes
+                       WHERE schemaname = %s AND tablename = %s
+                         AND indexdef ILIKE '%%USING btree (codigo_act)%%'
+                    )
+                    """,
+                    (sch, tn),
+                )
+                out["has_index"] = bool(_first_value(cur.fetchone()))
+                cur.execute("RELEASE SAVEPOINT tf_codigo_act")
+            except Exception as exc:
+                cur.execute("ROLLBACK TO SAVEPOINT tf_codigo_act")
+                logger.warning("Censo codigo_act %s.%s omitido: %s", sch, tn, exc)
+                out = {"digits_only": False, "has_index": False}
+    if cache is not None and key is not None:
+        cache[key] = out
+    return out
+
+
 def build_spec_for_catalog_layer(
     conn,
     layer_id: str,
     entry: Dict[str, Any],
     *,
     extra_fields: set[str] | None = None,
+    census_cache: dict | None = None,
 ) -> PublicationViewSpec:
     """Compila vista tiles.* según ``publication.tile_strategy`` del catálogo.
 
@@ -549,10 +620,29 @@ def build_spec_for_catalog_layer(
     where_sql = None
     where_params: dict[str, Any] = {}
     errors: list[str] = []
+    warnings: list[str] = []
+    filter_mode = ""
+    filt = meta.get("filter") if isinstance(meta.get("filter"), dict) else {}
 
     if strategy == "filtered":
+        direct = False
+        if filt.get("codigo_act") is not None:
+            prof = codigo_act_profile(conn, _geo_schema(), source_table, census_cache)
+            direct = prof["digits_only"]
+            filter_mode = "direct" if direct else "normalized"
+            if not direct:
+                warnings.append(
+                    f"{source_table}.codigo_act con valores no numéricos o sin verificar: "
+                    "filtro normalizado (más lento)"
+                )
+            elif not prof["has_index"]:
+                warnings.append(
+                    f"filtro sin índice: {source_table}.codigo_act (crear btree desde Studio → Índices)"
+                )
         try:
-            where_sql, where_params = compile_catalog_filter(meta.get("filter"))
+            where_sql, where_params = compile_catalog_filter(
+                meta.get("filter"), codigo_act_direct=direct
+            )
             where_sql, where_params = materialize_where_for_view(where_sql, where_params)
         except ValueError as exc:
             errors.append(str(exc))
@@ -563,7 +653,6 @@ def build_spec_for_catalog_layer(
 
     extra = set(extra_fields or set())
     # Incluir columnas del filtro en el SELECT
-    filt = meta.get("filter") if isinstance(meta.get("filter"), dict) else {}
     if filt.get("codigo_act") is not None:
         extra.add("codigo_act")
     if filt.get("field"):
@@ -580,6 +669,8 @@ def build_spec_for_catalog_layer(
         tile_strategy=strategy,
     )
     spec.errors = list(spec.errors or []) + errors
+    spec.filter_mode = filter_mode
+    spec.warnings = warnings
     return spec
 
 
@@ -599,6 +690,9 @@ def rebuild_publication_views_from_catalog_layers(
     created: list[str] = []
     failed: list[dict[str, Any]] = []
     shared_done: set[str] = set()
+    filter_modes: dict[str, str] = {}
+    warnings: list[str] = []
+    census_cache: dict = {}
 
     if connect_kwargs:
         kwargs = connect_kwargs
@@ -626,7 +720,9 @@ def rebuild_publication_views_from_catalog_layers(
                     if st in shared_done:
                         continue
                     shared_done.add(st)
-                spec = build_spec_for_catalog_layer(conn, str(layer_id), entry)
+                spec = build_spec_for_catalog_layer(
+                    conn, str(layer_id), entry, census_cache=census_cache
+                )
                 if spec.errors and meta["tile_strategy"] == "filtered":
                     failed.append(
                         {"resource_id": spec.resource_id, "errors": spec.errors}
@@ -635,6 +731,11 @@ def rebuild_publication_views_from_catalog_layers(
                 create_publication_view(conn, spec)
                 conn.commit()
                 created.append(spec.resource_id)
+                if spec.filter_mode:
+                    filter_modes[spec.resource_id] = spec.filter_mode
+                for w in spec.warnings:
+                    if w not in warnings:
+                        warnings.append(w)
             except Exception as exc:
                 conn.rollback()
                 ensure_publication_schema(conn)
@@ -645,9 +746,13 @@ def rebuild_publication_views_from_catalog_layers(
                     }
                 )
 
+    if warnings:
+        logger.warning("Vistas filtradas con avisos: %s", warnings)
     return {
         "ok": len(failed) == 0,
         "created": created,
         "failed": failed,
         "schema": PUBLICATION_SCHEMA,
+        "filter_modes": filter_modes,
+        "warnings": warnings,
     }

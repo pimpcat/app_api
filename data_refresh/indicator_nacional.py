@@ -622,7 +622,8 @@ def apply_nacional_job(
         from data_refresh.versions import snapshot_valor_as_version
 
         try:
-            version_meta = snapshot_valor_as_version(job_id=jid)
+            with instance_scope(home_ck) if home_ck else nullcontext():
+                version_meta = snapshot_valor_as_version(job_id=jid)
         except Exception as snap_exc:
             raise ValueError(f"SNAPSHOT_VALOR_FAILED:{snap_exc}") from snap_exc
     elif write_atlas:

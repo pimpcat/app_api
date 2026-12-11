@@ -79,10 +79,10 @@ def parse_edition_label(raw: Optional[str]) -> Optional[str]:
     s = str(raw or "").strip()
     if not s:
         return None
-    m = re.search(r"(20\d{2})\s*[/.-]\s*(0?[1-9]|1[0-2])", s)
+    m = re.search(r"(20\d{2})\s*[/.-]\s*(1[0-2]|0?[1-9])(?!\d)", s)
     if m:
         return f"{m.group(1)}/{int(m.group(2)):02d}"
-    m2 = re.search(r"(0?[1-9]|1[0-2])\s*[/.-]\s*(20\d{2})", s)
+    m2 = re.search(r"(?<!\d)(1[0-2]|0?[1-9])\s*[/.-]\s*(20\d{2})", s)
     if m2:
         return f"{m2.group(2)}/{int(m2.group(1)):02d}"
     return None

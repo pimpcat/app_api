@@ -317,8 +317,10 @@ def download_amca_superficie_xlsx(
                         }
                     )
 
-        t = threading.Thread(
-            target=_worker, name=f"inegi-watcher-amca-{sid}", daemon=True
+        from inegi_watcher.context import context_thread
+
+        t = context_thread(
+            _worker, name=f"inegi-watcher-amca-{sid}", daemon=True
         )
         _amca_download_thread = t
         t.start()

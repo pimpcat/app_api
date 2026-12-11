@@ -27,12 +27,14 @@ def _utc_now_iso() -> str:
 
 
 def _cve_ent(profile: Dict[str, Any]) -> str:
-    return str(profile.get("cve_ent") or "12").strip().zfill(2)
+    from inegi_watcher.cpv_abbr import cve_ent_from_profile
+
+    return cve_ent_from_profile(profile)
 
 
 def _abbr(profile: Dict[str, Any]) -> str:
     cve = _cve_ent(profile)
-    return str(CVE_ENT_ABBR.get(cve) or profile.get("slug") or "gro").strip().lower()
+    return str(CVE_ENT_ABBR.get(cve) or profile.get("slug") or "").strip().lower()
 
 
 def _abbr_2000(profile: Dict[str, Any]) -> str:
@@ -42,7 +44,7 @@ def _abbr_2000(profile: Dict[str, Any]) -> str:
         return str(mapped)
     # Fallback TitleCase sobre abbr 2020
     base = _abbr(profile)
-    return base[:1].upper() + base[1:] if base else "Gro"
+    return base[:1].upper() + base[1:] if base else ""
 
 
 def _ua(profile: Dict[str, Any]) -> str:

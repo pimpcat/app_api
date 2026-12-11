@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 from data_refresh.indicator_refresh import apply_indicator_job, create_indicator_job_from_csv
 from inegi_watcher.adapt import packages_root
 from inegi_watcher.profile import load_profile, save_profile
+from inegi_watcher.territory import default_watcher_cve_ent
 from inegi_watcher.sources.indicadores_edad_mediana import TEMPLATE_ID
 
 logger = logging.getLogger(__name__)
@@ -89,7 +90,7 @@ def deliver_indicator_edad_mediana(
         (user or {}).get("cve_ent")
         or profile.get("cve_ent")
         or manifest.get("cve_ent")
-        or "12"
+        or default_watcher_cve_ent()
     ).zfill(2)
 
     job = create_indicator_job_from_csv(

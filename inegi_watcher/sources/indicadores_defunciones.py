@@ -65,8 +65,8 @@ def default_profile() -> Dict[str, Any]:
         "api_max_pages": 1,
         "api_body": None,
         "ficha_url_template": "https://www.inegi.org.mx/programas/edr/",
-        "cve_ent": "12",
-        "slug": "guerrero",
+        "cve_ent": "",
+        "slug": "",
         "user_agent": (
             "GroSIG-INEGI-Watcher/1.0 (+admin; indicadores_defunciones; contacto institucional)"
         ),

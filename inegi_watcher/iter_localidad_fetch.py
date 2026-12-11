@@ -537,7 +537,9 @@ def download_iter_localidades(
                 "source_id": sid,
             }
         )
-        th = threading.Thread(target=_worker, name="iter-localidad-download", daemon=True)
+        from inegi_watcher.context import context_thread
+
+        th = context_thread(_worker, name="iter-localidad-download", daemon=True)
         _thread = th
         th.start()
     return {

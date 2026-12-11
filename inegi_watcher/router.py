@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
@@ -1319,8 +1319,10 @@ def inegi_watcher_package(
                             }
                         )
 
-            threading.Thread(
-                target=_worker, name=f"inegi-watcher-package-{sid}", daemon=True
+            from inegi_watcher.context import context_thread
+
+            context_thread(
+                _worker, name=f"inegi-watcher-package-{sid}", daemon=True
             ).start()
             return began
     except Exception as exc:
@@ -1714,6 +1716,45 @@ def inegi_watcher_deliver(
         raise http_error(code, msg, error=msg.split(":", 1)[0] if msg else "DELIVER_ERROR") from exc
     except Exception as exc:
         raise http_error(500, str(exc), error="INEGI_WATCHER_DELIVER") from exc
+
+
+class RunAllBody(BaseModel):
+    confirm: bool = False
+    only_if_new: bool = True
+    source_ids: Optional[List[str]] = None
+
+
+@router.get("/api/admin/inegi-watcher/run-all")
+def inegi_watcher_run_all_status(
+    _user: Dict[str, Any] = Depends(require_admin_user),
+):
+    from inegi_watcher.run_all import run_all_status
+
+    return run_all_status()
+
+
+@router.post("/api/admin/inegi-watcher/run-all")
+def inegi_watcher_run_all(
+    body: RunAllBody = RunAllBody(),
+    user: Dict[str, Any] = Depends(require_admin_user),
+):
+    """Pipe completo de todas las fuentes habilitadas de la instancia de la sesión."""
+    if not body.confirm:
+        raise http_error(
+            400,
+            "CONFIRM_REQUIRED: pase confirm=true para correr todas las fuentes",
+            error="CONFIRM_REQUIRED",
+        )
+    from inegi_watcher.run_all import start_run_all
+
+    try:
+        return start_run_all(
+            user=user, source_ids=body.source_ids, only_if_new=bool(body.only_if_new)
+        )
+    except ValueError as exc:
+        raise http_error(400, str(exc), error="INEGI_WATCHER_RUN_ALL") from exc
+    except Exception as exc:
+        raise http_error(500, str(exc), error="INEGI_WATCHER_RUN_ALL") from exc
 
 
 @router.get("/api/admin/inegi-watcher/pipeline")

@@ -426,8 +426,10 @@ def download_marginacion(*, force: bool = False, background: bool = False) -> Di
                 "source_id": sid,
             }
         )
-        th = threading.Thread(
-            target=_worker, name="explorador-marginacion-download", daemon=True
+        from inegi_watcher.context import context_thread
+
+        th = context_thread(
+            _worker, name="explorador-marginacion-download", daemon=True
         )
         _thread = th
         th.start()

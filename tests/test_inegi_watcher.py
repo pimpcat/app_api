@@ -528,13 +528,13 @@ def test_default_profile_per_source():
     age = default_profile("localidades_ageeml")
     assert age["source_id"] == "localidades_ageeml"
     assert age["pipeline_kind"] == "ageeml"
-    assert age["cve_ent"] == "12"
+    assert age["cve_ent"] == ""
     assert "ageeml" in (age.get("catalog_url") or "")
     den = default_profile("denue")
     assert den["source_id"] == "denue"
     assert den["pipeline_kind"] == "denue"
     assert "denue_{cve_ent}_shp.zip" in (den.get("state_zip_url_template") or "")
-    assert den["cve_ent"] == "12"
+    assert den["cve_ent"] == ""
     aps = default_profile("agua_saneamiento")
     assert aps["source_id"] == "agua_saneamiento"
     assert aps["pipeline_kind"] == "aps"
@@ -542,7 +542,7 @@ def test_default_profile_per_source():
     assert "servicio_aguas_saneamiento/{upc}_s.zip" in (
         aps.get("state_zip_url_template") or ""
     )
-    assert aps["cve_ent"] == "12"
+    assert aps["cve_ent"] == ""
     rsu = default_profile("residuos_solidos")
     assert rsu["source_id"] == "residuos_solidos"
     assert rsu["pipeline_kind"] == "rsu"
@@ -804,6 +804,7 @@ def test_denue_fingerprint_and_package(tmp_path, monkeypatch):
 
     monkeypatch.setenv("INEGI_WATCHER_STAGING_DIR", str(tmp_path / "denue" / "staging"))
     profile = default_profile("denue")
+    profile.update(cve_ent="12", slug="guerrero")
     profile["last_download"] = {
         "path": str(src),
         "upc": "denue123",
@@ -923,6 +924,7 @@ def test_ageeml_package_from_csv(tmp_path: Path, monkeypatch):
     )
 
     profile = default_profile("localidades_ageeml")
+    profile.update(cve_ent="12", slug="guerrero")
     profile["last_download"] = {"path": str(csv_path), "status": "downloaded"}
     profile["last_run"] = {
         "latest": {"corte": "01/07/2025", "edition": "01/07/2025", "title": "t"}

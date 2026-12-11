@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from config_io import catalog_candidate_paths, load_json, save_json_atomic
+from inegi_watcher import profile_store
 from inegi_watcher.context import get_source_id
 from inegi_watcher.sources import (
     DEFAULT_SOURCE_ID,
@@ -108,18 +111,70 @@ def _merge_defaults(
     return out
 
 
-def load_profile(source_id: Optional[str] = None) -> Dict[str, Any]:
-    sid = normalize_source_id(source_id or get_source_id())
+_STATE_TTL_S = 2.0
+_state_cache: Dict[tuple, tuple] = {}
+_state_lock = threading.Lock()
+
+
+def _cache_key(sid: str) -> tuple:
+    return (profile_store._instance_key(), sid)
+
+
+def _invalidate_state(sid: str) -> None:
+    with _state_lock:
+        _state_cache.pop(_cache_key(sid), None)
+
+
+def _load_file_raw(sid: str) -> Optional[Dict[str, Any]]:
     path = profile_path(sid)
     if not path.is_file():
-        return default_profile(sid)
+        return None
     try:
         data = load_json(path)
     except Exception:
-        return default_profile(sid)
-    if not isinstance(data, dict):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load_file_profile(sid: str) -> Dict[str, Any]:
+    data = _load_file_raw(sid)
+    if data is None:
         return default_profile(sid)
     return _merge_defaults(data, source_id=sid)
+
+
+def _instance_state(sid: str, file_profile: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Estado de la instancia de la sesión; None = sin BD (se usa el JSON tal cual)."""
+    key = _cache_key(sid)
+    now = time.monotonic()
+    with _state_lock:
+        hit = _state_cache.get(key)
+        if hit and now - hit[0] < _STATE_TTL_S:
+            return dict(hit[1])
+    st = profile_store.load_state(sid)
+    if st is None:
+        return None
+    if isinstance(st, profile_store._Missing):
+        _, legacy = profile_store.split_profile(file_profile)
+        if st.is_impl:
+            # Primera lectura en la impl: hereda el estado legacy del JSON.
+            st = legacy
+            profile_store.save_state(sid, st)
+        else:
+            st = profile_store.blank_state(file_profile)
+    with _state_lock:
+        _state_cache[key] = (now, dict(st))
+    return st
+
+
+def load_profile(source_id: Optional[str] = None) -> Dict[str, Any]:
+    sid = normalize_source_id(source_id or get_source_id())
+    prof = _load_file_profile(sid)
+    st = _instance_state(sid, prof)
+    if st is None:
+        return prof
+    recipe, _ = profile_store.split_profile(prof)
+    return _merge_defaults({**recipe, **st}, source_id=sid)
 
 
 def save_profile(
@@ -139,7 +194,23 @@ def save_profile(
     if watchers_preferred is not None:
         path = watchers_preferred
     path.parent.mkdir(parents=True, exist_ok=True)
-    save_json_atomic(path, cleaned)
+    if not profile_store.store_enabled():
+        save_json_atomic(path, cleaned)
+        return cleaned
+
+    recipe, state = profile_store.split_profile(cleaned)
+    _invalidate_state(sid)
+    if not profile_store.save_state(sid, state):
+        raise RuntimeError(
+            "WATCHER_PROFILE_STORE: no se pudo guardar el estado del watcher "
+            f"«{sid}» en atlas_admin.watcher_profile de la instancia."
+        )
+    # El JSON solo recibe cambios de receta; el estado legacy que tenga se queda congelado.
+    existing = _load_file_raw(sid) or {}
+    doc = dict(existing)
+    doc.update(recipe)
+    if doc != existing:
+        save_json_atomic(path, doc)
     return cleaned
 
 

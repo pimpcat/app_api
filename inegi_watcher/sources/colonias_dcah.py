@@ -89,8 +89,8 @@ def default_profile() -> Dict[str, Any]:
                 "espanol/bvinegi/productos/nueva_estruc/{upc}/{cve_ent}_{slug}.zip"
             ),
         ],
-        "cve_ent": "12",
-        "slug": "guerrero",
+        "cve_ent": "",
+        "slug": "",
         "user_agent": "GroSIG-INEGI-Watcher/1.0 (+admin; dcah; contacto institucional)",
         "timeout_seconds": 25,
         "title_include_regex": (

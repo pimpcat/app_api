@@ -249,15 +249,15 @@ def resolve_rnc_url_candidates(
         "upc": chosen_upc or "na",
         "edition": ed_year,
         "code": chosen_upc or "na",
-        "cve_ent": "12",
-        "slug": "guerrero",
+        "cve_ent": "",
+        "slug": "",
     }
     try:
         terr = require_territory(profile)
         fmt_prof["cve_ent"] = terr["cve_ent"]
         fmt_prof["slug"] = terr["slug"]
     except Exception:  # noqa: BLE001
-        pass
+        fmt_prof = {}
     for tpl in [str(profile.get("state_zip_url_template") or "")] + list(
         profile.get("state_zip_url_alternates") or []
     ):
@@ -466,8 +466,10 @@ def download_rnc_via_generic(
             "source_id": sid,
         }
     )
-    t = threading.Thread(
-        target=_worker, name=f"inegi-watcher-rnc-{sid}", daemon=True
+    from inegi_watcher.context import context_thread
+
+    t = context_thread(
+        _worker, name=f"inegi-watcher-rnc-{sid}", daemon=True
     )
     t.start()
     return {

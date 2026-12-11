@@ -1,4 +1,6 @@
 CREATE EXTENSION IF NOT EXISTS postgis;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS unaccent;
 
 CREATE SCHEMA IF NOT EXISTS geo;
 CREATE SCHEMA IF NOT EXISTS indicadores;
@@ -7,6 +9,8 @@ CREATE SCHEMA IF NOT EXISTS atlas_admin;
 CREATE SCHEMA IF NOT EXISTS atlas_staging;
 CREATE SCHEMA IF NOT EXISTS sistema;
 CREATE SCHEMA IF NOT EXISTS tiles;
+-- Copias restaurables del Data Refresh (capas e indicadores). Sin GRANT a Martin.
+CREATE SCHEMA IF NOT EXISTS dr_versiones;
 
 CREATE TABLE IF NOT EXISTS atlas_admin.users (
   id            SERIAL PRIMARY KEY,
@@ -28,6 +32,15 @@ CREATE TABLE IF NOT EXISTS atlas_admin.catalog_audit (
   before_json JSONB,
   after_json  JSONB,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS atlas_admin.layer_publications (
+  id               SERIAL PRIMARY KEY,
+  layer_id         TEXT NOT NULL UNIQUE,
+  table_name       TEXT NOT NULL,
+  published_by     INT REFERENCES atlas_admin.users(id),
+  published_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  catalog_snapshot JSONB
 );
 
 CREATE TABLE IF NOT EXISTS atlas_admin.geo_layer_lifecycle (
@@ -62,12 +75,23 @@ CREATE TABLE IF NOT EXISTS atlas_admin.data_refresh_versions (
   job_id        TEXT,
   kind          TEXT NOT NULL DEFAULT 'spatial',
   schema_name   TEXT NOT NULL DEFAULT 'atlas',
+  backup_schema TEXT,
   row_count     BIGINT,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE atlas_admin.data_refresh_versions
+  ADD COLUMN IF NOT EXISTS backup_schema TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_dr_versions_table_created
   ON atlas_admin.data_refresh_versions (table_name, created_at DESC);
+
+-- Estado de watchers por instancia (territorio, programación, last_*). Receta en config/visor/watchers.
+CREATE TABLE IF NOT EXISTS atlas_admin.watcher_profile (
+  source_id   TEXT PRIMARY KEY,
+  state       JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 CREATE TABLE IF NOT EXISTS indicadores.valor (
   valor_id       BIGSERIAL PRIMARY KEY,

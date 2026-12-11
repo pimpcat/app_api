@@ -31,6 +31,15 @@ def _run_path(run_id: str, source_id: Optional[str] = None) -> Path:
     return run_history_dir(source_id) / f"{safe}.json"
 
 
+def _instance_key() -> str:
+    try:
+        from amigo.session_instance import get_instance_key
+
+        return get_instance_key() or "impl"
+    except Exception:  # noqa: BLE001
+        return "impl"
+
+
 def append_run(
     entry: Dict[str, Any],
     *,
@@ -48,6 +57,7 @@ def append_run(
         "source_id": sid,
         "finished_at": finished,
         "saved_at": _utc_now_iso(),
+        "instance_key": _instance_key(),
     }
     root = run_history_dir(sid)
     root.mkdir(parents=True, exist_ok=True)
@@ -66,6 +76,7 @@ def append_run(
             "ok": record.get("ok"),
             "trigger": record.get("trigger"),
             "pipeline_kind": record.get("pipeline_kind"),
+            "instance_key": record.get("instance_key"),
             "upc": record.get("upc") or record.get("corte") or record.get("data_year"),
             "message": (str(record.get("message") or "")[:180] or None),
             "steps_count": len(record.get("steps") or [])

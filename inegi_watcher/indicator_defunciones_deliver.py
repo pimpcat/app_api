@@ -17,6 +17,7 @@ from inegi_watcher.indicator_deliver_report import (
     finalize_indicator_deliver,
 )
 from inegi_watcher.profile import load_profile, save_profile
+from inegi_watcher.territory import default_watcher_cve_ent
 from inegi_watcher.sources.indicadores_defunciones import (
     TEMPLATE_ID,
     TEMPLATE_ID_NACIONAL,
@@ -194,7 +195,7 @@ def deliver_indicator_defunciones(
         (user or {}).get("cve_ent")
         or profile.get("cve_ent")
         or manifest.get("cve_ent")
-        or "12"
+        or default_watcher_cve_ent()
     ).zfill(2)
 
     temporality = _temporality(data_year, profile=profile, published_at=published_at)

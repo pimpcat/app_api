@@ -917,8 +917,10 @@ def package_rnc_c_rnc(
                 except BaseException as exc:  # noqa: BLE001
                     clip_err.append(exc)
 
-            clip_thread = threading.Thread(
-                target=_clip_worker, name=f"rnc-clip-{run}", daemon=True
+            from inegi_watcher.context import context_thread
+
+            clip_thread = context_thread(
+                _clip_worker, name=f"rnc-clip-{run}", daemon=True
             )
             clip_thread.start()
             clip_started = time.time()

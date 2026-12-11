@@ -63,6 +63,7 @@ def compile_catalog_filter(
     filt: Optional[Dict[str, Any]],
     *,
     allowed_columns: Optional[Set[str]] = None,
+    codigo_act_direct: bool = False,
 ) -> Tuple[Optional[str], Dict[str, Any]]:
     """
     Compila ``data.filter`` del catálogo a ``(sql_where, params)``.
@@ -74,6 +75,8 @@ def compile_catalog_filter(
     - ``{"field": "col", "operator": "eq", "value": "a"}``
 
     El SQL usa binds ``%(tf_…)s`` y normaliza ``codigo_act`` a dígitos (paridad buscador).
+    ``codigo_act_direct``: comparación directa (usa el btree). Solo es equivalente si
+    la columna ya contiene únicamente dígitos; quien construye la vista lo verifica.
     """
     if not isinstance(filt, dict) or not filt:
         return None, {}
@@ -92,10 +95,13 @@ def compile_catalog_filter(
             key = f"tf_ca_{i}"
             params[key] = re.sub(r"\D", "", code) or code
             placeholders.append(f"%({key})s")
-        sql = (
-            "regexp_replace(TRIM(BOTH FROM codigo_act::text), '[^0-9]', '', 'g') "
-            f"IN ({', '.join(placeholders)})"
-        )
+        if codigo_act_direct:
+            sql = f"codigo_act IN ({', '.join(placeholders)})"
+        else:
+            sql = (
+                "regexp_replace(TRIM(BOTH FROM codigo_act::text), '[^0-9]', '', 'g') "
+                f"IN ({', '.join(placeholders)})"
+            )
         return sql, params
 
     field = filt.get("field") or filt.get("column")

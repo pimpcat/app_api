@@ -352,7 +352,9 @@ def download_rezago(*, force: bool = False, background: bool = False) -> Dict[st
                 "source_id": sid,
             }
         )
-        th = threading.Thread(target=_worker, name="explorador-rezago-download", daemon=True)
+        from inegi_watcher.context import context_thread
+
+        th = context_thread(_worker, name="explorador-rezago-download", daemon=True)
         _thread = th
         th.start()
     return {

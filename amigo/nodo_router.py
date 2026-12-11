@@ -38,6 +38,8 @@ class ProvisionBody(BaseModel):
     admin_username: str
     admin_password: str
     admin_display_name: str = ""
+    seed_watchers: bool = True
+    seed_kit_base: bool = True
 
 
 class EstadoBody(BaseModel):
@@ -168,6 +170,22 @@ def nodo_repair(
         raise _http_provision(exc) from exc
 
 
+def _is_impl_instance(inst: dict[str, Any]) -> bool:
+    """La impl (BD de AMIGO_IMPL_*) es la dueña de los catálogos globales."""
+    from amigo.martin.instances import impl_database_name
+
+    impl_db = impl_database_name()
+    db = str(inst.get("database_name") or "")
+    if impl_db and db:
+        return db == impl_db
+    try:
+        from amigo.territory_resolver import normalize_cve_ent
+
+        return str(inst.get("cve_ent") or "") == str(normalize_cve_ent(None) or "").zfill(2)
+    except Exception:
+        return False
+
+
 def _nodo_ident_for_ent(cve_ent: str) -> dict[str, str]:
     from amigo.login_instancias import resolve_login_instance
 
@@ -176,13 +194,13 @@ def _nodo_ident_for_ent(cve_ent: str) -> dict[str, str]:
         inst = resolve_login_instance(ent)
     except ProvisionError as exc:
         raise _http_provision(exc) from exc
-    if inst["connection_key"] in ("amigo_12_gro", ""):
+    if not inst["connection_key"] or _is_impl_instance(inst):
         raise HTTPException(
             status_code=400,
             detail={
                 "ok": False,
                 "error": "IS_GRO",
-                "message": "Guerrero ya usa catálogos globales del nodo.",
+                "message": "La instancia principal del nodo ya usa los catálogos globales.",
             },
         )
     return {
@@ -214,6 +232,26 @@ def nodo_package_kit_status(
         **package_kit_status(ident),
         "upload_guide": upload_guide_status(ident),
     }
+
+
+@router.post("/api/amigo/nodo/instancias/{cve_ent}/watchers/seed")
+def nodo_seed_watchers(
+    cve_ent: str,
+    _user: dict[str, Any] = Depends(require_superadmin),
+) -> dict[str, Any]:
+    """Siembra la vigilancia INEGI de la instancia (no pisa fuentes ya sembradas)."""
+    from amigo.core_repository import CoreRepository
+    from inegi_watcher.profile_store import seed_instance
+
+    ident = _nodo_ident_for_ent(cve_ent)
+    nombre = str((CoreRepository().get_entity(ident["cve_ent"]) or {}).get("nomgeo") or "")
+    try:
+        return seed_instance(ident["connection_key"], ident["cve_ent"], nombre)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail={"ok": False, "error": "WATCHER_SEED_FAILED", "message": str(exc)[:300]},
+        ) from exc
 
 
 @router.post("/api/amigo/nodo/instancias/{cve_ent}/package/seed-gro")

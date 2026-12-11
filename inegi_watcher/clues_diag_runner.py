@@ -213,11 +213,14 @@ def run() -> Dict[str, Any]:
     o_ent = o_db_to_idx.get("cve_ent")
     e_clues = e_db_to_idx.get("clues")
 
+    from inegi_watcher.territory import default_watcher_cve_ent
+
+    home_ent = default_watcher_cve_ent()
     guerrero = []
     for row in orows:
         if o_ent is None or o_clues is None:
             break
-        if _pad(row[o_ent] if o_ent < len(row) else "", 2) != "12":
+        if _pad(row[o_ent] if o_ent < len(row) else "", 2) != home_ent:
             continue
         clues = str(row[o_clues] if o_clues < len(row) else "" or "").strip()
         if clues:

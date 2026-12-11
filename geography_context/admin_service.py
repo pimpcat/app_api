@@ -36,6 +36,7 @@ def list_text_tables() -> List[Dict[str, Any]]:
                    AND c.table_name = t.table_name
                  WHERE t.table_schema = %s
                    AND t.table_type = 'BASE TABLE'
+                   AND t.table_name NOT LIKE '%%\\_\\_dr\\_%%' ESCAPE '\\'
                  GROUP BY t.table_name
                 HAVING COUNT(*) FILTER (
                          WHERE c.data_type IN (

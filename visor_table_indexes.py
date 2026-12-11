@@ -274,6 +274,8 @@ def suggest_indexes(table: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]
     filt = data.get("filter") or {}
     if isinstance(filt, dict) and filt.get("field"):
         add(str(filt["field"]), "Filtro de atributo en catálogo")
+    if isinstance(filt, dict) and filt.get("codigo_act") is not None:
+        add("codigo_act", "Filtro por actividad económica (codigo_act) en catálogo")
 
     style = payload.get("style") or {}
     preset = str(payload.get("style_preset") or "")
@@ -316,9 +318,6 @@ def suggest_indexes(table: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]
                 add(item, "Hover (tooltip)")
             elif isinstance(item, dict):
                 add(item.get("column") or item.get("field"), "Hover (tooltip)")
-
-    if name.lower() == "c_denue":
-        add("codigo_act", "Filtro DENUE por actividad económica")
 
     caps = payload.get("capabilities") or {}
     spatial = payload.get("spatial_analysis") or {}
@@ -388,7 +387,17 @@ def apply_table_indexes(
             errors.append({"column": col, "message": f"Método no permitido: {method}"})
             continue
         if not _table_has_column(name, col):
-            errors.append({"column": col, "message": "Columna no encontrada en la tabla"})
+            # El catálogo pide una columna que la tabla no trae (p. ej. export_columns
+            # heredadas): no hay índice que crear; se reporta aparte, no como fallo.
+            skipped.append(
+                {
+                    "column": col,
+                    "method": method,
+                    "reason": reason,
+                    "missing_column": True,
+                    "message": "Columna no existe en la tabla (revisar catálogo)",
+                }
+            )
             continue
 
         if only_missing and _find_covering_index(coverage, col, method):

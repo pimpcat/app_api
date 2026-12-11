@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextvars
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from typing import Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 DEFAULT_SOURCE_ID = "marco_geoestadistico"
 
@@ -32,3 +34,17 @@ def source_context(source_id: Optional[str] = None) -> Iterator[str]:
         yield get_source_id()
     finally:
         _source_id.reset(token)
+
+
+def context_thread(
+    target: Callable[..., Any],
+    *,
+    name: Optional[str] = None,
+    daemon: bool = True,
+    args: tuple = (),
+) -> threading.Thread:
+    """Thread que hereda los ContextVar (instancia AMIGO de la sesión + source_id)."""
+    ctx = contextvars.copy_context()
+    return threading.Thread(
+        target=ctx.run, args=(target, *args), name=name, daemon=daemon
+    )

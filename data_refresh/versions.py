@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -19,13 +20,18 @@ KIND_ATLAS_INDICATOR = "indicator"
 KIND_AMIGO_VALOR = "amigo_valor"
 VALOR_SCHEMA = "indicadores"
 VALOR_TABLE = "valor"
-_ENSURED = False
+# Copias restaurables fuera de geo/indicadores/atlas: los Studios y Martin solo ven
+# tablas productivas. Martin no tiene USAGE sobre este esquema.
+VERSIONS_SCHEMA = "dr_versiones"
+# Por instancia (connection_key; "" = impl): cada BD AMIGO-NN tiene su catálogo.
+_ENSURED: set = set()
 _IDENT = re.compile(r"^[a-z][a-z0-9_]{0,62}$", re.I)
 
 
 def backup_schema_for(
     kind: Optional[str], schema_name: Optional[str] = None
 ) -> str:
+    """Esquema productivo de la tabla versionada (geo, indicadores o atlas)."""
     raw = (schema_name or "").strip()
     if raw and _IDENT.match(raw):
         return raw
@@ -37,9 +43,146 @@ def backup_schema_for(
     return SCHEMA
 
 
-def ensure_versions_schema() -> None:
-    global _ENSURED
-    if _ENSURED:
+def store_schema_of(row: Optional[Dict[str, Any]]) -> str:
+    """Esquema donde vive físicamente la copia (legacy: el mismo que la tabla)."""
+    r = row or {}
+    raw = str(r.get("backup_schema") or "").strip()
+    if raw and _IDENT.match(raw):
+        return raw
+    return backup_schema_for(r.get("kind"), r.get("schema_name"))
+
+
+def ensure_versions_store(cur) -> None:
+    cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{VERSIONS_SCHEMA}"')
+
+
+def _relation_exists(cur, schema: str, name: str) -> bool:
+    cur.execute(
+        """
+        SELECT 1 FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = %s AND c.relname = %s
+        """,
+        (schema, name),
+    )
+    return cur.fetchone() is not None
+
+
+def move_table_to_schema(cur, from_schema: str, table: str, to_schema: str) -> None:
+    """
+    ALTER TABLE … SET SCHEMA (solo metadatos). Índices y secuencias propias viajan
+    con la tabla y sus nombres son únicos por esquema: los que chocarían en destino
+    se renombran antes con sufijo aleatorio.
+    """
+    fs, t, ts = _qident(from_schema), _qident(table), _qident(to_schema)
+    if fs == ts:
+        return
+    if _relation_exists(cur, ts, t):
+        raise ValueError(f"MOVE_TARGET_EXISTS:{ts}.{t}")
+    cur.execute(
+        """
+        SELECT ci.relname AS relname, ci.relkind AS relkind
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          JOIN pg_index i ON i.indrelid = c.oid
+          JOIN pg_class ci ON ci.oid = i.indexrelid
+         WHERE n.nspname = %s AND c.relname = %s
+        UNION ALL
+        SELECT s.relname, s.relkind
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          JOIN pg_depend d ON d.refobjid = c.oid
+                          AND d.refclassid = 'pg_class'::regclass
+                          AND d.classid = 'pg_class'::regclass
+                          AND d.deptype IN ('a', 'i')
+          JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+         WHERE n.nspname = %s AND c.relname = %s
+        """,
+        (fs, t, fs, t),
+    )
+    deps = [
+        (str(_row_get(r, "relname", 0) or ""), str(_row_get(r, "relkind", 1) or ""))
+        for r in (cur.fetchall() or [])
+    ]
+    for name, relkind in deps:
+        if not name or not _relation_exists(cur, ts, name):
+            continue
+        new_name = f"{name[:52]}_{secrets.token_hex(4)}"[:63]
+        obj = "SEQUENCE" if relkind == "S" else "INDEX"
+        cur.execute(f'ALTER {obj} "{fs}"."{name}" RENAME TO "{new_name}"')
+    cur.execute(f'ALTER TABLE "{fs}"."{t}" SET SCHEMA "{ts}"')
+
+
+def repoint_dependent_views(
+    cur,
+    from_schema: str,
+    from_table: str,
+    to_schema: str,
+    to_table: str,
+) -> Dict[str, List[str]]:
+    """
+    Las vistas siguen a la tabla por OID: tras un swap, tiles.* leería la versión
+    retenida. CREATE OR REPLACE (conserva GRANT a Martin) apuntando a la tabla
+    vigente. Cada vista en SAVEPOINT; si cambió la forma, queda en ``failed`` y
+    requiere reconcile.
+    """
+    fs, ft = _qident(from_schema), _qident(from_table)
+    ts, tt = _qident(to_schema), _qident(to_table)
+    out: Dict[str, List[str]] = {"repointed": [], "failed": []}
+    cur.execute(
+        """
+        SELECT DISTINCT v.oid AS oid, vn.nspname AS view_schema,
+               v.relname AS view_name, v.relkind AS relkind
+          FROM pg_depend d
+          JOIN pg_rewrite r ON r.oid = d.objid
+          JOIN pg_class v ON v.oid = r.ev_class
+          JOIN pg_namespace vn ON vn.oid = v.relnamespace
+         WHERE d.classid = 'pg_rewrite'::regclass
+           AND d.refclassid = 'pg_class'::regclass
+           AND d.refobjid = to_regclass(%s)
+           AND v.oid <> d.refobjid
+        """,
+        (f'"{fs}"."{ft}"',),
+    )
+    views = list(cur.fetchall() or [])
+    for row in views:
+        vs = str(_row_get(row, "view_schema", 1) or "")
+        vn = str(_row_get(row, "view_name", 2) or "")
+        label = f"{vs}.{vn}"
+        if str(_row_get(row, "relkind", 3) or "") != "v":
+            out["failed"].append(f"{label}:no_es_vista_simple")
+            continue
+        cur.execute("SELECT pg_get_viewdef(%s::oid, false) AS def", (_row_get(row, "oid", 0),))
+        defn = str(_row_get(cur.fetchone(), "def", 0) or "").strip().rstrip(";")
+        new_def = (
+            defn.replace(f'"{fs}"."{ft}"', f'"{ts}"."{tt}"')
+            .replace(f"{fs}.{ft}", f'"{ts}"."{tt}"')
+            .replace(ft, tt)
+        )
+        cur.execute("SAVEPOINT dr_repoint_view")
+        try:
+            cur.execute(f'CREATE OR REPLACE VIEW "{vs}"."{vn}" AS {new_def}')
+            cur.execute("RELEASE SAVEPOINT dr_repoint_view")
+            out["repointed"].append(label)
+        except Exception as exc:  # noqa: BLE001
+            cur.execute("ROLLBACK TO SAVEPOINT dr_repoint_view")
+            out["failed"].append(f"{label}:{exc}"[:200])
+            logger.warning("repoint view %s → %s.%s: %s", label, ts, tt, exc)
+    return out
+
+
+def _ensure_key() -> str:
+    try:
+        from amigo.session_instance import get_instance_key
+
+        return get_instance_key() or ""
+    except Exception:
+        return ""
+
+
+def ensure_versions_schema(*, force: bool = False) -> None:
+    key = _ensure_key()
+    if key in _ENSURED and not force:
         return
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -88,6 +231,13 @@ def ensure_versions_schema() -> None:
                   ADD COLUMN IF NOT EXISTS backup_table TEXT
                 """
             )
+            cur.execute(
+                f"""
+                ALTER TABLE {ADMIN_SCHEMA}.data_refresh_versions
+                  ADD COLUMN IF NOT EXISTS backup_schema TEXT
+                """
+            )
+            ensure_versions_store(cur)
             cur.execute(
                 """
                 SELECT column_name FROM information_schema.columns
@@ -168,7 +318,7 @@ def ensure_versions_schema() -> None:
                     "uq_dr_versions_backup_table no creado: %s", uq_exc
                 )
         conn.commit()
-    _ENSURED = True
+    _ENSURED.add(key)
 
 
 def version_backup_name(table_name: str, job_id: str) -> str:
@@ -239,6 +389,7 @@ def _insert_version_row(
     kind: str,
     schema_name: str,
     row_count: Optional[int],
+    backup_schema: Optional[str] = None,
     on_conflict_backup: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
@@ -247,6 +398,9 @@ def _insert_version_row(
     cols = _versions_columns(cur)
     fields = ["table_name", "backup_table", "job_id", "kind", "schema_name", "row_count"]
     values: List[Any] = [table_name, backup_table, job_id, kind, schema_name, row_count]
+    if "backup_schema" in cols:
+        fields.append("backup_schema")
+        values.append(backup_schema or schema_name)
     if "target_table" in cols:
         fields.append("target_table")
         values.append(table_name)
@@ -264,8 +418,7 @@ def _insert_version_row(
           ({col_sql})
         VALUES ({placeholders})
         {conflict}
-        RETURNING id, table_name, backup_table, job_id, kind, schema_name,
-                  row_count, created_at
+        RETURNING *
         """,
         values,
     )
@@ -280,12 +433,15 @@ def register_version(
     kind: str = "spatial",
     row_count: Optional[int] = None,
     schema_name: Optional[str] = None,
+    backup_schema: Optional[str] = None,
     prune: bool = True,
 ) -> Dict[str, Any]:
+    """``schema_name``: esquema productivo; ``backup_schema``: dónde vive la copia."""
     ensure_versions_schema()
     sch = backup_schema_for(kind, schema_name)
+    bsch = _qident(backup_schema) if backup_schema else sch
     if row_count is None:
-        row_count = _count_rows(sch, backup_table, kind=kind)
+        row_count = _count_rows(bsch, backup_table, kind=kind)
     with get_db() as conn:
         with conn.cursor() as cur:
             row = _insert_version_row(
@@ -295,6 +451,7 @@ def register_version(
                 job_id=job_id,
                 kind=kind,
                 schema_name=sch,
+                backup_schema=bsch,
                 row_count=row_count,
             )
         conn.commit()
@@ -320,7 +477,7 @@ def prune_old_versions(table_name: str, keep: int = VERSION_KEEP) -> List[str]:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                SELECT id, backup_table, kind, schema_name
+                SELECT id, backup_table, kind, schema_name, backup_schema
                   FROM {ADMIN_SCHEMA}.data_refresh_versions
                  WHERE table_name = %s
                  ORDER BY created_at DESC, id DESC
@@ -334,16 +491,18 @@ def prune_old_versions(table_name: str, keep: int = VERSION_KEEP) -> List[str]:
     for r in excess:
         bak = r["backup_table"]
         kind = r.get("kind")
-        sch = backup_schema_for(kind, r.get("schema_name"))
+        sch = store_schema_of(r)
         try:
             with _conn_for_kind(kind) as gconn:
                 with gconn.cursor() as gcur:
+                    # Sin CASCADE: si una vista aún depende de la versión, se conserva.
                     gcur.execute(
-                        f'DROP TABLE IF EXISTS "{_qident(sch)}"."{_qident(bak)}" CASCADE'
+                        f'DROP TABLE IF EXISTS "{_qident(sch)}"."{_qident(bak)}"'
                     )
                 gconn.commit()
         except Exception as exc:
-            logger.warning("No se pudo DROP versión %s: %s", bak, exc)
+            logger.warning("Versión %s conservada (¿vista dependiente?): %s", bak, exc)
+            continue
         with get_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -390,9 +549,38 @@ def prune_all_versions(*, keep: int = VERSION_KEEP) -> Dict[str, Any]:
     }
 
 
+def _scan_dr_ver_tables(
+    schemas: tuple, *, limit: int = 1000
+) -> List[tuple]:
+    """(esquema, tabla) de copias ``*__dr_ver_*`` en la BD geo de la instancia."""
+    with get_geo_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT n.nspname AS schema_name, c.relname AS table_name
+                  FROM pg_class c
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = ANY(%s)
+                   AND c.relkind = 'r'
+                   AND c.relname LIKE '%%\\_\\_dr\\_ver\\_%%'
+                 ORDER BY c.relname
+                 LIMIT %s
+                """,
+                (list(schemas), max(1, int(limit))),
+            )
+            return [
+                (
+                    str(_row_get(r, "schema_name", 0) or "").strip(),
+                    str(_row_get(r, "table_name", 1) or "").strip(),
+                )
+                for r in (cur.fetchall() or [])
+                if _row_get(r, "table_name", 1)
+            ]
+
+
 def prune_uncataloged_geo_backups() -> Dict[str, Any]:
     """
-    DROP geo.*__dr_ver_* que no estén en el catálogo (basura huérfana real).
+    DROP *__dr_ver_* (geo legacy o dr_versiones) que no estén en el catálogo.
     No toca las que sí están registradas (las recorta prune_all_versions).
     """
     ensure_versions_schema()
@@ -418,29 +606,11 @@ def prune_uncataloged_geo_backups() -> Dict[str, Any]:
         return {"ok": False, "dropped": 0, "error": str(exc)[:300]}
 
     try:
-        with get_geo_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT c.relname AS table_name
-                      FROM pg_class c
-                      JOIN pg_namespace n ON n.oid = c.relnamespace
-                     WHERE n.nspname = %s
-                       AND c.relkind = 'r'
-                       AND c.relname LIKE '%%__dr_ver_%%'
-                     ORDER BY c.relname
-                    """,
-                    (GEO_SCHEMA,),
-                )
-                geo_baks = [
-                    str(_row_get(r, "table_name", 0) or "").strip()
-                    for r in (cur.fetchall() or [])
-                    if _row_get(r, "table_name", 0)
-                ]
+        geo_baks = _scan_dr_ver_tables((GEO_SCHEMA, VERSIONS_SCHEMA))
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "dropped": 0, "error": str(exc)[:300]}
 
-    for bak in geo_baks:
+    for bak_sch, bak in geo_baks:
         if bak in known:
             continue
         if not _IDENT.match(bak):
@@ -450,7 +620,7 @@ def prune_uncataloged_geo_backups() -> Dict[str, Any]:
             with get_geo_db() as gconn:
                 with gconn.cursor() as gcur:
                     gcur.execute(
-                        f'DROP TABLE IF EXISTS "{GEO_SCHEMA}"."{_qident(bak)}" CASCADE'
+                        f'DROP TABLE IF EXISTS "{_qident(bak_sch)}"."{_qident(bak)}"'
                     )
                 gconn.commit()
             dropped.append(bak)
@@ -547,8 +717,9 @@ def sync_orphan_spatial_versions(
     keep: int = VERSION_KEEP,
 ) -> Dict[str, Any]:
     """
-    Registra en atlas_admin.data_refresh_versions las tablas geo.*__dr_ver_*
-    (y backups espaciales citados en jobs applied) que quedaron sin fila.
+    Registra en atlas_admin.data_refresh_versions las copias espaciales
+    ``*__dr_ver_*`` (dr_versiones o geo legacy, y las citadas en jobs applied)
+    que quedaron sin fila.
 
     Luego, si prune=True, retiene solo `keep` versiones por tabla y elimina
     backups geo no catalogados.
@@ -562,28 +733,18 @@ def sync_orphan_spatial_versions(
     skip_reasons: List[str] = []
     samples: List[str] = []
     tables: List[str] = []
+    located: Dict[str, str] = {}
     try:
-        with get_geo_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT c.relname AS table_name
-                      FROM pg_class c
-                      JOIN pg_namespace n ON n.oid = c.relnamespace
-                     WHERE n.nspname = %s
-                       AND c.relkind = 'r'
-                       AND c.relname LIKE '%%__dr_ver_%%'
-                     ORDER BY c.relname
-                     LIMIT %s
-                    """,
-                    (GEO_SCHEMA, max(1, min(int(limit_scan), 500))),
-                )
-                raw = cur.fetchall() or []
-                tables = [
-                    str(_row_get(r, "table_name", 0) or "").strip()
-                    for r in raw
-                    if _row_get(r, "table_name", 0)
-                ]
+        for sch_found, tname in _scan_dr_ver_tables(
+            (GEO_SCHEMA, VERSIONS_SCHEMA), limit=max(1, min(int(limit_scan), 500))
+        ):
+            base_m = re.match(r"^(.+?)__dr_ver_", tname, re.I)
+            base_n = base_m.group(1) if base_m else ""
+            # dr_versiones también guarda copias de indicadores (valor, tab_*)
+            if base_n.startswith("tab_") or base_n == VALOR_TABLE:
+                continue
+            tables.append(tname)
+            located[tname] = sch_found
     except Exception as exc:  # noqa: BLE001
         logger.warning("sync_orphan_spatial_versions scan: %s", exc)
         return {
@@ -647,7 +808,11 @@ def sync_orphan_spatial_versions(
         if base.startswith("tab_") or base in (VALOR_TABLE, "valor"):
             skipped_jobs_other += 1
             continue
-        if not _table_exists(GEO_SCHEMA, bak, kind=KIND_SPATIAL):
+        if _table_exists(VERSIONS_SCHEMA, bak, kind=KIND_SPATIAL):
+            located[bak] = VERSIONS_SCHEMA
+        elif _table_exists(GEO_SCHEMA, bak, kind=KIND_SPATIAL):
+            located[bak] = GEO_SCHEMA
+        else:
             skipped_jobs_other += 1
             continue
         candidates.append(
@@ -688,6 +853,7 @@ def sync_orphan_spatial_versions(
                             job_id=jid,
                             kind=kind,
                             schema_name=sch,
+                            backup_schema=located.get(bak, sch),
                             row_count=None,
                             on_conflict_backup=True,
                         )
@@ -704,6 +870,7 @@ def sync_orphan_spatial_versions(
                         job_id=jid,
                         kind=kind,
                         schema_name=sch,
+                        backup_schema=located.get(bak, sch),
                         prune=False,
                         row_count=0,
                     )
@@ -801,7 +968,7 @@ def list_versions(
                 cur.execute(
                     f"""
                     SELECT id, table_name, backup_table, job_id, kind, schema_name,
-                           row_count, created_at
+                           backup_schema, row_count, created_at
                       FROM {ADMIN_SCHEMA}.data_refresh_versions
                      WHERE table_name = %s
                      ORDER BY created_at DESC
@@ -813,7 +980,7 @@ def list_versions(
                 cur.execute(
                     f"""
                     SELECT id, table_name, backup_table, job_id, kind, schema_name,
-                           row_count, created_at
+                           backup_schema, row_count, created_at
                       FROM {ADMIN_SCHEMA}.data_refresh_versions
                      ORDER BY created_at DESC
                      LIMIT %s
@@ -831,7 +998,7 @@ def get_version(version_id: int) -> Optional[Dict[str, Any]]:
             cur.execute(
                 f"""
                 SELECT id, table_name, backup_table, job_id, kind, schema_name,
-                       row_count, created_at
+                       backup_schema, row_count, created_at
                   FROM {ADMIN_SCHEMA}.data_refresh_versions
                  WHERE id = %s
                 """,
@@ -864,8 +1031,9 @@ def restore_version(
     table = _qident(ver["table_name"])
     bak = _qident(ver["backup_table"])
     sch = backup_schema_for(kind, ver.get("schema_name"))
-    if not _table_exists(sch, bak, kind=kind):
-        raise ValueError(f"BACKUP_MISSING:{sch}.{bak}")
+    bsch = store_schema_of(ver)
+    if not _table_exists(bsch, bak, kind=kind):
+        raise ValueError(f"BACKUP_MISSING:{bsch}.{bak}")
     if not _table_exists(sch, table, kind=kind):
         raise ValueError(f"TARGET_NOT_FOUND:{sch}.{table}")
 
@@ -875,10 +1043,15 @@ def restore_version(
         with conn.cursor() as cur:
             cur.execute("SET LOCAL lock_timeout = '60s'")
             cur.execute("SET LOCAL statement_timeout = '300s'")
+            ensure_versions_store(cur)
             cur.execute(f'DROP TABLE IF EXISTS "{sch}"."{tmp}" CASCADE')
+            cur.execute(f'DROP TABLE IF EXISTS "{VERSIONS_SCHEMA}"."{tmp}" CASCADE')
             cur.execute(f'ALTER TABLE "{sch}"."{table}" RENAME TO "{tmp}"')
+            move_table_to_schema(cur, sch, tmp, VERSIONS_SCHEMA)
+            cur.execute(f'ALTER TABLE "{VERSIONS_SCHEMA}"."{tmp}" RENAME TO "{new_bak}"')
+            move_table_to_schema(cur, bsch, bak, sch)
             cur.execute(f'ALTER TABLE "{sch}"."{bak}" RENAME TO "{table}"')
-            cur.execute(f'ALTER TABLE "{sch}"."{tmp}" RENAME TO "{new_bak}"')
+            views = repoint_dependent_views(cur, VERSIONS_SCHEMA, new_bak, sch, table)
             cur.execute(f'ANALYZE "{sch}"."{table}"')
         conn.commit()
 
@@ -890,13 +1063,14 @@ def restore_version(
             )
         conn.commit()
 
-    row_count = _count_rows(sch, new_bak, kind=kind)
+    row_count = _count_rows(VERSIONS_SCHEMA, new_bak, kind=kind)
     registered = register_version(
         table_name=table,
         backup_table=new_bak,
         job_id=ver.get("job_id"),
         kind=kind,
         schema_name=sch,
+        backup_schema=VERSIONS_SCHEMA,
         row_count=row_count,
     )
 
@@ -917,6 +1091,8 @@ def restore_version(
         "kind": kind,
         "restored_from": bak,
         "new_version": registered,
+        "views": views,
+        "needs_reconcile": bool(views.get("failed")),
         "martin": martin,
     }
 
@@ -929,8 +1105,9 @@ def _restore_amigo_valor(
 
     bak = _qident(ver["backup_table"])
     sch = backup_schema_for(KIND_AMIGO_VALOR, ver.get("schema_name"))
-    if not _table_exists(sch, bak, kind=KIND_AMIGO_VALOR):
-        raise ValueError(f"BACKUP_MISSING:{sch}.{bak}")
+    bsch = store_schema_of({**ver, "kind": KIND_AMIGO_VALOR})
+    if not _table_exists(bsch, bak, kind=KIND_AMIGO_VALOR):
+        raise ValueError(f"BACKUP_MISSING:{bsch}.{bak}")
     if not _table_exists(sch, VALOR_TABLE, kind=KIND_AMIGO_VALOR):
         raise ValueError(f"TARGET_NOT_FOUND:{sch}.{VALOR_TABLE}")
 
@@ -945,7 +1122,7 @@ def _restore_amigo_valor(
                 INSERT INTO "{sch}"."{VALOR_TABLE}"
                     (metrica_clave, nivel, cve_ent, cve_mun, periodo, valor, carga_id)
                 SELECT metrica_clave, nivel, cve_ent, cve_mun, periodo, valor, carga_id
-                  FROM "{sch}"."{bak}"
+                  FROM "{bsch}"."{bak}"
                 """
             )
             cur.execute(f'ANALYZE "{sch}"."{VALOR_TABLE}"')
@@ -1001,14 +1178,17 @@ def snapshot_table_as_version(
     schema_name: Optional[str] = None,
     prune: bool = True,
 ) -> Dict[str, Any]:
-    """CREATE TABLE copia de producción (atlas tab_* o geo)."""
+    """CREATE TABLE copia de producción (atlas tab_*, indicadores.valor o geo) en dr_versiones."""
     table = _qident(table_name)
     sch = backup_schema_for(kind, schema_name)
     bak = version_backup_name(table, job_id)
-    with get_db() as conn:
+    with _conn_for_kind(kind) as conn:
         with conn.cursor() as cur:
-            cur.execute(f'DROP TABLE IF EXISTS "{sch}"."{bak}" CASCADE')
-            cur.execute(f'CREATE TABLE "{sch}"."{bak}" AS TABLE "{sch}"."{table}"')
+            ensure_versions_store(cur)
+            cur.execute(f'DROP TABLE IF EXISTS "{VERSIONS_SCHEMA}"."{bak}" CASCADE')
+            cur.execute(
+                f'CREATE TABLE "{VERSIONS_SCHEMA}"."{bak}" AS TABLE "{sch}"."{table}"'
+            )
         conn.commit()
     return register_version(
         table_name=table,
@@ -1016,7 +1196,8 @@ def snapshot_table_as_version(
         job_id=job_id,
         kind=kind,
         schema_name=sch,
-        row_count=_count_rows(sch, bak),
+        backup_schema=VERSIONS_SCHEMA,
+        row_count=_count_rows(VERSIONS_SCHEMA, bak, kind=kind),
         prune=prune,
     )
 
@@ -1051,6 +1232,160 @@ def _row_out(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "job_id": row.get("job_id"),
         "kind": kind,
         "schema_name": sch,
+        "backup_schema": store_schema_of({**row, "kind": kind}),
         "row_count": row.get("row_count"),
         "created_at": created_s,
     }
+
+
+def migrate_versions_to_store() -> Dict[str, Any]:
+    """
+    Idempotente: mueve a dr_versiones las copias registradas que aún viven en
+    geo / indicadores / atlas (legacy) y actualiza backup_schema. Antes registra
+    huérfanas espaciales de geo para no perderlas en la retención. Las vistas que
+    aún dependan de una versión se redirigen a la tabla vigente.
+    """
+    ensure_versions_schema(force=True)
+    out: Dict[str, Any] = {
+        "ok": True,
+        "moved": [],
+        "already": 0,
+        "missing": [],
+        "views_repointed": [],
+        "views_failed": [],
+        "errors": [],
+    }
+    try:
+        out["sync"] = sync_orphan_spatial_versions(prune=False)
+    except Exception as exc:  # noqa: BLE001
+        out["errors"].append(f"sync:{exc}"[:200])
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT id, table_name, backup_table, kind, schema_name, backup_schema
+                  FROM {ADMIN_SCHEMA}.data_refresh_versions
+                 WHERE backup_table IS NOT NULL
+                 ORDER BY id
+                """
+            )
+            rows = list(cur.fetchall() or [])
+
+    for r in rows:
+        bak = str(r.get("backup_table") or "").strip()
+        kind = r.get("kind") or KIND_SPATIAL
+        cur_sch = store_schema_of(r)
+        if not _IDENT.match(bak):
+            out["errors"].append(f"{bak}:ident_invalido")
+            continue
+        prod_sch = backup_schema_for(kind, r.get("schema_name"))
+        prod_table = str(r.get("table_name") or "").strip()
+        try:
+            with _conn_for_kind(kind) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout = '30s'")
+                    ensure_versions_store(cur)
+                    if cur_sch == VERSIONS_SCHEMA:
+                        out["already"] += 1
+                    elif _relation_exists(cur, cur_sch, bak):
+                        move_table_to_schema(cur, cur_sch, bak, VERSIONS_SCHEMA)
+                        out["moved"].append(f"{cur_sch}.{bak}")
+                    elif not _relation_exists(cur, VERSIONS_SCHEMA, bak):
+                        out["missing"].append(f"{cur_sch}.{bak}")
+                        continue
+                    if (
+                        _IDENT.match(prod_table)
+                        and _relation_exists(cur, VERSIONS_SCHEMA, bak)
+                        and _relation_exists(cur, prod_sch, prod_table)
+                    ):
+                        healed = repoint_dependent_views(
+                            cur, VERSIONS_SCHEMA, bak, prod_sch, prod_table
+                        )
+                        out["views_repointed"].extend(healed["repointed"])
+                        out["views_failed"].extend(healed["failed"])
+                conn.commit()
+            if cur_sch == VERSIONS_SCHEMA:
+                continue
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        UPDATE {ADMIN_SCHEMA}.data_refresh_versions
+                           SET backup_schema = %s
+                         WHERE id = %s
+                        """,
+                        (VERSIONS_SCHEMA, r["id"]),
+                    )
+                conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            out["errors"].append(f"{cur_sch}.{bak}:{exc}"[:200])
+            logger.warning("migrate_versions_to_store %s.%s: %s", cur_sch, bak, exc)
+
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT to_regclass(%s) AS t",
+                    (f"{ADMIN_SCHEMA}.geo_layer_lifecycle",),
+                )
+                if _row_get(cur.fetchone(), "t", 0):
+                    cur.execute(
+                        f"""
+                        DELETE FROM {ADMIN_SCHEMA}.geo_layer_lifecycle
+                         WHERE table_name LIKE '%%\\_\\_dr\\_%%' ESCAPE '\\'
+                        """
+                    )
+                    out["lifecycle_rows_removed"] = cur.rowcount
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        out["errors"].append(f"lifecycle:{exc}"[:200])
+
+    out["ok"] = not out["errors"] and not out["views_failed"]
+    out["moved_count"] = len(out["moved"])
+    return out
+
+
+def _main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+    import json
+
+    p = argparse.ArgumentParser(description="Versiones Data Refresh (dr_versiones)")
+    p.add_argument("command", choices=["migrate"])
+    p.add_argument(
+        "--instance-key",
+        help="Solo esta instancia (connection_key). Omitido: impl + federadas.",
+    )
+    args = p.parse_args(argv)
+
+    from amigo.session_instance import instance_scope
+
+    keys: List[Optional[str]]
+    if args.instance_key:
+        keys = [args.instance_key]
+    else:
+        keys = [None]
+        try:
+            from amigo.martin.instances import list_federated_martin_targets
+
+            keys += [t["connection_key"] for t in list_federated_martin_targets()]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("instancias federadas no listadas: %s", exc)
+
+    results: Dict[str, Any] = {}
+    ok = True
+    for key in keys:
+        label = key or "impl"
+        try:
+            with instance_scope(key):
+                res = migrate_versions_to_store()
+        except Exception as exc:  # noqa: BLE001
+            res = {"ok": False, "errors": [str(exc)[:300]]}
+        ok = ok and bool(res.get("ok"))
+        results[label] = res
+    print(json.dumps({"ok": ok, "instances": results}, ensure_ascii=False, indent=2, default=str))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

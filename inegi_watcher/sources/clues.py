@@ -49,8 +49,8 @@ def default_profile() -> Dict[str, Any]:
             "http://gobi.salud.gob.mx/gobi/catalogos/catalogosmaestros/"
             "ESTABLECIMIENTO_SALUD_202610.xlsx?V=2026.11.11"
         ),
-        "cve_ent": "12",
-        "slug": "guerrero",
+        "cve_ent": "",
+        "slug": "",
         "user_agent": (
             "GroSIG-INEGI-Watcher/1.0 (+admin; clues; contacto institucional)"
         ),

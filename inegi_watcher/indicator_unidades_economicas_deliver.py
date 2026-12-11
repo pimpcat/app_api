@@ -18,6 +18,7 @@ from inegi_watcher.indicator_deliver_report import (
 )
 from inegi_watcher.indicator_unidades_economicas_adapt import edition_label_from_denue
 from inegi_watcher.profile import load_profile, save_profile
+from inegi_watcher.territory import default_watcher_cve_ent
 from inegi_watcher.sources.indicadores_unidades_economicas import CORE_CLAVE, TEMPLATE_ID
 
 logger = logging.getLogger(__name__)
@@ -130,7 +131,7 @@ def deliver_indicator_unidades_economicas(
         (user or {}).get("cve_ent")
         or profile.get("cve_ent")
         or manifest.get("cve_ent")
-        or "12"
+        or default_watcher_cve_ent()
     ).zfill(2)
 
     temporality = _temporality(

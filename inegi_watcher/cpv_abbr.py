@@ -82,13 +82,16 @@ CVE_ENT_ABBR_2000: Dict[str, str] = {
 
 
 def cve_ent_from_profile(profile: Dict[str, Any] | None) -> str:
-    return str((profile or {}).get("cve_ent") or "12").strip().zfill(2)
+    from inegi_watcher.territory import default_watcher_cve_ent
+
+    cve = str((profile or {}).get("cve_ent") or "").strip()
+    return cve.zfill(2) if cve else default_watcher_cve_ent()
 
 
 def abbr_lower(profile: Dict[str, Any] | None) -> str:
     cve = cve_ent_from_profile(profile)
     return str(
-        CVE_ENT_ABBR.get(cve) or (profile or {}).get("slug") or "gro"
+        CVE_ENT_ABBR.get(cve) or (profile or {}).get("slug") or ""
     ).strip().lower()
 
 
@@ -98,7 +101,7 @@ def abbr_2000(profile: Dict[str, Any] | None) -> str:
     if mapped:
         return str(mapped)
     base = abbr_lower(profile)
-    return base[:1].upper() + base[1:] if base else "Gro"
+    return base[:1].upper() + base[1:] if base else ""
 
 
 def abbr_url_variants(profile: Dict[str, Any] | None) -> List[str]:

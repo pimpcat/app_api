@@ -14,6 +14,12 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _skip_if_not_in_catalog(layer: str) -> None:
+    path = Path(__file__).resolve().parents[2] / "config" / "visor" / "catalog.json"
+    if f'"{layer}"' not in path.read_text(encoding="utf-8"):
+        pytest.skip(f"{layer} fuera del catálogo del visor")
+
+
 @pytest.fixture(autouse=True)
 def legacy_martin_publication(monkeypatch):
     """Tests de YAML legacy usan manifest explícito; tiles mode tiene test propio."""
@@ -87,6 +93,7 @@ def test_clima_includes_desc_mapa_for_style_match(monkeypatch):
 
 
 def test_regiones_includes_style_field_from_catalog(monkeypatch):
+    _skip_if_not_in_catalog("c_regiones")
     monkeypatch.setenv("MARTIN_CATALOG_MODE", "manifest")
     monkeypatch.setenv("VISOR_CATALOG_PATH", str(Path(__file__).resolve().parents[2] / "config" / "visor" / "catalog.json"))
     from amigo.martin.config_builder import build_martin_config
@@ -108,6 +115,7 @@ def test_agua_sanea_includes_nom_tipo_from_identify_join(monkeypatch):
 
 
 def test_regiones8_includes_region_from_catalog(monkeypatch):
+    _skip_if_not_in_catalog("c_regiones8")
     monkeypatch.setenv("MARTIN_CATALOG_MODE", "manifest")
     monkeypatch.setenv("VISOR_CATALOG_PATH", str(Path(__file__).resolve().parents[2] / "config" / "visor" / "catalog.json"))
     from amigo.martin.config_builder import build_martin_config

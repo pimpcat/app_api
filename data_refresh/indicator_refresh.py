@@ -61,7 +61,7 @@ def _normalize_cve_mun(raw: Any) -> str:
         return ""
     if len(digits) > 3:
         # Conservar últimos 3 si viniera cvegeo-like; no truncar mal
-        if len(digits) == 5 and digits.startswith("12"):
+        if len(digits) == 5:
             digits = digits[-3:]
         elif len(digits) > 3:
             return ""
@@ -767,6 +767,23 @@ def _build_report(
     }
 
 
+def _assert_ent_matches_session(cve_ent: Optional[str]) -> None:
+    """Indicadores de la entidad X nunca entran a la instancia de la entidad Y."""
+    ent = str(cve_ent or "").strip()
+    if not ent:
+        return
+    ent = ent.zfill(2)[-2:]
+    if ent == "00":
+        return
+    from amigo.session_instance import ent_from_connection_key, get_instance_key
+
+    dest = ent_from_connection_key(get_instance_key())
+    if dest and dest != ent:
+        raise ValueError(
+            f"INSTANCE_MISMATCH: indicadores de la entidad {ent} en la instancia {dest}; no se aplica."
+        )
+
+
 def create_indicator_job_from_csv(
     *,
     content: bytes,
@@ -775,6 +792,7 @@ def create_indicator_job_from_csv(
     user_id: Optional[int] = None,
     cve_ent: Optional[str] = None,
 ) -> Dict[str, Any]:
+    _assert_ent_matches_session(cve_ent)
     template = _get_template(template_id)
     if _template_is_nacional(template):
         from data_refresh.indicator_nacional import create_nacional_job
@@ -1114,7 +1132,8 @@ def apply_indicator_job(
         from data_refresh.versions import snapshot_valor_as_version
 
         try:
-            version_meta = snapshot_valor_as_version(job_id=jid)
+            with instance_scope(home_ck) if home_ck else nullcontext():
+                version_meta = snapshot_valor_as_version(job_id=jid)
         except Exception as snap_exc:
             raise ValueError(f"SNAPSHOT_VALOR_FAILED:{snap_exc}") from snap_exc
     elif write_atlas:

@@ -53,8 +53,8 @@ def default_profile() -> Dict[str, Any]:
         "api_max_pages": 1,
         "api_body": None,
         "ficha_url_template": "https://www.inegi.org.mx/programas/ccpv/{edition}/",
-        "cve_ent": "12",
-        "slug": "guerrero",
+        "cve_ent": "",
+        "slug": "",
         "user_agent": (
             "GroSIG-INEGI-Watcher/1.0 (+admin; indicadores_escolaridad; contacto institucional)"
         ),

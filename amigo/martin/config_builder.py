@@ -163,8 +163,12 @@ def _build_tiles_performance_overrides(
     overrides: Dict[str, Dict[str, Any]],
     *,
     pub_schema: str,
+    id_prefix: str = "",
 ) -> Dict[str, Any]:
-    """Overrides de rendimiento sobre auto_publish + properties del contrato MVT."""
+    """Overrides de rendimiento sobre auto_publish + properties del contrato MVT.
+
+    ``id_prefix`` (instancias federadas) debe coincidir con su ``source_id_format``.
+    """
     out: Dict[str, Any] = {}
     for sid in sorted(set(source_ids)):
         ov = overrides.get(sid)
@@ -186,7 +190,7 @@ def _build_tiles_performance_overrides(
             props = merge_mvt_properties(sid)
             if props:
                 block["properties"] = props
-        out[sid] = block
+        out[f"{id_prefix}_{sid}" if id_prefix else sid] = block
     return out
 
 
@@ -241,15 +245,19 @@ def _build_tiles_autopublish_config(gro_ids: list[str], core_ids: list[str]) -> 
         prefix = target["source_prefix"]
         db_name = target["database_name"]
         extra_names.append(db_name)
-        postgres.append(
-            {
-                "connection_string": martin_connection_string_for_database(db_name),
-                "default_srid": 3857,
-                "auto_bounds": "skip",
-                "auto_publish": _tiles_auto_publish(pub_schema, f"{prefix}_{{table}}"),
-                "reload_interval": reload,
-            }
+        fed_entry: Dict[str, Any] = {
+            "connection_string": martin_connection_string_for_database(db_name),
+            "default_srid": 3857,
+            "auto_bounds": "skip",
+            "auto_publish": _tiles_auto_publish(pub_schema, f"{prefix}_{{table}}"),
+            "reload_interval": reload,
+        }
+        fed_overrides = _build_tiles_performance_overrides(
+            gro_ids, GRO_TABLE_OVERRIDES, pub_schema=pub_schema, id_prefix=prefix
         )
+        if fed_overrides:
+            fed_entry["tables"] = fed_overrides
+        postgres.append(fed_entry)
 
     extra_note = (
         f"# Instancias federadas: {', '.join(extra_names)} (source_id = connection_key_tabla).\n"

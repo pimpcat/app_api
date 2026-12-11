@@ -455,7 +455,9 @@ def download_instituciones_admin_xlsx(
                 "source_id": sid,
             }
         )
-        th = threading.Thread(target=_worker, name="inst-admin-download", daemon=True)
+        from inegi_watcher.context import context_thread
+
+        th = context_thread(_worker, name="inst-admin-download", daemon=True)
         _thread = th
         th.start()
     return {

@@ -87,7 +87,9 @@ def _extract_for_year(
         try:
             from inegi_watcher.sources.indicadores_crecimiento import CVE_ENT_ABBR_2000
 
-            abbr2000 = CVE_ENT_ABBR_2000.get(str(prof.get("cve_ent") or "12").zfill(2))
+            from inegi_watcher.cpv_abbr import cve_ent_from_profile
+
+            abbr2000 = CVE_ENT_ABBR_2000.get(cve_ent_from_profile(prof))
         except Exception:  # noqa: BLE001
             abbr2000 = None
         if abbr2000:
@@ -99,7 +101,9 @@ def _extract_for_year(
         )
     data = extract_municipal_poblacion(path, prof)
     # Si vino libro NAL, filtrar por cve_ent del perfil.
-    want = str(prof.get("cve_ent") or "").zfill(2)
+    from inegi_watcher.cpv_abbr import cve_ent_from_profile
+
+    want = cve_ent_from_profile(prof)
     if want and any(r.get("cve_ent") for r in data.values()):
         filtered = {
             k: v
@@ -194,7 +198,9 @@ def write_molde_xlsx(rows: List[Dict[str, Any]]) -> bytes:
 def package_indicator_crecimiento(*, force: bool = False) -> Dict[str, Any]:
     """Empaqueta molde_socio_crecimiento.xlsx listo para Data Refresh."""
     profile = load_profile()
-    cve = str(profile.get("cve_ent") or "12").zfill(2)
+    from inegi_watcher.cpv_abbr import cve_ent_from_profile
+
+    cve = cve_ent_from_profile(profile)
     last_dl = profile.get("last_download") if isinstance(profile.get("last_download"), dict) else {}
     edition = str(last_dl.get("edition") or "").strip()
     if not edition or edition.count("|") < 2:

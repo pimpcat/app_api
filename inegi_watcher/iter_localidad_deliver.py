@@ -136,7 +136,7 @@ def deliver_iter_localidades(
     cleanup: bool = False,
     user: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    del cleanup, user
+    del cleanup
     if not confirm:
         return {
             "ok": False,
@@ -148,6 +148,11 @@ def deliver_iter_localidades(
     cve = str(manifest.get("cve_ent") or "").zfill(2)[-2:]
     if len(cve) != 2 or not cve.isdigit():
         raise ValueError("ITER_PACKAGE_SIN_CVE")
+    from data_refresh.target_skeleton import ensure_geo_target
+    from inegi_watcher.deliver import assert_package_matches_instance
+
+    assert_package_matches_instance(manifest, user=user)
+    ensure_geo_target(T_ITER)
 
     write_deliver_progress(
         {
@@ -253,11 +258,12 @@ def deliver_iter_localidades(
             )
 
     backup = version.get("backup_table")
+    backup_schema = version.get("backup_schema") or schema
     version_id = version.get("id")
     message = (
         f"geo.iter actualizado · entidad {cve} · {inserted} localidades "
         f"(se retiraron {deleted} filas previas de esa entidad). "
-        f"Rollback: versión {version_id} en {schema}.{backup}."
+        f"Rollback: versión {version_id} en {backup_schema}.{backup}."
     )
     summary = {
         "ok": True,
@@ -273,6 +279,7 @@ def deliver_iter_localidades(
         "job_id": job_id,
         "version_id": version_id,
         "backup_table": backup,
+        "backup_schema": backup_schema,
         "schema": schema,
         "target_table": T_ITER,
         "applied_at": _utc_now_iso(),

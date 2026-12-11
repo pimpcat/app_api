@@ -133,8 +133,8 @@ def default_profile() -> Dict[str, Any]:
             "https://www.inegi.org.mx/contenidos/productos/prod_serv/contenidos/"
             "espanol/bvinegi/productos/geografia/marcogeo/{upc}/{cve_ent}_{slug}.zip"
         ),
-        "cve_ent": "12",
-        "slug": "guerrero",
+        "cve_ent": "",
+        "slug": "",
         "user_agent": "GroSIG-INEGI-Watcher/1.0 (+admin; dry-run; contacto institucional)",
         "timeout_seconds": 25,
         "title_include_regex": r"Marco\s+Geoestad[ií]stico",

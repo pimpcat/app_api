@@ -94,8 +94,8 @@ def default_profile() -> Dict[str, Any]:
         "ficha_url_template": (
             "https://www.inegi.org.mx/app/biblioteca/ficha.html?upc={upc}"
         ),
-        "cve_ent": "12",
-        "slug": "guerrero",
+        "cve_ent": "",
+        "slug": "",
         "user_agent": (
             "GroSIG-INEGI-Watcher/1.0 (+admin; aps; contacto institucional)"
         ),

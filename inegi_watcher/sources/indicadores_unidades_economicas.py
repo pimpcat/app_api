@@ -38,8 +38,8 @@ def default_profile() -> Dict[str, Any]:
         "denue_edition_hint": None,
         "denue_boletin_index_url": "https://www.inegi.org.mx/temas/directorio/",
         "ficha_url_template": "https://www.inegi.org.mx/app/descarga/?ti=6",
-        "cve_ent": "12",
-        "slug": "guerrero",
+        "cve_ent": "",
+        "slug": "",
         "user_agent": (
             "GroSIG-INEGI-Watcher/1.0 (+admin; indicadores_unidades_economicas; "
             "contacto institucional)"

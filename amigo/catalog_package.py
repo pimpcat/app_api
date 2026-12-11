@@ -156,6 +156,16 @@ def resolve_package(
         paths = _paths_from_manifest(manifest, _packages_root() / package_id)
         source = "manifest"
     else:
+        # Catálogos globales del nodo = los de la impl. Otra entidad sin paquete no los hereda.
+        try:
+            impl_ent = normalize_cve_ent(None)
+        except Exception:
+            impl_ent = ""
+        if ent and impl_ent and ent != str(impl_ent).zfill(2)[-2:]:
+            raise TerritoryNotFoundError(
+                f"PACKAGE_MISSING: la instancia {key} (cve_ent={ent}) no tiene paquete de "
+                "catálogos; repare el alta (Nodo → Kit Base) en lugar de usar los de la impl."
+            )
         version = 1
         paths = {d: _global_domain_path(d) for d in PACKAGE_DOMAINS}
         if source == "fallback":

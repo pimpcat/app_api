@@ -146,3 +146,8 @@ def test_build_martin_tiles_includes_federated_instance(monkeypatch):
     assert "AMIGO-17-MOR" in extra["connection_string"]
     assert extra["auto_publish"]["tables"]["source_id_format"] == "amigo_17_mor_{table}"
     assert "source_id_format" not in cfg["postgres"][0]["auto_publish"]["tables"]
+    gro_tables = cfg["postgres"][0].get("tables") or {}
+    if "c_denue" in gro_tables:
+        fed = extra["tables"]["amigo_17_mor_c_denue"]
+        assert fed["table"] == "c_denue"
+        assert fed["schema"] == gro_tables["c_denue"]["schema"]

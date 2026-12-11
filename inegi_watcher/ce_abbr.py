@@ -48,8 +48,8 @@ CVE_ENT_ABBR_CE: Dict[str, str] = {
 
 
 def abbr_ce(profile: Dict[str, Any] | None = None, *, cve_ent: str | None = None) -> str:
-    cve = (cve_ent or cve_ent_from_profile(profile) or "12").zfill(2)
-    return str(CVE_ENT_ABBR_CE.get(cve) or (profile or {}).get("slug") or "gro").strip().lower()
+    cve = (cve_ent or cve_ent_from_profile(profile)).zfill(2)
+    return str(CVE_ENT_ABBR_CE.get(cve) or (profile or {}).get("slug") or "").strip().lower()
 
 
 def abbr_ce_variants(profile: Dict[str, Any] | None = None) -> List[str]:

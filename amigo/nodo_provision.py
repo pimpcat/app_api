@@ -196,7 +196,16 @@ def _apply_bootstrap(dsn: str) -> None:
             runtime = str(settings.get("runtime_user") or "postgres")
             provisioner = str(settings.get("provisioner_user") or "postgres")
             if runtime != provisioner and ROLE_RE.match(runtime):
-                for sch in ("geo", "indicadores", "explorador", "atlas_admin", "atlas_staging", "sistema", "tiles"):
+                for sch in (
+                    "geo",
+                    "indicadores",
+                    "explorador",
+                    "atlas_admin",
+                    "atlas_staging",
+                    "sistema",
+                    "tiles",
+                    "dr_versiones",
+                ):
                     cur.execute(
                         sql.SQL("GRANT USAGE, CREATE ON SCHEMA {} TO {}").format(
                             sql.Identifier(sch), sql.Identifier(runtime)
@@ -297,6 +306,36 @@ def _smoke_resolver(cve_ent: str) -> dict[str, Any]:
     return ctx.public_dict()
 
 
+def _seed_kit_base_safe(ident: dict[str, str]) -> dict[str, Any]:
+    """Kit Base: catálogos canónicos del nodo al paquete P4 (sin datos PostGIS)."""
+    try:
+        from amigo.package_seed_gro import seed_package_from_gro
+
+        out = seed_package_from_gro(ident, overwrite=True)
+        return {
+            "ok": bool(out.get("written_domains")),
+            "domains": list(out.get("written_domains") or []),
+            "errors": out.get("errors") or None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("kit base %s: %s", ident.get("connection_key"), exc)
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+def _seed_watchers_safe(ident: dict[str, str]) -> dict[str, Any]:
+    """Vigilancia INEGI de la entidad (programación apagada). No tumba el alta si falla."""
+    try:
+        from inegi_watcher.profile_store import seed_instance
+
+        ent_row = CoreRepository().get_entity(ident["cve_ent"]) or {}
+        nombre = str(ent_row.get("nomgeo") or ident.get("nombre") or "")
+        res = seed_instance(ident["connection_key"], ident["cve_ent"], nombre)
+        return {"ok": True, "seeded": len(res["seeded"]), "slug": res["slug"]}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("seed watchers %s: %s", ident.get("connection_key"), exc)
+        return {"ok": False, "error": str(exc)[:200]}
+
+
 def provision_instance(body: dict[str, Any], *, admin_id: int | None = None) -> dict[str, Any]:
     ident = _validate_identity(body)
     admin_user = str(body.get("admin_username") or "").strip()
@@ -361,6 +400,11 @@ def provision_instance(body: dict[str, Any], *, admin_id: int | None = None) -> 
 
         _create_state_admin(ident, admin_user, admin_pass, admin_display)
         checks["admin"] = True
+
+        if body.get("seed_kit_base", True) is not False and checks.get("package"):
+            checks["kit_base"] = _seed_kit_base_safe(ident)
+        if body.get("seed_watchers", True) is not False:
+            checks["watchers"] = _seed_watchers_safe(ident)
 
         smoke = _smoke_resolver(ident["cve_ent"])
         checks["resolver"] = bool(smoke.get("has_instance"))

@@ -46,13 +46,43 @@ def _utc_now_iso() -> str:
     return utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _current_instance_key() -> str:
+    from amigo.session_instance import get_instance_key
+
+    return get_instance_key() or ""
+
+
+def _tick_key(source_id: str) -> str:
+    return f"{_current_instance_key() or 'impl'}:{source_id}"
+
+
+def _get_tick(source_id: str) -> Optional[Dict[str, Any]]:
+    return _last_ticks.get(_tick_key(source_id))
+
+
 def _set_tick(source_id: str, **kwargs: Any) -> None:
-    _last_ticks[source_id] = {
+    _last_ticks[_tick_key(source_id)] = {
         "at": _utc_now_iso(),
         "at_cdmx": format_cdmx(_utc_now_iso()),
         "source_id": source_id,
+        "instance_key": _current_instance_key() or None,
         **kwargs,
     }
+
+
+def scheduler_instance_keys() -> List[Optional[str]]:
+    """Impl (None) + instancias federadas activas/piloto."""
+    keys: List[Optional[str]] = [None]
+    try:
+        from amigo.martin.instances import list_federated_martin_targets
+
+        for t in list_federated_martin_targets():
+            ck = str(t.get("connection_key") or "").strip()
+            if ck and ck not in keys:
+                keys.append(ck)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("scheduler: sin instancias federadas (%s)", exc)
+    return keys
 
 
 def _schedule_mode(profile: Dict[str, Any]) -> str:
@@ -255,7 +285,7 @@ def scheduler_status() -> Dict[str, Any]:
                     "source_id": other,
                     "schedule_enabled": bool(p.get("schedule_enabled")),
                     "enabled": bool(p.get("enabled")),
-                    "last_tick": _last_ticks.get(other) or p.get("last_schedule_tick"),
+                    "last_tick": _get_tick(other) or p.get("last_schedule_tick"),
                 }
             )
     try:
@@ -277,7 +307,8 @@ def scheduler_status() -> Dict[str, Any]:
         "calendar_window": win,
         "auto_pipeline_on_new": bool(profile.get("auto_pipeline_on_new", True)),
         "source_id": sid,
-        "last_tick": _last_ticks.get(sid) or profile.get("last_schedule_tick"),
+        "instance_key": _current_instance_key() or None,
+        "last_tick": _get_tick(sid) or profile.get("last_schedule_tick"),
         "sources": by_source,
     }
 
@@ -311,17 +342,17 @@ def run_scheduler_once(source_id: Optional[str] = None) -> Dict[str, Any]:
         profile = load_profile(sid)
         if not profile.get("enabled"):
             _set_tick(sid, ok=True, message="watcher disabled (enabled=false)", skipped="disabled")
-            return {"ok": True, "skipped": "disabled", "source_id": sid, "last_tick": _last_ticks.get(sid)}
+            return {"ok": True, "skipped": "disabled", "source_id": sid, "last_tick": _get_tick(sid)}
         if not profile.get("schedule_enabled"):
             _set_tick(sid, ok=True, message="schedule_enabled=false", skipped="schedule_off")
-            return {"ok": True, "skipped": "schedule_off", "source_id": sid, "last_tick": _last_ticks.get(sid)}
+            return {"ok": True, "skipped": "schedule_off", "source_id": sid, "last_tick": _get_tick(sid)}
         if pipeline_busy(sid):
             _set_tick(sid, ok=True, message="pipeline busy; tick diferido", skipped="pipeline_busy")
             return {
                 "ok": True,
                 "skipped": "pipeline_busy",
                 "source_id": sid,
-                "last_tick": _last_ticks.get(sid),
+                "last_tick": _get_tick(sid),
             }
 
         mode = _schedule_mode(profile)
@@ -345,7 +376,7 @@ def run_scheduler_once(source_id: Optional[str] = None) -> Dict[str, Any]:
                     "skipped": "outside_window",
                     "source_id": sid,
                     "calendar_window": win,
-                    "last_tick": _last_ticks.get(sid),
+                    "last_tick": _get_tick(sid),
                 }
             if not win["after_hour"]:
                 msg = (
@@ -358,7 +389,7 @@ def run_scheduler_once(source_id: Optional[str] = None) -> Dict[str, Any]:
                     "skipped": "before_hour",
                     "source_id": sid,
                     "calendar_window": win,
-                    "last_tick": _last_ticks.get(sid),
+                    "last_tick": _get_tick(sid),
                 }
 
         dry = run_dry_run(force=True, accept_latest=False)
@@ -381,7 +412,7 @@ def run_scheduler_once(source_id: Optional[str] = None) -> Dict[str, Any]:
                 "is_new": False,
                 "source_id": sid,
                 "dry_run": dry,
-                "last_tick": _last_ticks.get(sid),
+                "last_tick": _get_tick(sid),
             }
 
         if not bool(profile.get("auto_pipeline_on_new", True)):
@@ -397,7 +428,7 @@ def run_scheduler_once(source_id: Optional[str] = None) -> Dict[str, Any]:
                 "pipeline_started": False,
                 "source_id": sid,
                 "dry_run": dry,
-                "last_tick": _last_ticks.get(sid),
+                "last_tick": _get_tick(sid),
             }
 
         _set_tick(sid, ok=True, message="novedad → iniciando pipe completo", is_new=True)
@@ -419,26 +450,35 @@ def run_scheduler_once(source_id: Optional[str] = None) -> Dict[str, Any]:
             "source_id": sid,
             "pipeline": pipe,
             "dry_run": dry,
-            "last_tick": _last_ticks.get(sid),
+            "last_tick": _get_tick(sid),
         }
 
 
+def run_scheduler_cycle() -> int:
+    """Un barrido instancia × fuente. Devuelve segundos sugeridos hasta el próximo."""
+    from amigo.session_instance import instance_scope
+
+    next_sleep = 60
+    for ck in scheduler_instance_keys():
+        with instance_scope(ck):
+            for sid in list_source_ids():
+                try:
+                    with source_context(sid):
+                        profile = load_profile(sid)
+                        if not profile.get("schedule_enabled"):
+                            continue
+                        run_scheduler_once(sid)
+                        next_sleep = min(next_sleep, _interval_seconds(profile))
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("scheduler tick crash instance=%s source=%s", ck or "impl", sid)
+                    _set_tick(sid, ok=False, message=f"tick_crash:{exc}"[:400])
+    return next_sleep
+
+
 def _scheduler_loop() -> None:
-    logger.info("Scheduler Vigilancia INEGI arrancado (multi-fuente; America/Mexico_City)")
+    logger.info("Scheduler Vigilancia INEGI arrancado (instancias × fuentes; America/Mexico_City)")
     while True:
-        next_sleep = 60
-        for sid in list_source_ids():
-            try:
-                with source_context(sid):
-                    profile = load_profile(sid)
-                    if not profile.get("schedule_enabled"):
-                        continue
-                    run_scheduler_once(sid)
-                    next_sleep = min(next_sleep, _interval_seconds(profile))
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("scheduler tick crash source=%s", sid)
-                _set_tick(sid, ok=False, message=f"tick_crash:{exc}"[:400])
-        time.sleep(max(30, next_sleep))
+        time.sleep(max(30, run_scheduler_cycle()))
 
 
 def start_inegi_watcher_scheduler() -> None:

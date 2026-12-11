@@ -319,7 +319,9 @@ def write_molde_xlsx(rows: List[Dict[str, Any]]) -> bytes:
 def package_indicator_poblacion(*, force: bool = False) -> Dict[str, Any]:
     """Empaqueta molde_socio_poblacion.xlsx listo para Data Refresh / descarga."""
     profile = load_profile()
-    cve = str(profile.get("cve_ent") or "12").zfill(2)
+    from inegi_watcher.cpv_abbr import cve_ent_from_profile
+
+    cve = cve_ent_from_profile(profile)
     last_dl = profile.get("last_download") if isinstance(profile.get("last_download"), dict) else {}
     edition = str(last_dl.get("edition") or "").strip()
     if not edition or "|" not in edition:

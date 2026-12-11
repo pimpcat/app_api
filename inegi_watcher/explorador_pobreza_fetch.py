@@ -352,7 +352,9 @@ def download_pobreza(*, force: bool = False, background: bool = False) -> Dict[s
                 "source_id": sid,
             }
         )
-        th = threading.Thread(target=_worker, name="explorador-pobreza-download", daemon=True)
+        from inegi_watcher.context import context_thread
+
+        th = context_thread(_worker, name="explorador-pobreza-download", daemon=True)
         _thread = th
         th.start()
     return {
