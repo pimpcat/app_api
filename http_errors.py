@@ -33,9 +33,14 @@ def http_error(
     **extra: Any,
 ) -> HTTPException:
     """Construye HTTPException con detail canónico."""
-    for code in ("TERRITORY_MISMATCH", "INSTANCE_MISMATCH"):
+    # Código al inicio del mensaje → (status, error) estables para el front.
+    for code, mapped in (
+        ("TERRITORY_MISMATCH", 409),
+        ("INSTANCE_MISMATCH", 409),
+        ("WATCHER_PROFILE_STORE_UNAVAILABLE", 503),
+    ):
         if str(message or "").startswith(code):
-            status, error = 409, code
+            status, error = mapped, code
     detail: Dict[str, Any] = {"ok": False, "message": message}
     if error:
         detail["error"] = error

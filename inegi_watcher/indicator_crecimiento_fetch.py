@@ -114,7 +114,7 @@ def build_cpv_download_url(profile: Dict[str, Any], year: int) -> str:
 
 
 def _url_candidates_2000(profile: Dict[str, Any], year: int) -> List[str]:
-    """Estatales (variantes de Abbr) + NAL como último recurso."""
+    """Estatales (variantes de Abbr; ``cpv_url_variants`` agrega el infijo _D)."""
     cve = _cve_ent(profile)
     abbr = _abbr(profile)
     abbr2000 = _abbr_2000(profile)
@@ -126,13 +126,6 @@ def _url_candidates_2000(profile: Dict[str, Any], year: int) -> List[str]:
             "CPyV{year}_{Abbr}_Poblacion.xlsx"
         )
     )
-    nal_tpl = str(
-        profile.get("cpv_xlsx_url_template_2000_nal")
-        or (
-            "https://www.inegi.org.mx/contenidos/programas/ccpv/{year}/tabulados/"
-            "CPyV{year}_NAL_Poblacion.xlsx"
-        )
-    )
     variants = []
     for a in (abbr2000, abbr2000.upper(), abbr2000.lower(), abbr.capitalize(), abbr.upper()):
         if a and a not in variants:
@@ -140,7 +133,6 @@ def _url_candidates_2000(profile: Dict[str, Any], year: int) -> List[str]:
     out: List[str] = []
     for a in variants:
         out.append(tpl.format(year=y, abbr=abbr, Abbr=a, cve_ent=cve))
-    out.append(nal_tpl.format(year=y, abbr=abbr, Abbr=abbr2000, cve_ent=cve))
     # dedupe preserve order
     seen = set()
     uniq: List[str] = []
@@ -170,7 +162,9 @@ def download_year_file(
             "bytes": dest.stat().st_size,
         }
 
-    urls = (
+    from inegi_watcher.cpv_abbr import cpv_url_variants
+
+    urls = cpv_url_variants(
         _url_candidates_2000(profile, y)
         if y < 2010
         else [build_cpv_download_url(profile, y)]
@@ -397,11 +391,29 @@ def download_cpv_triple(*, force: bool = False) -> Dict[str, Any]:
             "dry_run": dry,
         }
 
+    providers = [
+        str(p) for p in (profile.get("municipal_pop_providers") or ["cpv_tabulado"])
+    ]
     files = []
     for year in (int(ly), int(py), int(ppy)):
         try:
             files.append(download_year_file(profile, year, force=force))
         except Exception as exc:  # noqa: BLE001
+            if "iter_csv" in providers:
+                logger.warning(
+                    "CPV %s no descargó (%s); el adaptador usará ITER", year, exc
+                )
+                files.append(
+                    {
+                        "ok": True,
+                        "status": "deferred_iter",
+                        "year": year,
+                        "path": None,
+                        "url": None,
+                        "bytes": 0,
+                    }
+                )
+                continue
             logger.exception("download CPV crecimiento %s", year)
             return {
                 "ok": False,

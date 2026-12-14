@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,8 @@ from inegi_watcher.sources import (
     list_sources,
     normalize_source_id,
 )
+
+logger = logging.getLogger(__name__)
 
 PROFILE_ENV = "INEGI_WATCHER_PROFILE_PATH"
 PROFILE_DOMAIN = "visor"
@@ -144,7 +147,11 @@ def _load_file_profile(sid: str) -> Dict[str, Any]:
 
 
 def _instance_state(sid: str, file_profile: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Estado de la instancia de la sesión; None = sin BD (se usa el JSON tal cual)."""
+    """
+    Estado de la instancia de la sesión; None = se usa el JSON tal cual (sin almacén en BD,
+    o sin instancia en la sesión: CLI / scripts). Con instancia, una BD que no responde es
+    error (``WatcherStoreUnavailable``): el JSON del repo trae la entidad de otra instancia.
+    """
     key = _cache_key(sid)
     now = time.monotonic()
     with _state_lock:
@@ -153,7 +160,21 @@ def _instance_state(sid: str, file_profile: Dict[str, Any]) -> Optional[Dict[str
             return dict(hit[1])
     st = profile_store.load_state(sid)
     if st is None:
-        return None
+        if not profile_store.store_enabled() or not profile_store._instance_key():
+            return None
+        if profile_store.legacy_fallback_allowed():
+            logger.warning(
+                "INEGI_WATCHER_PROFILE_FALLBACK=legacy: el watcher «%s» usa el JSON del repo "
+                "porque la BD de la instancia (%s) no respondió.",
+                sid,
+                profile_store._instance_key(),
+            )
+            return None
+        raise profile_store.WatcherStoreUnavailable(
+            "WATCHER_PROFILE_STORE_UNAVAILABLE: la BD de la instancia no entregó el estado "
+            f"del watcher «{sid}» ({profile_store._instance_key()}). No se usa el JSON del "
+            "repositorio en su lugar; reintente o revise el DSN de la instancia."
+        )
     if isinstance(st, profile_store._Missing):
         _, legacy = profile_store.split_profile(file_profile)
         if st.is_impl:

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from inegi_watcher.adapt import packages_root
-from inegi_watcher.indicator_unidades_economicas_fetch import latest_ue_denue_zip_path
+from inegi_watcher.indicator_unidades_economicas_fetch import latest_ue_denue_zip_paths
 from inegi_watcher.profile import load_profile, save_profile
 from inegi_watcher.sources.indicadores_unidades_economicas import (
     DEFAULT_METRIC_KEYS,
@@ -226,53 +226,98 @@ def counts_from_denue_zip(zip_path: Path) -> Tuple[Dict[str, int], Dict[str, Any
             cpg = shp.with_suffix(".cpg")
             if cpg.is_file():
                 encoding = cpg.read_text(encoding="utf-8", errors="ignore").strip() or "utf-8"
-            try:
-                reader = shapefile.Reader(str(shp.with_suffix("")), encoding=encoding)
-            except TypeError:
-                reader = shapefile.Reader(str(shp.with_suffix("")), encoding=encoding)
-            try:
-                fields = [f[0].lower() for f in reader.fields[1:]]
-                mun_idx = None
-                for cand in ("cve_mun", "cve_municipio", "municipio", "cvegeo"):
-                    if cand in fields:
-                        mun_idx = fields.index(cand)
-                        break
-                if mun_idx is None:
-                    return {}, {
-                        "ok": False,
+            encodings: List[str] = [encoding, "utf-8", "cp1252", "latin-1"]
+            encodings = [e for i, e in enumerate(encodings) if e and e not in encodings[:i]]
+            last_exc: Optional[Exception] = None
+            for enc in encodings:
+                try:
+                    reader = shapefile.Reader(str(shp.with_suffix("")), encoding=enc)
+                except TypeError:
+                    reader = shapefile.Reader(str(shp.with_suffix("")), encoding=enc)
+                try:
+                    fields = [f[0].lower() for f in reader.fields[1:]]
+                    mun_idx = None
+                    for cand in ("cve_mun", "cve_municipio", "municipio", "cvegeo"):
+                        if cand in fields:
+                            mun_idx = fields.index(cand)
+                            break
+                    if mun_idx is None:
+                        return {}, {
+                            "ok": False,
+                            "source": "denue_zip",
+                            "error": f"no_cve_mun_field fields={fields[:12]}",
+                        }
+                    out: Dict[str, int] = {}
+                    for rec in reader.iterRecords():
+                        raw = rec[mun_idx] if mun_idx < len(rec) else None
+                        mun = _pad3(raw)
+                        # cvegeo 5 dígitos → últimos 3
+                        if len(re.sub(r"\D", "", str(raw or ""))) >= 5:
+                            digits = re.sub(r"\D", "", str(raw or ""))
+                            mun = digits[-3:].zfill(3)
+                        if not mun or mun == "000":
+                            continue
+                        out[mun] = out.get(mun, 0) + 1
+                    return out, {
+                        "ok": True,
                         "source": "denue_zip",
-                        "error": f"no_cve_mun_field fields={fields[:12]}",
+                        "municipalities": len(out),
+                        "total": sum(out.values()),
+                        "stem": stem,
+                        "encoding": enc,
                     }
-                out: Dict[str, int] = {}
-                for rec in reader.iterRecords():
-                    raw = rec[mun_idx] if mun_idx < len(rec) else None
-                    mun = _pad3(raw)
-                    # cvegeo 5 dígitos → últimos 3
-                    if len(re.sub(r"\D", "", str(raw or ""))) >= 5:
-                        digits = re.sub(r"\D", "", str(raw or ""))
-                        mun = digits[-3:].zfill(3)
-                    if not mun or mun == "000":
-                        continue
-                    out[mun] = out.get(mun, 0) + 1
-                return out, {
-                    "ok": True,
-                    "source": "denue_zip",
-                    "municipalities": len(out),
-                    "total": sum(out.values()),
-                    "stem": stem,
-                }
-            finally:
-                reader.close()
+                except UnicodeDecodeError as exc:
+                    last_exc = exc
+                    continue
+                finally:
+                    reader.close()
+            return {}, {
+                "ok": False,
+                "source": "denue_zip",
+                "error": f"dbf_encoding: {last_exc}"[:300],
+            }
+
+
+def counts_from_denue_zips(
+    zip_paths: Sequence[Path],
+) -> Tuple[Dict[str, int], Dict[str, Any]]:
+    """Fallback multi-parte: suma los conteos de todas las partes del ZIP DENUE."""
+    total: Dict[str, int] = {}
+    parts: List[Dict[str, Any]] = []
+    for zp in zip_paths:
+        counts, stats = counts_from_denue_zip(Path(zp))
+        parts.append({**stats, "path": str(zp)})
+        if not stats.get("ok"):
+            return {}, {
+                "ok": False,
+                "source": "denue_zip",
+                "error": stats.get("error") or f"parte ilegible: {Path(zp).name}",
+                "parts": parts,
+            }
+        for k, v in counts.items():
+            total[k] = total.get(k, 0) + v
+    return total, {
+        "ok": True,
+        "source": "denue_zip",
+        "parts": len(parts),
+        "municipalities": len(total),
+        "total": sum(total.values()),
+    }
 
 
 def resolve_ue_counts(
-    *, zip_path: Optional[Path] = None
+    *, zip_path: Optional[Path] = None, zip_paths: Optional[Sequence[Path]] = None
 ) -> Tuple[Dict[str, int], Dict[str, Any]]:
     counts, stats = counts_from_geo_c_denue()
     if stats.get("ok") and counts:
         return counts, stats
-    if zip_path and zip_path.is_file():
-        return counts_from_denue_zip(zip_path)
+    paths = [Path(p) for p in (zip_paths or []) if Path(p).is_file()]
+    if not paths and zip_path and zip_path.is_file():
+        paths = [zip_path]
+    if len(paths) > 1:
+        return counts_from_denue_zips(paths)
+    if paths:
+        return counts_from_denue_zip(paths[0])
     return {}, {
         "ok": False,
         "source": "none",
@@ -343,8 +388,8 @@ def package_indicator_unidades_economicas(*, force: bool = False) -> Dict[str, A
     terr = require_territory(profile)
     cve = terr["cve_ent"]
 
-    zip_path = latest_ue_denue_zip_path(profile)
-    counts, count_stats = resolve_ue_counts(zip_path=zip_path)
+    zip_paths = latest_ue_denue_zip_paths(profile)
+    counts, count_stats = resolve_ue_counts(zip_paths=zip_paths)
     if not count_stats.get("ok") or not counts:
         return {
             "ok": False,
@@ -352,7 +397,8 @@ def package_indicator_unidades_economicas(*, force: bool = False) -> Dict[str, A
             "message": count_stats.get("error")
             or "Sin conteos DENUE (aplique c_denue o descargue el ZIP).",
             "stats": count_stats,
-            "zip_path": str(zip_path) if zip_path else None,
+            "zip_path": str(zip_paths[0]) if zip_paths else None,
+            "zip_paths": [str(p) for p in zip_paths],
         }
 
     ld = profile.get("last_download") if isinstance(profile.get("last_download"), dict) else {}
@@ -429,7 +475,8 @@ def package_indicator_unidades_economicas(*, force: bool = False) -> Dict[str, A
         "count_stats": count_stats,
         "warnings": warnings,
         "mold_file": mold_name,
-        "zip_path": str(zip_path) if zip_path else None,
+        "zip_path": str(zip_paths[0]) if zip_paths else None,
+        "zip_paths": [str(p) for p in zip_paths],
         "note": (
             f"DENUE {ed.get('edition')}: ue_den por municipio "
             f"(fuente conteo={count_stats.get('source')}); "

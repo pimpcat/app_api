@@ -6,6 +6,7 @@ Usado por watchers de indicadores que descargan
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List
 
 # Minúsculas: CPV ≥2020 (cpv2020_b_gro_01_poblacion.xlsx).
@@ -112,4 +113,59 @@ def abbr_url_variants(profile: Dict[str, Any] | None) -> List[str]:
     for a in (low, title, low.upper(), title.lower()):
         if a and a not in out:
             out.append(a)
+    return out
+
+
+_B_SEG = re.compile(r"_b_(m_)?([^_]+)_", re.IGNORECASE)
+_CPYV_SEG = re.compile(r"(CPyV\d{4}_)([A-Za-z]+)(_D)?(_Poblacion|_Vivienda)", re.IGNORECASE)
+
+
+def _with_d_infix(url: str) -> str:
+    """``CPyV2000_Oax_Poblacion`` → ``CPyV2000_Oax_D_Poblacion`` (Oaxaca publica con ``_D_``)."""
+    raw = str(url or "")
+    m = _CPYV_SEG.search(raw)
+    if not m or m.group(3):
+        return raw
+    return f"{raw[:m.end(2)]}_D{raw[m.end(2):]}"
+
+
+def _replace_b_segment(url: str, *, infix: str | None = None, abbr: str | None = None) -> str:
+    """Cambia solo el segmento ``_b_[m_]{abbr}_`` de una URL CPV."""
+    raw = str(url or "")
+    m = _B_SEG.search(raw)
+    if not m:
+        return raw
+    cur_infix = m.group(1) or ""
+    cur_abbr = m.group(2)
+    if cur_abbr.lower() == "eum" and infix:
+        return raw
+    new_infix = cur_infix if infix is None else infix
+    new_abbr = cur_abbr if abbr is None else abbr
+    return f"{raw[:m.start()]}_b_{new_infix}{new_abbr}_{raw[m.end():]}"
+
+
+def cpv_url_variants(urls: List[str]) -> List[str]:
+    """
+    Variantes del mismo tabulado CPV en el CDN de INEGI, sin fijar entidad.
+
+    El nombre no es consistente (verificado 2026-12-14 con población 2020):
+    la mayoría publica ``cpv2020_b_gro_…``; Oaxaca solo ``cpv2020_b_m_oax_…``; y
+    Chihuahua, Michoacán, Tamaulipas y Tlaxcala no tienen archivo estatal (queda el EUM).
+    Orden: las URLs dadas → con infijo ``_m_`` → EUM (``_b_eum_``). Sin duplicados.
+    """
+    base = [str(u) for u in (urls or []) if str(u or "").strip()]
+    out: List[str] = []
+
+    def add(u: str) -> None:
+        if u and u not in out:
+            out.append(u)
+
+    for u in base:
+        add(u)
+    for u in base:
+        add(_with_d_infix(u))
+    for u in base:
+        add(_replace_b_segment(u, infix="m_"))
+    for u in base:
+        add(_replace_b_segment(u, infix="", abbr="eum"))
     return out

@@ -203,6 +203,127 @@ def test_seed_instance_sets_entity_and_schedule_off(store, monkeypatch):
     assert again["kept"] == ["denue"] and again["seeded"] == []
 
 
+def test_repair_instance_entity_fills_empty_only(store, monkeypatch):
+    from inegi_watcher import profile_store as ps
+
+    monkeypatch.setattr("inegi_watcher.sources.list_source_ids", lambda: ["denue", "clues", "rnc"])
+    store["db"]["denue"] = {
+        "cve_ent": "",
+        "slug": "",
+        "last_known": {"edition": "2026/11"},
+        "schedule_enabled": False,
+    }
+    store["db"]["clues"] = {"cve_ent": "", "slug": "morelos", "last_run": {"ok": True}, "enabled": True}
+    store["db"]["rnc"] = {"cve_ent": "22", "slug": "queretaro", "last_deliver": {"n": 3}}
+    before = {k: json.loads(json.dumps(v)) for k, v in store["db"].items()}
+
+    res = ps.repair_instance_entity("amigo_17_mor", "17", "Morelos")
+
+    assert res["ok"] is True
+    assert (res["cve_ent"], res["slug"]) == ("17", "morelos")
+    assert [r["source_id"] for r in res["repaired"]] == ["denue", "clues"]
+    assert [r["filled"] for r in res["repaired"]] == [["cve_ent", "slug"], ["cve_ent"]]
+    # La fila de otra entidad se reporta y queda intacta.
+    assert res["conflict"] == [{"source_id": "rnc", "field": "cve_ent", "value": "22"}]
+    # Solo cambian cve_ent / slug: last_* y flags quedan byte a byte.
+    assert store["db"]["denue"] == {**before["denue"], "cve_ent": "17", "slug": "morelos"}
+    assert store["db"]["clues"] == {**before["clues"], "cve_ent": "17"}
+    assert store["db"]["rnc"] == before["rnc"]
+
+    again = ps.repair_instance_entity("amigo_17_mor", "17", "Morelos")
+    assert again["repaired"] == []
+    assert again["kept"] == ["denue", "clues"]
+
+
+def test_repair_instance_entity_reports_missing_and_rejects_bad_entity(store, monkeypatch):
+    from inegi_watcher import profile_store as ps
+
+    monkeypatch.setattr("inegi_watcher.sources.list_source_ids", lambda: ["denue"])
+    res = ps.repair_instance_entity("amigo_17_mor", "17", "Morelos")
+    assert res["missing"] == ["denue"]
+    assert res["repaired"] == []
+    assert store["saved"] == []
+    with pytest.raises(ValueError):
+        ps.repair_instance_entity("amigo_17_mor", "17", "")
+    with pytest.raises(ValueError):
+        ps.repair_instance_entity("amigo_17_mor", "", "Morelos")
+
+
+def test_load_profile_fails_closed_without_db(store, monkeypatch):
+    from amigo.session_instance import instance_scope
+    from inegi_watcher import profile_store as ps
+
+    monkeypatch.setattr(ps, "load_state", lambda sid: None)
+    with instance_scope("amigo_17_mor"):
+        with pytest.raises(ps.WatcherStoreUnavailable) as exc:
+            store["prof"].load_profile("denue")
+    assert exc.value.code == "WATCHER_PROFILE_STORE_UNAVAILABLE"
+    assert str(exc.value).startswith("WATCHER_PROFILE_STORE_UNAVAILABLE")
+    assert "denue" in str(exc.value)
+
+
+def test_load_profile_uses_json_without_instance_scope(store, monkeypatch):
+    from inegi_watcher import profile_store as ps
+
+    monkeypatch.setattr(ps, "load_state", lambda sid: None)
+    assert store["prof"].load_profile("denue")["cve_ent"] == "12"
+
+
+def test_load_profile_fallback_legacy_only_with_escape(store, monkeypatch):
+    from amigo.session_instance import instance_scope
+    from inegi_watcher import profile_store as ps
+
+    monkeypatch.setattr(ps, "load_state", lambda sid: None)
+    monkeypatch.setenv(ps.FALLBACK_ENV, "legacy")
+    with instance_scope("amigo_17_mor"):
+        assert store["prof"].load_profile("denue")["cve_ent"] == "12"
+
+
+def test_store_unavailable_maps_to_503():
+    from http_errors import http_error
+
+    exc = http_error(
+        500, "WATCHER_PROFILE_STORE_UNAVAILABLE: sin BD", error="INEGI_WATCHER_STATUS"
+    )
+    assert exc.status_code == 503
+    assert exc.detail["error"] == "WATCHER_PROFILE_STORE_UNAVAILABLE"
+
+
+def test_pipeline_fails_before_download_when_store_unavailable(monkeypatch):
+    from inegi_watcher import pipeline
+    from inegi_watcher.profile_store import WatcherStoreUnavailable
+
+    def _boom():
+        raise WatcherStoreUnavailable("WATCHER_PROFILE_STORE_UNAVAILABLE: sin BD")
+
+    downloads = []
+    monkeypatch.setattr(pipeline, "load_profile", _boom)
+    monkeypatch.setattr(pipeline, "run_dry_run", lambda **k: downloads.append(k) or {"ok": True})
+    with pytest.raises(WatcherStoreUnavailable):
+        pipeline.run_full_pipeline(background=False)
+    assert downloads == []
+
+
+def test_scheduler_skips_instance_without_store(monkeypatch):
+    from amigo.session_instance import get_instance_key
+    from inegi_watcher import worker
+    from inegi_watcher.profile_store import WatcherStoreUnavailable
+
+    monkeypatch.setattr(worker, "scheduler_instance_keys", lambda: ["amigo_17_mor", "amigo_22_que"])
+    monkeypatch.setattr(worker, "list_source_ids", lambda: ["denue", "clues"])
+    seen = []
+
+    def _load(sid):
+        if get_instance_key() == "amigo_17_mor":
+            raise WatcherStoreUnavailable("WATCHER_PROFILE_STORE_UNAVAILABLE: sin BD")
+        seen.append((get_instance_key(), sid))
+        return {"schedule_enabled": False}
+
+    monkeypatch.setattr(worker, "load_profile", _load)
+    worker.run_scheduler_cycle()
+    assert seen == [("amigo_22_que", "denue"), ("amigo_22_que", "clues")]
+
+
 _HARDCODE = re.compile(
     r'"cve_ent"\s*:\s*"12"|"slug"\s*:\s*"guerrero"|or\s+"12"\b|or\s+"gro"\b|"Gro"\s*$'
 )
@@ -216,3 +337,29 @@ def test_no_entity_hardcode_in_watcher_code():
             if _HARDCODE.search(line):
                 hits.append(f"{py.relative_to(root)}:{n}: {line.strip()}")
     assert hits == [], "Entidad fija en watcher:\n" + "\n".join(hits)
+
+
+def _watchers_json_dir() -> Path:
+    here = Path(__file__).resolve()
+    for c in (here.parents[2] / "config" / "visor" / "watchers", Path("/config/visor/watchers")):
+        if c.is_dir():
+            return c
+    return here.parents[2] / "config" / "visor" / "watchers"
+
+
+def test_json_entity_hardcode_requires_legacy_marker():
+    root = _watchers_json_dir()
+    offenders = []
+    for js in sorted(root.glob("*.json")):
+        doc = json.loads(js.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            continue
+        has_ent = bool(str(doc.get("cve_ent") or "").strip()) or bool(
+            str(doc.get("slug") or "").strip()
+        )
+        if has_ent and doc.get("legacy_entity") is not True:
+            offenders.append(js.name)
+    assert offenders == [], (
+        "JSON con entidad sin marcador legacy_entity (la entidad vive en la BD de la "
+        "instancia): " + ", ".join(offenders)
+    )

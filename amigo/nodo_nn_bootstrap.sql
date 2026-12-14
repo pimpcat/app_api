@@ -93,6 +93,22 @@ CREATE TABLE IF NOT EXISTS atlas_admin.watcher_profile (
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Jobs de Data Refresh (histórico del Studio). jobs_store.py sigue creándola de forma perezosa.
+CREATE TABLE IF NOT EXISTS atlas_admin.data_refresh_jobs (
+  id            TEXT PRIMARY KEY,
+  user_id       INT,
+  target_table  TEXT NOT NULL,
+  staging_table TEXT,
+  status        TEXT NOT NULL,
+  report        JSONB,
+  error_message TEXT,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_data_refresh_jobs_created
+  ON atlas_admin.data_refresh_jobs (created_at DESC);
+
 CREATE TABLE IF NOT EXISTS indicadores.valor (
   valor_id       BIGSERIAL PRIMARY KEY,
   metrica_clave  VARCHAR NOT NULL,

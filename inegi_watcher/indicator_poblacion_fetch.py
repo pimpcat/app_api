@@ -11,7 +11,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from inegi_watcher.cpv_abbr import abbr_lower, abbr_url_variants, cve_ent_from_profile
+from inegi_watcher.cpv_abbr import (
+    abbr_lower,
+    abbr_url_variants,
+    cpv_url_variants,
+    cve_ent_from_profile,
+)
 from inegi_watcher.download import staging_root
 from inegi_watcher.profile import load_profile, save_profile
 
@@ -158,16 +163,16 @@ def build_cpv_download_url(
 
 
 def _url_candidates(profile: Dict[str, Any], year: int) -> List[str]:
-    """≥2020: prueba variantes de {abbr} (gro/Gro/GRO) por multi-instancia/CDN."""
+    """≥2020: variantes de {abbr} (gro/Gro/GRO) + infijo _m_ + EUM por multi-instancia/CDN."""
     y = int(year)
     if y < 2020:
-        return [build_cpv_download_url(profile, y)]
+        return cpv_url_variants([build_cpv_download_url(profile, y)])
     out: List[str] = []
     for a in abbr_url_variants(profile):
         u = build_cpv_download_url(profile, y, abbr=a)
         if u not in out:
             out.append(u)
-    return out
+    return cpv_url_variants(out)
 
 
 def _http_get_bytes(url: str, *, profile: Dict[str, Any], timeout: int) -> Tuple[bytes, str]:

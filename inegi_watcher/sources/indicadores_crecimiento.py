@@ -136,6 +136,13 @@ def default_profile() -> Dict[str, Any]:
         # creci_00_10 ≡ CAGR prev_prev→prev; creci_10_20 ≡ CAGR prev→latest.
         "period_years_prev_prev_to_prev": 10.3233,
         "period_years_prev_to_latest": 9.7589,
+        # Cadena de proveedores de población municipal por censo:
+        #   cpv_tabulado = XLSX de INEGI (flujo normal)
+        #   iter_csv     = respaldo con el ITER si el tabulado no existe para la entidad
+        "municipal_pop_providers": ["cpv_tabulado", "iter_csv"],
+        "iter_csv_url_template": "",
+        "iter_total_loc_label": "TOTAL MUNICIPAL",
+        "iter_pop_field": "pobtot",
         "state_zip_url_template": "",
         "state_zip_url_alternates": [],
         "api_resultados_url": "",

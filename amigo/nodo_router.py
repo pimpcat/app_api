@@ -15,6 +15,7 @@ from amigo.nodo_provision import (
     list_instancias,
     provision_instance,
     repair_instance_privileges,
+    save_seed_status,
     set_instancia_estado,
 )
 from auth.jwt_tokens import create_access_token
@@ -32,18 +33,31 @@ class ProvisionBody(BaseModel):
     cve_ent: str
     clave: str
     nombre: str = ""
-    database_name: str
-    connection_key: str
+    # Opcional: si se omiten, se derivan de (cve_ent, clave). Si se envían, deben coincidir.
+    database_name: str = ""
+    connection_key: str = ""
     modo: str = "FEDERADA"
+    # Solo para claves históricas distintas a la oficial de la entidad; queda en nodo_audit.
+    allow_custom_clave: bool = False
     admin_username: str
     admin_password: str
     admin_display_name: str = ""
     seed_watchers: bool = True
     seed_kit_base: bool = True
+    # true = un fallo de siembra aborta el alta (queda last_error visible); false = se reporta.
+    strict_seed: bool = False
 
 
 class EstadoBody(BaseModel):
     estado: str
+
+
+class DecommissionBody(BaseModel):
+    # Nombre exacto de la BD (p. ej. AMIGO-15-MEX): doble confirmación.
+    confirm: str
+    force: bool = False
+    # Respaldo pg_dump antes del DROP (default sí).
+    backup: bool = True
 
 
 def _http_provision(exc: ProvisionError) -> HTTPException:
@@ -125,9 +139,14 @@ def nodo_instancias(_user: dict[str, Any] = Depends(require_superadmin)) -> dict
             "modo": r.get("modo"),
             "estado": r.get("estado"),
             "activa": r.get("activa"),
+            "is_impl": _is_impl_instance(r),
             "provision_status": r.get("provision_status"),
             "last_error": r.get("last_error"),
             "provisioned_at": str(r.get("provisioned_at") or ""),
+            "watchers_seeded_at": str(r.get("watchers_seeded_at") or ""),
+            "watchers_seeded_count": r.get("watchers_seeded_count"),
+            "watchers_seed_error": r.get("watchers_seed_error"),
+            "kit_base_seeded_at": str(r.get("kit_base_seeded_at") or ""),
         }
         for r in rows
     ]
@@ -170,6 +189,41 @@ def nodo_repair(
         raise _http_provision(exc) from exc
 
 
+@router.get("/api/amigo/nodo/instancias/{cve_ent}/decommission")
+def nodo_decommission_inventory(
+    cve_ent: str,
+    _user: dict[str, Any] = Depends(require_superadmin),
+) -> dict[str, Any]:
+    """Inventario previo a la baja: BD, paquete, staging, historial y bloqueos. No borra."""
+    from amigo.nodo_decommission import inventory
+
+    try:
+        return {"ok": True, "inventory": inventory(cve_ent)}
+    except ProvisionError as exc:
+        raise _http_provision(exc) from exc
+
+
+@router.post("/api/amigo/nodo/instancias/{cve_ent}/decommission")
+def nodo_decommission(
+    cve_ent: str,
+    body: DecommissionBody,
+    user: dict[str, Any] = Depends(require_superadmin),
+) -> dict[str, Any]:
+    """Baja completa: respaldo, DROP de la BD, fila CORE, paquete, staging e historial."""
+    from amigo.nodo_decommission import decommission_instance
+
+    try:
+        return decommission_instance(
+            cve_ent,
+            confirm=body.confirm,
+            force=body.force,
+            backup_database=body.backup,
+            admin_id=int(user["id"]),
+        )
+    except ProvisionError as exc:
+        raise _http_provision(exc) from exc
+
+
 def _is_impl_instance(inst: dict[str, Any]) -> bool:
     """La impl (BD de AMIGO_IMPL_*) es la dueña de los catálogos globales."""
     from amigo.martin.instances import impl_database_name
@@ -186,7 +240,8 @@ def _is_impl_instance(inst: dict[str, Any]) -> bool:
         return False
 
 
-def _nodo_ident_for_ent(cve_ent: str) -> dict[str, str]:
+def _nodo_ident_for_ent(cve_ent: str, *, allow_impl: bool = False) -> dict[str, str]:
+    """Identidad de una instancia existente. ``allow_impl`` admite también la principal (GRO)."""
     from amigo.login_instancias import resolve_login_instance
 
     ent = str(cve_ent or "").strip().zfill(2)[-2:]
@@ -194,7 +249,7 @@ def _nodo_ident_for_ent(cve_ent: str) -> dict[str, str]:
         inst = resolve_login_instance(ent)
     except ProvisionError as exc:
         raise _http_provision(exc) from exc
-    if not inst["connection_key"] or _is_impl_instance(inst):
+    if not inst["connection_key"] or (_is_impl_instance(inst) and not allow_impl):
         raise HTTPException(
             status_code=400,
             detail={
@@ -243,15 +298,66 @@ def nodo_seed_watchers(
     from amigo.core_repository import CoreRepository
     from inegi_watcher.profile_store import seed_instance
 
-    ident = _nodo_ident_for_ent(cve_ent)
+    ident = _nodo_ident_for_ent(cve_ent, allow_impl=True)
     nombre = str((CoreRepository().get_entity(ident["cve_ent"]) or {}).get("nomgeo") or "")
     try:
-        return seed_instance(ident["connection_key"], ident["cve_ent"], nombre)
+        res = seed_instance(ident["connection_key"], ident["cve_ent"], nombre)
     except Exception as exc:  # noqa: BLE001
+        save_seed_status(
+            ident["cve_ent"], watchers={"ok": False, "error": str(exc)[:300]}
+        )
         raise HTTPException(
             status_code=500,
             detail={"ok": False, "error": "WATCHER_SEED_FAILED", "message": str(exc)[:300]},
         ) from exc
+    save_seed_status(
+        ident["cve_ent"],
+        watchers={
+            "ok": True,
+            "count": len(res["seeded"]) + len(res["kept"]),
+        },
+    )
+    return res
+
+
+@router.post("/api/amigo/nodo/instancias/{cve_ent}/watchers/repair")
+def nodo_repair_watchers(
+    cve_ent: str,
+    _user: dict[str, Any] = Depends(require_superadmin),
+) -> dict[str, Any]:
+    """
+    Rellena la entidad vacía en los perfiles de watchers de la instancia (también la principal).
+    Solo escribe cve_ent/slug vacíos; no toca last_*, schedule_* ni enabled. Idempotente.
+    """
+    from amigo.core_repository import CoreRepository
+    from inegi_watcher.profile_store import repair_instance_entity
+
+    ident = _nodo_ident_for_ent(cve_ent, allow_impl=True)
+    nombre = str((CoreRepository().get_entity(ident["cve_ent"]) or {}).get("nomgeo") or "")
+    try:
+        res = repair_instance_entity(ident["connection_key"], ident["cve_ent"], nombre)
+    except Exception as exc:  # noqa: BLE001
+        save_seed_status(
+            ident["cve_ent"], watchers={"ok": False, "error": str(exc)[:300]}
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={"ok": False, "error": "WATCHER_REPAIR_FAILED", "message": str(exc)[:300]},
+        ) from exc
+    problem = []
+    if res["conflict"]:
+        problem.append(f"{len(res['conflict'])} conflicto(s) de entidad")
+    if res["missing"]:
+        problem.append(f"{len(res['missing'])} fuente(s) sin fila (correr seed)")
+    save_seed_status(
+        ident["cve_ent"],
+        watchers={
+            "ok": not problem,
+            "count": len(res["repaired"]) + len(res["kept"]),
+            "error": "; ".join(problem) or None,
+        },
+    )
+    return res
 
 
 @router.post("/api/amigo/nodo/instancias/{cve_ent}/package/seed-gro")

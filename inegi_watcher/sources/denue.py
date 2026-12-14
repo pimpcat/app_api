@@ -38,6 +38,10 @@ def default_profile() -> Dict[str, Any]:
             "https://www.inegi.org.mx/contenidos/masiva/denue/denue_{cve_ent}_shp.zip"
         ),
         "state_zip_url_alternates": [],
+        # DENUE puede publicar el ZIP estatal en partes (p. ej. Edomex "1 de 2").
+        # Plantillas exactas si el nombre cambia; vacío = patrón automático <base>_<n>.zip.
+        "state_zip_url_part_templates": [],
+        "state_zip_parts_max": 4,
         # Opcional: boletín / hint de edición YYYY/MM (p. ej. 2026/11)
         "denue_edition_hint": None,
         "denue_boletin_index_url": (

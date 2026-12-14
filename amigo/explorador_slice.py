@@ -5,6 +5,8 @@ Sin fallback a atlas. Sin instancia → context CORE + amigo_status NO_INSTANCE.
 
 from __future__ import annotations
 
+import os
+import time
 from typing import Any, Optional
 
 from amigo.connection_manager import AmigoConnectionError, get_connection_manager
@@ -26,7 +28,42 @@ VALOR_METRICAS = (
     "ue_den",
 )
 
-_cache_by_ent: dict[str, dict[str, Any]] = {}
+_CACHE_TTL_ENV = "EXPLORADOR_CACHE_TTL_SEC"
+_CACHE_TTL_DEFAULT = 60.0
+
+# {cve_ent: (timestamp_monotonic, bundle)}. Por proceso: con varios workers cada
+# uno tiene su copia, por eso caduca y nunca guarda negativos.
+_cache_by_ent: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _cache_ttl() -> float:
+    """Segundos de vida del cache (0 = sin cache)."""
+    raw = os.getenv(_CACHE_TTL_ENV)
+    try:
+        val = float(raw) if raw not in (None, "") else _CACHE_TTL_DEFAULT
+    except (TypeError, ValueError):
+        val = _CACHE_TTL_DEFAULT
+    return max(0.0, val)
+
+
+def _cache_get(cve_ent: str) -> Optional[dict[str, Any]]:
+    hit = _cache_by_ent.get(cve_ent)
+    if not hit:
+        return None
+    ts, bundle = hit
+    if (time.monotonic() - ts) > _cache_ttl():
+        _cache_by_ent.pop(cve_ent, None)
+        return None
+    return bundle
+
+
+def _cache_set(cve_ent: str, bundle: dict[str, Any]) -> None:
+    """Guarda solo bundles útiles: NO_INSTANCE no se cachea (una instancia nueva se ve al instante)."""
+    if not isinstance(bundle, dict) or bundle.get("status") == "NO_INSTANCE":
+        return
+    if _cache_ttl() <= 0:
+        return
+    _cache_by_ent[cve_ent] = (time.monotonic(), bundle)
 
 
 def _norm_ent(cve_ent: Optional[str]) -> str:
@@ -273,19 +310,20 @@ def _no_ent_payload(selected: Any = None) -> dict[str, Any]:
 
 
 def _load_ent_bundle(cve_ent: str) -> dict[str, Any]:
-    if cve_ent in _cache_by_ent:
-        return _cache_by_ent[cve_ent]
+    hit = _cache_get(cve_ent)
+    if hit is not None:
+        return hit
 
     try:
         ctx = TerritoryResolver().resolve_strict(cve_ent, None)
     except TerritoryNotFoundError:
         bundle = {"status": "NO_INSTANCE", "context": _context_core(cve_ent)}
-        _cache_by_ent[cve_ent] = bundle
+        _cache_set(cve_ent, bundle)
         return bundle
 
     if not ctx.connection_key:
         bundle = {"status": "NO_INSTANCE", "context": _context_core(cve_ent)}
-        _cache_by_ent[cve_ent] = bundle
+        _cache_set(cve_ent, bundle)
         return bundle
 
     rows = _build_municipio_rows(cve_ent, connection_key=ctx.connection_key)
@@ -306,7 +344,7 @@ def _load_ent_bundle(cve_ent: str) -> dict[str, Any]:
         "selected_by_cve": selected_by_cve,
         "connection_key": ctx.connection_key,
     }
-    _cache_by_ent[cve_ent] = bundle
+    _cache_set(cve_ent, bundle)
     return bundle
 
 

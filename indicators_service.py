@@ -168,9 +168,14 @@ def _try_amigo_municipal_ranking(
         return None
     if not settings.get("configured"):
         if source == "amigo":
+            from amigo.session_instance import get_instance_key
+
+            inst = get_instance_key() or "impl"
             raise IndicatorError(
                 "AMIGO_NOT_CONFIGURED",
-                "INDICATORS_DATA_SOURCE=amigo pero faltan DSNs AMIGO.",
+                f"INDICATORS_DATA_SOURCE=amigo pero faltan DSNs AMIGO para la instancia "
+                f"«{inst}». Revise AMIGO_CONN_* de esa instancia o AMIGO_IMPL_DATABASE_URL, "
+                "o use dual/legacy mientras tanto.",
                 status=503,
             )
         return None

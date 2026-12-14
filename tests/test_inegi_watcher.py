@@ -830,8 +830,8 @@ def test_denue_fingerprint_and_package(tmp_path, monkeypatch):
         )
         monkeypatch.setattr(
             denue_adapt,
-            "latest_denue_zip_path",
-            lambda *a, **k: src,
+            "latest_denue_zip_paths",
+            lambda *a, **k: [src],
         )
         out = package_denue_c_denue(force=True)
     assert out.get("ok") is True

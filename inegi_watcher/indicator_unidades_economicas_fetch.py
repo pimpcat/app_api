@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from inegi_watcher.context import source_context
 from inegi_watcher.denue_fetch import (
     download_denue_zip,
-    latest_denue_zip_path,
+    latest_denue_zip_paths,
     run_denue_dry_run,
 )
 from inegi_watcher.profile import load_profile, save_profile
@@ -83,8 +83,8 @@ def run_ue_denue_dry_run(
 def download_ue_denue_zip(*, force: bool = False) -> Dict[str, Any]:
     """Reusa ZIP DENUE del staging espacial; descarga solo si falta."""
     with source_context("denue"):
-        existing = latest_denue_zip_path()
-        if existing and existing.is_file() and not force:
+        existing = latest_denue_zip_paths()
+        if existing and not force:
             denue_prof = load_profile()
             ld = (
                 denue_prof.get("last_download")
@@ -97,9 +97,14 @@ def download_ue_denue_zip(*, force: bool = False) -> Dict[str, Any]:
             result = {
                 "ok": True,
                 "status": "already_present",
-                "message": f"ZIP DENUE ya en staging espacial: {existing.name}",
-                "path": str(existing),
-                "bytes": existing.stat().st_size,
+                "message": (
+                    f"ZIP DENUE ya en staging espacial: {len(existing)} partes"
+                    if len(existing) > 1
+                    else f"ZIP DENUE ya en staging espacial: {existing[0].name}"
+                ),
+                "path": str(existing[0]),
+                "paths": [str(p) for p in existing],
+                "bytes": sum(p.stat().st_size for p in existing),
                 "edition": edition,
                 "upc": ld.get("upc") or latest.get("upc"),
                 "reused_from": "denue",
@@ -112,6 +117,7 @@ def download_ue_denue_zip(*, force: bool = False) -> Dict[str, Any]:
                 result = {
                     **result,
                     "path": art.get("path") or result.get("path"),
+                    "paths": art.get("paths"),
                     "bytes": art.get("bytes") or result.get("bytes"),
                     "edition": art.get("edition") or result.get("edition"),
                     "upc": art.get("upc") or result.get("upc"),
@@ -137,14 +143,22 @@ def download_ue_denue_zip(*, force: bool = False) -> Dict[str, Any]:
     return {**result, "source_id": "indicadores_unidades_economicas"}
 
 
-def latest_ue_denue_zip_path(
+def latest_ue_denue_zip_paths(
     profile: Optional[Dict[str, Any]] = None,
-) -> Optional[Path]:
-    """Path del ZIP: last_download UE → staging espacial denue."""
+) -> List[Path]:
+    """Partes del ZIP: last_download UE → staging espacial denue."""
     prof = profile or load_profile()
     ld = prof.get("last_download") if isinstance(prof.get("last_download"), dict) else {}
     hint = ld.get("path")
     if hint and Path(str(hint)).is_file():
-        return Path(str(hint))
+        return [Path(str(hint))]
     with source_context("denue"):
-        return latest_denue_zip_path()
+        return latest_denue_zip_paths()
+
+
+def latest_ue_denue_zip_path(
+    profile: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
+    """Path del ZIP: last_download UE → staging espacial denue."""
+    paths = latest_ue_denue_zip_paths(profile)
+    return paths[0] if paths else None

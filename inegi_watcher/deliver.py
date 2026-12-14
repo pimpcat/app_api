@@ -223,6 +223,39 @@ def load_deliver_report(package_id: Optional[str] = None) -> Optional[Dict[str, 
 _RUNNING_DELIVER = ("queued", "starting", "preparing", "comparing", "applying", "bootstrap", "derived")
 # Sin hilo vivo (deliver ni pipe) y sin latido: la API se reinició a media entrega.
 _STALE_DELIVER_SEC = 300
+# Estados en curso de un job de Data Refresh (BD, compartida entre workers).
+_JOB_RUNNING = ("queued", "importing", "comparing", "applying")
+
+
+def _job_alive(job_id: str, *, max_age_min: int = 30) -> Optional[bool]:
+    """
+    True/False si el job de Data Refresh sigue vivo; None si no se pudo verificar.
+
+    Un job en curso con latido reciente NO debe marcarse huérfano: la corrida
+    puede vivir en otro worker del API. Una fila trabada deja de latir.
+    """
+    jid = (job_id or "").strip()
+    if not jid:
+        return None
+    try:
+        job = get_job(jid)
+    except Exception:  # noqa: BLE001
+        return None
+    if not job:
+        return False
+    if str(job.get("status") or "").lower() not in _JOB_RUNNING:
+        return False
+    raw = str(job.get("updated_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - ts).total_seconds()
+    except ValueError:
+        return None
+    return age < max_age_min * 60
 
 
 def _mark_stale_deliver(progress: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -231,6 +264,8 @@ def _mark_stale_deliver(progress: Optional[Dict[str, Any]]) -> Optional[Dict[str
     from inegi_watcher.pipeline import _progress_age_seconds, pipeline_busy_any_worker
 
     if _deliver_busy() or pipeline_busy_any_worker():
+        return progress
+    if _job_alive(str(progress.get("job_id") or "")) is not False:
         return progress
     age = _progress_age_seconds(progress)
     if age is None or age < _STALE_DELIVER_SEC:
@@ -709,6 +744,24 @@ def _deliver_sync(
             reconcile_error = str(recon_exc)[:400]
 
     applied_keys = _applied_amigo_keys(applied_layers)
+    derived_superficie: Optional[Dict[str, Any]] = None
+    if applied_keys & {"c_mun", "c_m"}:
+        try:
+            from data_refresh.superficie_refresh import refresh_superficie_municipal
+
+            sup = refresh_superficie_municipal(
+                str(manifest.get("cve_ent") or ""),
+                connection_key=str((user or {}).get("connection_key") or "") or None,
+            )
+            derived_superficie = {
+                "ok": bool(sup.get("ok")),
+                "escritos": sup.get("escritos"),
+                "conservados": sup.get("conservados"),
+                "sin_geometria": sup.get("sin_geometria"),
+            }
+        except Exception as sup_exc:  # noqa: BLE001
+            logger.warning("deliver superficie municipal: %s", sup_exc)
+            derived_superficie = {"ok": False, "error": str(sup_exc)[:400]}
     derived_meta: Optional[Dict[str, Any]] = None
     derived_error: Optional[str] = None
     if applied_keys & {"c_loc_punto", "c_denue"}:
@@ -766,6 +819,7 @@ def _deliver_sync(
         if reconcile
         else None,
         "derived": derived_meta,
+        "derived_superficie": derived_superficie,
         "derived_ok": (
             None
             if derived_meta is None

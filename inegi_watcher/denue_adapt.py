@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from inegi_watcher.context import get_source_id
-from inegi_watcher.denue_fetch import latest_denue_zip_path
+from inegi_watcher.denue_fetch import latest_denue_zip_paths
 from inegi_watcher.download import staging_root
 from inegi_watcher.profile import load_profile, save_profile
 from inegi_watcher.sources import package_prefix
@@ -76,10 +76,118 @@ def _safe_package_id(edition: Optional[str], cve_ent: str, upc: str) -> str:
     return f"{prefix}-{ed}-{cve_ent}-{upc_s}"
 
 
+def _package_single_zip(path: Path, out_zip: Path) -> Optional[Dict[str, Any]]:
+    """c_denue.* desde un ZIP SHP. Devuelve el error (sin ran_at) o None si salió bien."""
+    try:
+        with zipfile.ZipFile(path, "r") as src:
+            stem = _find_denue_stem(src)
+            if not stem:
+                return {"ok": False, "status": "no_shp", "message": "El ZIP DENUE no contiene .shp"}
+            members = _members_for_stem(src, stem)
+            if not members:
+                return {
+                    "ok": False,
+                    "status": "no_sidecars",
+                    "message": f"Sin sidecars SHP para stem {stem}",
+                }
+            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as dst:
+                for member in members:
+                    base = member.replace("\\", "/").split("/")[-1]
+                    # Renombrar a c_denue.* para Data Refresh / ogr
+                    ext = ""
+                    low = base.lower()
+                    for candidate in _SHP_SIDECARS:
+                        if low.endswith(candidate):
+                            ext = candidate
+                            break
+                    if not ext and "." in base:
+                        ext = "." + base.split(".", 1)[-1]
+                    arc = f"c_denue{ext}"
+                    dst.writestr(arc, src.read(member))
+    except zipfile.BadZipFile as exc:
+        return {"ok": False, "status": "bad_zip", "message": f"ZIP inválido: {exc}"}
+    return None
+
+
+def _merge_parts_to_zip(part_paths: List[Path], out_zip: Path) -> Dict[str, Any]:
+    """Une varias partes SHP de DENUE (misma capa) con ogr2ogr y escribe c_denue.*."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    if not shutil.which("ogr2ogr"):
+        return {
+            "ok": False,
+            "status": "no_ogr2ogr",
+            "message": "La publicación viene en partes y no hay ogr2ogr para unirlas.",
+        }
+    with tempfile.TemporaryDirectory(prefix="denue_merge_") as tmp:
+        tmpd = Path(tmp)
+        merged = tmpd / "merged"
+        merged.mkdir()
+        out_shp = merged / "c_denue.shp"
+        for i, zp in enumerate(part_paths):
+            ext = tmpd / f"p{i}"
+            ext.mkdir()
+            try:
+                with zipfile.ZipFile(zp) as zf:
+                    stem = _find_denue_stem(zf)
+                    if not stem:
+                        return {
+                            "ok": False,
+                            "status": "no_shp",
+                            "message": f"Sin .shp en {zp.name}",
+                        }
+                    members = _members_for_stem(zf, stem)
+                    if not members:
+                        return {
+                            "ok": False,
+                            "status": "no_sidecars",
+                            "message": f"Sin sidecars en {zp.name}",
+                        }
+                    zf.extractall(ext, members=members)
+            except zipfile.BadZipFile as exc:
+                return {
+                    "ok": False,
+                    "status": "bad_zip",
+                    "message": f"ZIP inválido {zp.name}: {exc}",
+                }
+            shps = sorted(ext.rglob("*.shp"))
+            if not shps:
+                return {"ok": False, "status": "no_shp", "message": f"Sin .shp en {zp.name}"}
+            if i == 0:
+                cmd = ["ogr2ogr", "-f", "ESRI Shapefile", str(out_shp), str(shps[0])]
+            else:
+                cmd = [
+                    "ogr2ogr",
+                    "-f",
+                    "ESRI Shapefile",
+                    "-update",
+                    "-append",
+                    "-nln",
+                    "c_denue",
+                    str(out_shp),
+                    str(shps[0]),
+                ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "status": "merge_failed",
+                    "message": (proc.stderr or proc.stdout or "ogr2ogr falló")[-400:],
+                }
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as dst:
+            for f in sorted(merged.iterdir()):
+                if f.is_file():
+                    dst.write(f, f.name)
+    return {"ok": True, "status": "merged", "parts": len(part_paths)}
+
+
 def package_denue_c_denue(
     *,
     force: bool = False,
     zip_path: Optional[str] = None,
+    zip_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Empaqueta el SHP DENUE estatal como:
@@ -96,8 +204,14 @@ def package_denue_c_denue(
             "ran_at": _utc_now_iso(),
         }
 
-    path: Optional[Path] = Path(zip_path) if zip_path else latest_denue_zip_path(profile)
-    if not path or not path.is_file():
+    if zip_paths:
+        paths = [Path(p) for p in zip_paths]
+    elif zip_path:
+        paths = [Path(zip_path)]
+    else:
+        paths = latest_denue_zip_paths(profile)
+    paths = [p for p in paths if p.is_file()]
+    if not paths:
         return {
             "ok": False,
             "status": "zip_not_found",
@@ -130,45 +244,14 @@ def package_denue_c_denue(
         }
 
     pkg_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        with zipfile.ZipFile(path, "r") as src:
-            stem = _find_denue_stem(src)
-            if not stem:
-                return {
-                    "ok": False,
-                    "status": "no_shp",
-                    "message": "El ZIP DENUE no contiene .shp",
-                    "ran_at": _utc_now_iso(),
-                }
-            members = _members_for_stem(src, stem)
-            if not members:
-                return {
-                    "ok": False,
-                    "status": "no_sidecars",
-                    "message": f"Sin sidecars SHP para stem {stem}",
-                    "ran_at": _utc_now_iso(),
-                }
-            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as dst:
-                for member in members:
-                    base = member.replace("\\", "/").split("/")[-1]
-                    # Renombrar a c_denue.* para Data Refresh / ogr
-                    ext = ""
-                    low = base.lower()
-                    for candidate in _SHP_SIDECARS:
-                        if low.endswith(candidate):
-                            ext = candidate
-                            break
-                    if not ext and "." in base:
-                        ext = "." + base.split(".", 1)[-1]
-                    arc = f"c_denue{ext}"
-                    dst.writestr(arc, src.read(member))
-    except zipfile.BadZipFile as exc:
-        return {
-            "ok": False,
-            "status": "bad_zip",
-            "message": f"ZIP inválido: {exc}",
-            "ran_at": _utc_now_iso(),
-        }
+    if len(paths) > 1:
+        merged = _merge_parts_to_zip(paths, out_zip)
+        if not merged.get("ok"):
+            return {**merged, "ran_at": _utc_now_iso()}
+    else:
+        err = _package_single_zip(paths[0], out_zip)
+        if err:
+            return {**err, "ran_at": _utc_now_iso()}
 
     manifest = {
         "package_id": package_id,
@@ -188,6 +271,11 @@ def package_denue_c_denue(
         "notes": (
             "Tras apply: reconcile Martin regenera tiles.c_denue + denue_* filtered; "
             "municipio_conteos actualiza n_denue."
+            + (
+                f" Publicación en {len(paths)} partes unidas con ogr2ogr."
+                if len(paths) > 1
+                else ""
+            )
         ),
     }
     (pkg_dir / "manifest.json").write_text(
@@ -202,7 +290,9 @@ def package_denue_c_denue(
         "edition": edition,
         "amigo_keys": ["c_denue"],
         "finished_at": _utc_now_iso(),
-        "source_zip": str(path),
+        "source_zip": str(paths[0]),
+        "source_zips": [str(p) for p in paths],
+        "parts_count": len(paths),
     }
     profile["last_package"] = last_pkg
     save_profile(profile)

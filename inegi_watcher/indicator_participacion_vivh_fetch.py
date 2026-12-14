@@ -8,7 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from inegi_watcher.cpv_abbr import abbr_2000, abbr_lower, cve_ent_from_profile
+from inegi_watcher.cpv_abbr import (
+    abbr_2000,
+    abbr_lower,
+    cpv_url_variants,
+    cve_ent_from_profile,
+)
 from inegi_watcher.download import staging_root
 from inegi_watcher.indicator_crecimiento_fetch import (
     edition_fingerprint,
@@ -113,16 +118,8 @@ def _url_candidates(profile: Dict[str, Any], year: int) -> List[str]:
             "CPyV{year}_{Abbr}_Vivienda.xlsx"
         )
     )
-    nal = str(
-        profile.get("cpv_xlsx_url_template_2000_nal")
-        or (
-            "https://www.inegi.org.mx/contenidos/programas/ccpv/{year}/tabulados/"
-            "CPyV{year}_NAL_Vivienda.xlsx"
-        )
-    )
     for a in variants:
         out.append(tpl.format(year=y, abbr=abbr, Abbr=a, cve_ent=cve))
-    out.append(nal.format(year=y, abbr=abbr, Abbr=abbr2000, cve_ent=cve))
     seen = set()
     uniq: List[str] = []
     for u in out:
@@ -151,7 +148,7 @@ def download_year_file(
             "bytes": dest.stat().st_size,
         }
 
-    urls = _url_candidates(profile, y)
+    urls = cpv_url_variants(_url_candidates(profile, y))
     last_err: Optional[Exception] = None
     data: Optional[bytes] = None
     ctype = ""

@@ -77,11 +77,8 @@ def data_root() -> Path:
     return candidates[1]
 
 
-def staging_root(source_id: Optional[str] = None) -> Path:
-    """
-    Staging por fuente: data/inegi_watcher/{source_id}/staging.
-    Compat MGN: si existe el legacy data/inegi_watcher/staging y el nuevo vacío, usarlo.
-    """
+def _staging_base(source_id: Optional[str] = None) -> Path:
+    """Carpeta staging clásica de la fuente (sin la subcarpeta de instancia)."""
     sid = normalize_source_id(source_id or get_source_id())
     root = data_root()
     modern = root / sid / "staging"
@@ -89,7 +86,6 @@ def staging_root(source_id: Optional[str] = None) -> Path:
         legacy = root / "staging"
         if legacy.is_dir() and not modern.is_dir():
             return legacy
-        # también si env apuntaba directo a .../staging
         env = (os.getenv(STAGING_ENV) or "").strip()
         if env:
             env_p = Path(env)
@@ -98,9 +94,64 @@ def staging_root(source_id: Optional[str] = None) -> Path:
     return modern
 
 
+def _staging_instance_key() -> str:
+    try:
+        from amigo.session_instance import get_instance_key
+
+        key = (get_instance_key() or "").strip()
+    except Exception:  # noqa: BLE001
+        key = ""
+    return key or "impl"
+
+
+def _is_impl_key(key: str) -> bool:
+    """Sin sesión (``impl``) o la entidad de la BD impl (AMIGO-12-GRO → 12)."""
+    if key in ("", "impl"):
+        return True
+    ent = ""
+    try:
+        from amigo.session_instance import ent_from_connection_key
+
+        ent = ent_from_connection_key(key)
+    except Exception:  # noqa: BLE001
+        return False
+    if not ent:
+        return False
+    try:
+        from amigo.martin.instances import impl_database_name
+
+        parts = str(impl_database_name() or "").split("-")
+        return len(parts) >= 2 and parts[1] == ent
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def staging_root(source_id: Optional[str] = None) -> Path:
+    """
+    Staging por fuente **y por instancia** (B7): ``{base}/{connection_key|impl}``.
+
+    Compat de transición: la instancia principal (o sin sesión) sigue leyendo el
+    layout viejo (``{base}`` sin subcarpeta) mientras exista.
+    """
+    base = _staging_base(source_id)
+    key = _staging_instance_key()
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in key)
+    modern = base / safe
+    if modern.is_dir():
+        return modern
+    if _is_impl_key(key) and base.is_dir():
+        return base
+    return modern
+
+
 def artifact_dir(upc: str, cve_ent: str, slug: str) -> Path:
     safe_upc = "".join(ch for ch in str(upc) if ch.isalnum())
     return staging_root() / safe_upc / f"{str(cve_ent).zfill(2)}_{slug}"
+
+
+def instance_staging_root(source_id: Optional[str] = None) -> Path:
+    """Staging de la instancia de la sesión (tras B7 es el mismo de ``staging_root``)."""
+    return staging_root(source_id)
 
 
 def progress_path() -> Path:
@@ -976,11 +1027,13 @@ def last_download_payload() -> Dict[str, Any]:
 
 
 def _is_under_staging(path: Path) -> bool:
-    try:
-        path.resolve().relative_to(staging_root().resolve())
-        return True
-    except ValueError:
-        return False
+    for root in (staging_root(), _staging_base()):
+        try:
+            path.resolve().relative_to(root.resolve())
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 def delete_staging(

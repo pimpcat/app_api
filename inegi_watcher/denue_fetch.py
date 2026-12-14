@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import zipfile
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -49,6 +50,82 @@ def build_denue_state_zip_url(profile: Dict[str, Any]) -> str:
         slug=terr["slug"],
         upc="",
     )
+
+
+def _zip_magic_ok(url: str, *, profile: Dict[str, Any], timeout: int = 20) -> bool:
+    """La URL entrega un ZIP de verdad (algunos enlaces rotos responden HTML con 200)."""
+    headers = {
+        "User-Agent": _ua(profile),
+        "Accept": "*/*",
+        "Referer": str(profile.get("catalog_url") or "https://www.inegi.org.mx/"),
+        "Range": "bytes=0-3",
+    }
+    try:
+        req = Request(url, headers=headers)
+        with urlopen(req, timeout=timeout) as resp:
+            return resp.read(4) == b"PK\x03\x04"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def denue_part_url_families(profile: Dict[str, Any]) -> List[List[str]]:
+    """
+    Familias de URLs de partes, en orden de preferencia.
+
+    - ``state_zip_url_part_templates`` del perfil → una sola familia exacta.
+    - Derivadas de la URL base (sin entidad fija):
+      ``denue_15_shp.zip`` → ``denue_15_<n>_shp.zip`` y luego ``denue_15_shp_<n>.zip``.
+    """
+    tpls = profile.get("state_zip_url_part_templates") or []
+    if tpls:
+        terr = require_territory(profile)
+        fam: List[str] = []
+        for tpl in tpls:
+            u = str(tpl).format(cve_ent=terr["cve_ent"], slug=terr["slug"], upc="")
+            if u and u not in fam:
+                fam.append(u)
+        return [fam] if fam else []
+    base = build_denue_state_zip_url(profile)
+    try:
+        max_parts = max(1, min(int(profile.get("state_zip_parts_max") or 4), 12))
+    except (TypeError, ValueError):
+        max_parts = 4
+    families: List[List[str]] = []
+    if base.lower().endswith(".zip"):
+        stem = base[:-4]
+        # Nombres vistos en INEGI: denue_15_1_shp.zip / denue_15_2_shp.zip
+        if stem.lower().endswith("_shp"):
+            prefix = stem[:-4]
+            families.append([f"{prefix}_{n}_shp.zip" for n in range(1, max_parts + 1)])
+        # Variante genérica: denue_15_shp_1.zip
+        families.append([f"{stem}_{n}.zip" for n in range(1, max_parts + 1)])
+    return families
+
+
+def denue_part_url_candidates(profile: Dict[str, Any]) -> List[str]:
+    """Todas las URLs candidatas de partes (aplanado de ``denue_part_url_families``)."""
+    return [u for fam in denue_part_url_families(profile) for u in fam]
+
+
+def resolve_denue_zip_urls(profile: Dict[str, Any]) -> List[str]:
+    """
+    Partes reales del ZIP estatal; si no hay, el archivo único.
+
+    En cada familia se corta en la primera parte que falte (o que no sea un ZIP):
+    las partes son consecutivas y un enlace roto con 200 no debe entrar.
+    """
+    base = build_denue_state_zip_url(profile)
+    for family in denue_part_url_families(profile):
+        found: List[str] = []
+        for u in family:
+            if not _http_exists(u, profile=profile):
+                break
+            if not _zip_magic_ok(u, profile=profile):
+                break
+            found.append(u)
+        if found:
+            return found
+    return [base]
 
 
 def denue_staging_dir(profile: Optional[Dict[str, Any]] = None) -> Path:
@@ -312,18 +389,8 @@ def list_denue_edition_items(
     return items
 
 
-def probe_denue_zip(profile: Dict[str, Any]) -> Dict[str, Any]:
-    """HEAD (o GET Range) del ZIP estatal + resolución de edición DENUE real."""
-    url = build_denue_state_zip_url(profile)
-    timeout = int(profile.get("timeout_seconds") or 60)
-    headers = {
-        "User-Agent": _ua(profile),
-        "Accept": "*/*",
-        "Referer": str(
-            profile.get("catalog_url")
-            or "https://www.inegi.org.mx/app/descarga/?ti=6"
-        ),
-    }
+def _probe_one(url: str, *, headers: Dict[str, str], timeout: int) -> Dict[str, Any]:
+    """HEAD (o GET Range) de una URL; devuelve metadatos o el error, sin lanzar."""
     try:
         req = Request(url, method="HEAD", headers=headers)
         with urlopen(req, timeout=timeout) as resp:
@@ -340,25 +407,12 @@ def probe_denue_zip(profile: Dict[str, Any]) -> Dict[str, Any]:
                 resp.read(64)
         except Exception as get_exc:  # noqa: BLE001
             return {
-                "ok": False,
                 "url": url,
+                "ok": False,
                 "error": f"PROBE_FAILED:{head_exc} / {get_exc}"[:400],
-                "message": "No se pudo sondear el ZIP DENUE estatal.",
-                "hint": (
-                    "Verifique red/INEGI o suba el ZIP manualmente "
-                    "(Guerrero → última edición SHP en Descarga masiva)."
-                ),
             }
-
     if int(status or 0) not in (200, 206):
-        return {
-            "ok": False,
-            "url": url,
-            "http_status": status,
-            "message": f"HTTP {status} al sondear DENUE.",
-            "hint": "La URL puede haber cambiado; revise Descarga masiva ti=6.",
-        }
-
+        return {"url": url, "ok": False, "http_status": status}
     cl_raw = hdrs.get("content-length") or hdrs.get("content-range")
     content_length = None
     if cl_raw and "/" in str(cl_raw):
@@ -371,9 +425,52 @@ def probe_denue_zip(profile: Dict[str, Any]) -> Dict[str, Any]:
             content_length = int(cl_raw)
         except ValueError:
             content_length = None
+    return {
+        "url": url,
+        "ok": True,
+        "http_status": status,
+        "content_length": content_length,
+        "last_modified": hdrs.get("last-modified"),
+        "etag": (hdrs.get("etag") or "").strip() or None,
+    }
 
-    last_modified = hdrs.get("last-modified")
-    etag = (hdrs.get("etag") or "").strip() or None
+
+def probe_denue_zip(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """HEAD (o GET Range) del ZIP estatal (1 archivo o N partes) + edición DENUE real."""
+    urls = resolve_denue_zip_urls(profile)
+    timeout = int(profile.get("timeout_seconds") or 60)
+    headers = {
+        "User-Agent": _ua(profile),
+        "Accept": "*/*",
+        "Referer": str(
+            profile.get("catalog_url")
+            or "https://www.inegi.org.mx/app/descarga/?ti=6"
+        ),
+    }
+    parts = [_probe_one(u, headers=headers, timeout=timeout) for u in urls]
+    ok_parts = [p for p in parts if p.get("ok")]
+    if not ok_parts:
+        first = parts[0] if parts else {}
+        return {
+            "ok": False,
+            "url": urls[0] if urls else "",
+            "urls": urls,
+            "parts": parts,
+            "http_status": first.get("http_status"),
+            "error": first.get("error"),
+            "message": "No se pudo sondear el ZIP DENUE estatal.",
+            "hint": (
+                "Verifique red/INEGI o suba el ZIP manualmente "
+                "(Descarga masiva → última edición SHP)."
+            ),
+        }
+
+    lengths = [p.get("content_length") for p in ok_parts]
+    content_length = sum(lengths) if all(x is not None for x in lengths) else None
+    last_modified = next(
+        (p.get("last_modified") for p in ok_parts if p.get("last_modified")), None
+    )
+    etag = "|".join(str(p.get("etag")) for p in ok_parts if p.get("etag")) or None
     # Last-Modified del CDN NO es la edición DENUE (p.ej. puede decir 2026/01
     # cuando la edición publicada es 2026/11).
     ed_meta = resolve_denue_edition(profile)
@@ -395,10 +492,14 @@ def probe_denue_zip(profile: Dict[str, Any]) -> Dict[str, Any]:
         edition=edition,
     )
     title = f"DENUE {edition}" if edition else "DENUE (ZIP estatal)"
+    n_parts = len(ok_parts)
     return {
         "ok": True,
-        "url": url,
-        "http_status": status,
+        "url": ok_parts[0]["url"],
+        "urls": [p["url"] for p in ok_parts],
+        "parts": ok_parts,
+        "parts_count": n_parts,
+        "http_status": ok_parts[0].get("http_status"),
         "content_length": content_length,
         "last_modified": last_modified,
         "cdn_last_modified_month": cdn_month,
@@ -411,6 +512,7 @@ def probe_denue_zip(profile: Dict[str, Any]) -> Dict[str, Any]:
         "message": (
             f"DENUE estatal · edición {edition or '—'}"
             f" (vía {ed_meta.get('source')})"
+            + (f" · {n_parts} parte(s)" if n_parts > 1 else "")
             + (f" · {content_length} bytes" if content_length else "")
             + (
                 f" · CDN Last-Modified≈{cdn_month} (no usar como edición)"
@@ -506,6 +608,8 @@ def run_denue_dry_run(
             "title": probe.get("title") or f"DENUE {edition}",
             "ficha_url": profile.get("catalog_url"),
             "state_zip_url": probe.get("url"),
+            "state_zip_urls": probe.get("urls"),
+            "parts_count": probe.get("parts_count"),
             "boletin_url": probe.get("boletin_url"),
             "content_length": probe.get("content_length"),
             "last_modified": probe.get("last_modified"),
@@ -595,17 +699,33 @@ def run_denue_dry_run(
     }
 
 
-def latest_denue_zip_path(profile: Optional[Dict[str, Any]] = None) -> Optional[Path]:
+def latest_denue_zip_paths(profile: Optional[Dict[str, Any]] = None) -> List[Path]:
+    """Todas las partes descargadas de la edición actual (1 archivo o N partes)."""
     profile = profile or load_profile()
     ld = profile.get("last_download") if isinstance(profile.get("last_download"), dict) else {}
-    path_hint = ld.get("path")
-    if path_hint and Path(str(path_hint)).is_file():
-        return Path(str(path_hint))
+    out = [Path(str(p)) for p in (ld.get("paths") or [])]
+    if not out and ld.get("path"):
+        out = [Path(str(ld["path"]))]
+    out = [p for p in out if p.is_file()]
+    if out:
+        return out
     d = denue_staging_dir(profile)
     if not d.is_dir():
-        return None
+        return []
     zips = sorted(d.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return zips[0] if zips else None
+    return zips[:1]
+
+
+def latest_denue_zip_path(profile: Optional[Dict[str, Any]] = None) -> Optional[Path]:
+    paths = latest_denue_zip_paths(profile)
+    return paths[0] if paths else None
+
+
+def _denue_part_path(out_dir: Path, cve_ent: str, slug: str, n: int) -> Path:
+    """La parte 1 conserva el nombre histórico (compat); las demás llevan _partN."""
+    if n == 1:
+        return out_dir / f"{cve_ent}_{slug}_denue_shp.zip"
+    return out_dir / f"{cve_ent}_{slug}_denue_shp_part{n}.zip"
 
 
 def download_denue_zip(
@@ -629,41 +749,72 @@ def download_denue_zip(
         }
 
     upc = str(probe.get("upc") or "denue")
+    urls = list(probe.get("urls") or [probe.get("url")])
+    parts_meta = probe.get("parts") or [
+        {"url": urls[0], "content_length": probe.get("content_length")}
+    ]
     out_dir = denue_staging_dir(profile)
     out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / f"{terr['cve_ent']}_{terr['slug']}_denue_shp.zip"
+    dests = [
+        _denue_part_path(out_dir, terr["cve_ent"], terr["slug"], n)
+        for n in range(1, len(urls) + 1)
+    ]
+    # Partes viejas de la misma capa (p. ej. una parte 3 que INEGI ya no publica).
+    for old in out_dir.glob(f"{terr['cve_ent']}_{terr['slug']}_denue_shp_part*.zip"):
+        m = re.search(r"_part(\d+)\.zip$", old.name)
+        if m and int(m.group(1)) > len(dests):
+            try:
+                old.unlink()
+            except OSError:
+                pass
 
-    if dest.is_file() and dest.stat().st_size > 0 and not force:
-        expected = probe.get("content_length")
-        if expected and int(dest.stat().st_size) == int(expected):
-            artifact = {
-                "path": str(dest),
-                "bytes": dest.stat().st_size,
-                "upc": upc,
-                "url": probe.get("url"),
-                "edition": probe.get("edition"),
-            }
-            profile["last_download"] = {
-                "status": "already_present",
-                "path": str(dest),
-                "upc": upc,
-                "edition": probe.get("edition"),
-                "bytes": dest.stat().st_size,
-                "url": probe.get("url"),
-                "finished_at": _utc_now_iso(),
-                "source_id": sid,
-            }
-            save_profile(profile, source_id=sid)
-            return {
-                "ok": True,
-                "status": "already_present",
-                "message": "ZIP DENUE ya en staging (mismo tamaño).",
-                "artifact": artifact,
-                "ran_at": _utc_now_iso(),
-            }
+    def _already_present() -> bool:
+        for dest, meta in zip(dests, parts_meta):
+            if not (dest.is_file() and dest.stat().st_size > 0):
+                return False
+            expected = meta.get("content_length")
+            if expected and int(dest.stat().st_size) != int(expected):
+                return False
+        return True
 
-    url = str(probe.get("url"))
+    if not force and _already_present():
+        bytes_total = sum(d.stat().st_size for d in dests)
+        artifact = {
+            "path": str(dests[0]),
+            "paths": [str(d) for d in dests],
+            "parts_count": len(dests),
+            "bytes": bytes_total,
+            "upc": upc,
+            "url": urls[0],
+            "urls": urls,
+            "edition": probe.get("edition"),
+        }
+        profile["last_download"] = {
+            "status": "already_present",
+            "path": str(dests[0]),
+            "paths": [str(d) for d in dests],
+            "parts_count": len(dests),
+            "upc": upc,
+            "edition": probe.get("edition"),
+            "bytes": bytes_total,
+            "url": urls[0],
+            "urls": urls,
+            "finished_at": _utc_now_iso(),
+            "source_id": sid,
+        }
+        save_profile(profile, source_id=sid)
+        return {
+            "ok": True,
+            "status": "already_present",
+            "message": "ZIP DENUE ya en staging (mismo tamaño).",
+            "artifact": artifact,
+            "ran_at": _utc_now_iso(),
+        }
+
     timeout = int(profile.get("download_timeout_seconds") or 7200)
+    total_expected = sum(int(p.get("content_length") or 0) for p in parts_meta) or probe.get(
+        "content_length"
+    )
     write_progress(
         {
             "status": "downloading",
@@ -671,51 +822,61 @@ def download_denue_zip(
             "label": f"Descargando DENUE {terr['cve_ent']}…",
             "progress": 5,
             "bytes_done": 0,
-            "bytes_total": probe.get("content_length"),
-            "url": url,
+            "bytes_total": total_expected,
+            "url": urls[0],
+            "parts_count": len(urls),
             "source_id": sid,
         }
     )
+    done = 0
     try:
-        req = Request(
-            url,
-            headers={
-                "User-Agent": _ua(profile),
-                "Accept": "*/*",
-                "Referer": str(profile.get("catalog_url") or ""),
-            },
-        )
-        with urlopen(req, timeout=timeout) as resp:
-            total = probe.get("content_length")
-            cl = resp.headers.get("Content-Length")
-            if cl:
-                try:
-                    total = int(cl)
-                except ValueError:
-                    pass
-            done = 0
-            tmp = dest.with_suffix(".part")
-            with tmp.open("wb") as fh:
-                while True:
-                    chunk = resp.read(1024 * 256)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    done += len(chunk)
-                    pct = int(5 + (90 * done / total)) if total else 50
-                    write_progress(
-                        {
-                            "status": "downloading",
-                            "phase": "download",
-                            "label": f"Descargando DENUE… {done}",
-                            "progress": min(95, pct),
-                            "bytes_done": done,
-                            "bytes_total": total,
-                            "url": url,
-                            "source_id": sid,
-                        }
-                    )
-            tmp.replace(dest)
+        for n, (url, dest, meta) in enumerate(zip(urls, dests, parts_meta), 1):
+            req = Request(
+                url,
+                headers={
+                    "User-Agent": _ua(profile),
+                    "Accept": "*/*",
+                    "Referer": str(profile.get("catalog_url") or ""),
+                },
+            )
+            with urlopen(req, timeout=timeout) as resp:
+                total = meta.get("content_length") or total_expected
+                cl = resp.headers.get("Content-Length")
+                if cl:
+                    try:
+                        total = int(cl)
+                    except ValueError:
+                        pass
+                tmp = dest.with_suffix(".part")
+                with tmp.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(1024 * 256)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        done += len(chunk)
+                        pct = int(5 + (90 * done / total_expected)) if total_expected else 50
+                        write_progress(
+                            {
+                                "status": "downloading",
+                                "phase": "download",
+                                "label": (
+                                    f"Descargando DENUE… parte {n}/{len(urls)} ({done} bytes)"
+                                    if len(urls) > 1
+                                    else f"Descargando DENUE… {done}"
+                                ),
+                                "progress": min(95, pct),
+                                "bytes_done": done,
+                                "bytes_total": total_expected,
+                                "url": url,
+                                "parts_count": len(urls),
+                                "source_id": sid,
+                            }
+                        )
+                tmp.replace(dest)
+                if not zipfile.is_zipfile(dest):
+                    dest.unlink(missing_ok=True)
+                    raise ValueError(f"la parte {n} no es un ZIP: {url}")
     except Exception as exc:  # noqa: BLE001
         logger.warning("download_denue_zip: %s", exc)
         write_progress(
@@ -735,20 +896,27 @@ def download_denue_zip(
             "ran_at": _utc_now_iso(),
         }
 
+    bytes_total = sum(d.stat().st_size for d in dests)
     artifact = {
-        "path": str(dest),
-        "bytes": dest.stat().st_size,
+        "path": str(dests[0]),
+        "paths": [str(d) for d in dests],
+        "parts_count": len(dests),
+        "bytes": bytes_total,
         "upc": upc,
-        "url": url,
+        "url": urls[0],
+        "urls": urls,
         "edition": probe.get("edition"),
     }
     profile["last_download"] = {
         "status": "downloaded",
-        "path": str(dest),
+        "path": str(dests[0]),
+        "paths": [str(d) for d in dests],
+        "parts_count": len(dests),
         "upc": upc,
         "edition": probe.get("edition"),
-        "bytes": dest.stat().st_size,
-        "url": url,
+        "bytes": bytes_total,
+        "url": urls[0],
+        "urls": urls,
         "finished_at": _utc_now_iso(),
         "source_id": sid,
     }
@@ -758,17 +926,26 @@ def download_denue_zip(
             "status": "done",
             "phase": "done",
             "progress": 100,
-            "label": "DENUE descargado",
-            "bytes_done": dest.stat().st_size,
-            "bytes_total": dest.stat().st_size,
-            "path": str(dest),
+            "label": (
+                f"DENUE descargado ({len(dests)} partes)"
+                if len(dests) > 1
+                else "DENUE descargado"
+            ),
+            "bytes_done": bytes_total,
+            "bytes_total": bytes_total,
+            "path": str(dests[0]),
+            "paths": [str(d) for d in dests],
             "source_id": sid,
         }
     )
     return {
         "ok": True,
         "status": "downloaded",
-        "message": f"DENUE guardado en {dest.name}",
+        "message": (
+            f"DENUE guardado en {len(dests)} partes"
+            if len(dests) > 1
+            else f"DENUE guardado en {dests[0].name}"
+        ),
         "artifact": artifact,
         "ran_at": _utc_now_iso(),
     }

@@ -9,7 +9,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from inegi_watcher.cpv_abbr import abbr_lower, abbr_url_variants, cve_ent_from_profile
+from inegi_watcher.cpv_abbr import (
+    abbr_lower,
+    abbr_url_variants,
+    cpv_url_variants,
+    cve_ent_from_profile,
+)
 from inegi_watcher.download import staging_root
 from inegi_watcher.indicator_poblacion_fetch import (
     _http_get_bytes,
@@ -76,33 +81,26 @@ def build_cpv_download_url(
 def _url_candidates(profile: Dict[str, Any], year: int) -> List[str]:
     y = int(year)
     if y < 2020:
-        return [build_cpv_download_url(profile, y)]
+        return cpv_url_variants([build_cpv_download_url(profile, y)])
     out: List[str] = []
     for a in abbr_url_variants(profile):
         u = build_cpv_download_url(profile, y, abbr=a)
         if u not in out:
             out.append(u)
-    return out
+    return cpv_url_variants(out)
 
 
 def _try_reuse_sibling(year: int, cve: str, dest: Path) -> Optional[Path]:
     """Reusa tabulado ya bajado por población/crecimiento (mismo cve_ent)."""
-    # staging_root = …/indicadores_edad_mediana/staging → parent.parent = inegi_watcher
-    data_root = staging_root().parent.parent
+    # staging_root resuelve la instancia de la sesión (y el layout viejo de la impl).
     candidates = [
-        data_root
-        / "indicadores_poblacion"
-        / "staging"
+        staging_root("indicadores_poblacion")
         / "cpv_poblacion"
         / f"cpv{year}_poblacion_{cve}.xlsx",
-        data_root
-        / "indicadores_crecimiento"
-        / "staging"
+        staging_root("indicadores_crecimiento")
         / "cpv_crecimiento"
         / f"cpv{year}_poblacion_{cve}.xlsx",
-        data_root
-        / "indicadores_poblacion"
-        / "staging"
+        staging_root("indicadores_poblacion")
         / "cpv_poblacion"
         / f"cpv{year}_poblacion_{cve}.xls",
     ]

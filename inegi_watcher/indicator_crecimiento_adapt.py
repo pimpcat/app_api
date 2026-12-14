@@ -33,13 +33,13 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _resolve_year_path(year: int, cve_ent: str) -> Path:
+def _resolve_year_path(year: int, cve_ent: str) -> Optional[Path]:
     root = staging_cpv_dir()
     for ext in (".xlsx", ".xls"):
         p = root / f"cpv{year}_poblacion_{cve_ent}{ext}"
         if p.is_file():
             return p
-    raise FileNotFoundError(f"CPV_FILE_MISSING:{year}:{cve_ent}")
+    return None
 
 
 def _period_years(profile: Dict[str, Any], key: str, default: float) -> float:
@@ -75,9 +75,13 @@ def _dist_porc(pob: Optional[int], total: int) -> Optional[float]:
 
 
 def _extract_for_year(
-    path: Path, profile: Dict[str, Any], year: int
+    path: Optional[Path], profile: Dict[str, Any], year: int
 ) -> Dict[str, Dict[str, Any]]:
-    """Extrae población municipal; ajusta hints de hoja para ≤2000."""
+    """Extrae población municipal según la cadena ``municipal_pop_providers`` del perfil.
+
+    ``cpv_tabulado`` usa el XLSX de INEGI; ``iter_csv`` es el respaldo (ITER) cuando
+    el tabulado no existe para esa entidad. El primero que devuelve datos gana.
+    """
     y = int(year)
     prof = dict(profile or {})
     if y < 2010:
@@ -99,20 +103,38 @@ def _extract_for_year(
             prof.get("cpv_title_include_2000")
             or "población total por municipio, edad desplegada"
         )
-    data = extract_municipal_poblacion(path, prof)
-    # Si vino libro NAL, filtrar por cve_ent del perfil.
+
     from inegi_watcher.cpv_abbr import cve_ent_from_profile
 
     want = cve_ent_from_profile(prof)
-    if want and any(r.get("cve_ent") for r in data.values()):
-        filtered = {
-            k: v
-            for k, v in data.items()
-            if not v.get("cve_ent") or str(v.get("cve_ent")).zfill(2) == want
-        }
-        if filtered:
-            return filtered
-    return data
+    providers = [str(p) for p in (prof.get("municipal_pop_providers") or ["cpv_tabulado"])]
+    last_err: Optional[Exception] = None
+    for prov in providers:
+        try:
+            if prov == "cpv_tabulado":
+                if not path or not Path(path).is_file():
+                    raise FileNotFoundError(f"CPV_FILE_MISSING:{y}:{want}")
+                data = extract_municipal_poblacion(Path(path), prof)
+            elif prov == "iter_csv":
+                from inegi_watcher.iter_municipal import municipal_population_from_iter
+
+                data = municipal_population_from_iter(y, prof)
+            else:
+                continue
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            continue
+        # Si vino libro NAL, filtrar por cve_ent del perfil.
+        if want and any(r.get("cve_ent") for r in data.values()):
+            filtered = {
+                k: v
+                for k, v in data.items()
+                if not v.get("cve_ent") or str(v.get("cve_ent")).zfill(2) == want
+            }
+            if filtered:
+                return filtered
+        return data
+    raise last_err or ValueError(f"NO_POPULATION_PROVIDER:{y}")
 
 
 def build_molde_rows(

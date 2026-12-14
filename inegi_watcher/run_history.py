@@ -40,6 +40,18 @@ def _instance_key() -> str:
         return "impl"
 
 
+def _wanted_instance(instance_key: Optional[str]) -> str:
+    """Instancia a mostrar: la pedida o la de la sesión; sin sesión, la impl."""
+    if instance_key is None:
+        return _instance_key()
+    return str(instance_key or "").strip() or "impl"
+
+
+def _record_instance(record: Dict[str, Any]) -> str:
+    """Instancia de un registro; los legacy (sin campo) se consideran de la impl."""
+    return str((record or {}).get("instance_key") or "impl").strip() or "impl"
+
+
 def append_run(
     entry: Dict[str, Any],
     *,
@@ -118,24 +130,35 @@ def list_runs(
     *,
     source_id: Optional[str] = None,
     limit: int = 20,
+    instance_key: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Corridas de la fuente en la instancia pedida (por defecto, la de la sesión)."""
     sid = source_id or get_source_id()
-    runs = _load_index(sid)
+    wanted = _wanted_instance(instance_key)
+    runs = [x for x in _load_index(sid) if _record_instance(x) == wanted]
     lim = max(1, min(int(limit or 20), _KEEP))
     return {
         "ok": True,
         "source_id": sid,
+        "instance_key": wanted,
         "count": len(runs[:lim]),
         "total": len(runs),
         "runs": runs[:lim],
     }
 
 
-def get_run(run_id: str, *, source_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def get_run(
+    run_id: str,
+    *,
+    source_id: Optional[str] = None,
+    instance_key: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Detalle de una corrida, solo si pertenece a la instancia pedida (sesión por defecto)."""
     sid = source_id or get_source_id()
     rid = (run_id or "").strip()
     if not rid:
         return None
+    wanted = _wanted_instance(instance_key)
     path = _run_path(rid, sid)
     if not path.is_file():
         # buscar en índice por path
@@ -149,6 +172,10 @@ def get_run(run_id: str, *, source_id: Optional[str] = None) -> Optional[Dict[st
             return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
     except Exception:  # noqa: BLE001
         return None
+    if not isinstance(data, dict):
+        return None
+    if _record_instance(data) != wanted:
+        return None
+    return data

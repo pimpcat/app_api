@@ -10,7 +10,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from inegi_watcher.cpv_abbr import abbr_url_variants, cve_ent_from_profile
+from inegi_watcher.cpv_abbr import (
+    abbr_url_variants,
+    cpv_url_variants,
+    cve_ent_from_profile,
+)
 from inegi_watcher.download import staging_root
 from inegi_watcher.indicator_poblacion_fetch import (
     _http_get_bytes,
@@ -77,7 +81,7 @@ def educacion_entidad_urls(profile: Dict[str, Any], year: int) -> List[str]:
         u = tpl.format(year=y, abbr=abbr, Abbr=abbr[:1].upper() + abbr[1:])
         if u not in out:
             out.append(u)
-    return out
+    return cpv_url_variants(out)
 
 
 def _write_bytes(path: Path, data: bytes, *, meta: Dict[str, Any]) -> None:

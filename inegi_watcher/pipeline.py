@@ -131,7 +131,17 @@ def last_pipeline_payload() -> Dict[str, Any]:
         and str(progress.get("status") or "") in stale_statuses
     ):
         age = _progress_age_seconds(progress)
-        if age is not None and age >= 120:
+        is_deliver = str(progress.get("status") or "") == "deliver"
+        alive = None
+        if age is not None and age >= 120 and is_deliver:
+            # La entrega puede vivir en otro worker: solo marcar si el job murió.
+            try:
+                from inegi_watcher.deliver import _job_alive, read_deliver_progress
+
+                alive = _job_alive(str((read_deliver_progress() or {}).get("job_id") or ""))
+            except Exception:  # noqa: BLE001
+                alive = None
+        if age is not None and age >= 120 and (not is_deliver or alive is False):
             stale = {
                 **progress,
                 "status": "error",

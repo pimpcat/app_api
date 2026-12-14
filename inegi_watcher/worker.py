@@ -17,6 +17,7 @@ import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
+from inegi_watcher import profile_store
 from inegi_watcher.context import get_source_id, source_context
 from inegi_watcher.pipeline import pipeline_busy, run_full_pipeline
 from inegi_watcher.profile import load_profile, save_profile
@@ -469,6 +470,16 @@ def run_scheduler_cycle() -> int:
                             continue
                         run_scheduler_once(sid)
                         next_sleep = min(next_sleep, _interval_seconds(profile))
+                except profile_store.WatcherStoreUnavailable as exc:
+                    # Misma BD para todas las fuentes: se omite la instancia entera,
+                    # con un solo aviso, hasta que vuelva a responder.
+                    logger.warning(
+                        "scheduler: la instancia %s no tiene estado de watchers en BD; "
+                        "se omite este barrido (%s)",
+                        ck or "impl",
+                        exc,
+                    )
+                    break
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("scheduler tick crash instance=%s source=%s", ck or "impl", sid)
                     _set_tick(sid, ok=False, message=f"tick_crash:{exc}"[:400])
